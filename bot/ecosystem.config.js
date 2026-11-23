@@ -3,7 +3,7 @@ module.exports = {
     {
       name: 'BOT',
       script: './bot.js',
-      cwd: '/home/ubuntu/voxly/bot',
+      cwd: __dirname,
       instances: 1, // ✅ Single instance
       exec_mode: 'fork',
 

@@ -3,7 +3,7 @@ const express = require("express");
 const request = require("supertest");
 const { __testables } = require("../services/statusRoutes");
 
-function buildStatusApp() {
+function buildStatusApp(notificationWorker = null, spekoEnabled = false, spekoReconciler = null) {
   const db = {
     async healthCheck() {},
     async getCallsWithTranscripts() {
@@ -25,6 +25,9 @@ function buildStatusApp() {
         breakdown: [],
       };
     },
+    async getWebhookNotificationStatusSummary() {
+      return { pending: 0, retrying: 0, failed: 0, delivery_unknown: 0 };
+    },
     db: {
       all(_sql, callback) {
         callback(null, []);
@@ -32,7 +35,11 @@ function buildStatusApp() {
     },
   };
   const handler = __testables.createHealthHandler({
-    config: { apiAuth: { hmacSecret: "" }, keypadGuard: { enabled: true } },
+    config: {
+      apiAuth: { hmacSecret: "" },
+      keypadGuard: { enabled: true },
+      speko: { enabled: spekoEnabled },
+    },
     verifyHmacSignature: () => ({ ok: false }),
     hasAdminToken: (req) => req.headers["x-admin-token"] === "test-admin-token",
     getDb: () => db,
@@ -43,7 +50,11 @@ function buildStatusApp() {
       getCallStatusStats() {
         return {};
       },
+      getNotificationWorkerStatus() {
+        return notificationWorker;
+      },
     },
+    getSpekoCallReconcilerStatus: () => spekoReconciler,
     refreshInboundDefaultScript: async () => {},
     getInboundHealthContext: () => ({
       inboundDefaultSummary: {},
@@ -93,7 +104,41 @@ describe("system health route visibility", () => {
     assert.equal(response.body.services.database.recent_calls, 1);
     assert.equal(response.body.services.call_jobs.pending, 2);
     assert.equal(response.body.services.call_jobs.open_dead_letters, 1);
+    assert.deepEqual(response.body.services.notification_queue, {
+      pending: 0,
+      retrying: 0,
+      failed: 0,
+      delivery_unknown: 0,
+    });
     assert.deepEqual(response.body.system_health, []);
     assert.equal(response.headers["cache-control"], "no-store");
+  });
+
+  it("fails readiness when a configured notification worker is not scheduled", async () => {
+    const response = await request(buildStatusApp({
+      enabled: true,
+      scheduled: false,
+      running: false,
+      interval_ms: 3000,
+    }))
+      .get("/ready")
+      .set("x-admin-token", "test-admin-token")
+      .expect(503);
+
+    assert.equal(response.body.readiness, "degraded");
+    assert.deepEqual(response.body.readiness_issues, ["notification_worker_unavailable"]);
+  });
+
+  it("fails readiness when Speko is enabled without an active reconciler", async () => {
+    const response = await request(buildStatusApp(null, true, {
+      enabled: true,
+      scheduled: false,
+      running: false,
+    }))
+      .get("/ready")
+      .set("x-admin-token", "test-admin-token")
+      .expect(503);
+
+    assert.deepEqual(response.body.readiness_issues, ["speko_reconciler_unavailable"]);
   });
 });

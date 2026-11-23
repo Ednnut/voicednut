@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const sqlite3 = require("sqlite3").verbose();
 const Database = require("../db/db");
 
 describe("Speko persistent lifecycle ordering", () => {
@@ -27,6 +28,27 @@ describe("Speko persistent lifecycle ordering", () => {
         fs.unlinkSync(file);
       } catch (_) {}
     });
+  });
+
+  it("persists script-level Speko agent and version settings", async () => {
+    const id = await db.createCallTemplate({
+      name: "Speko Sales",
+      first_message: "Hello",
+      prompt: "Sales prompt",
+      speko_agent_id: " agent_sales ",
+      speko_agent_version: 3,
+    });
+    const script = await db.getCallTemplateById(id);
+    assert.equal(script.speko_agent_id, "agent_sales");
+    assert.equal(script.speko_agent_version, 3);
+
+    await db.updateCallTemplate(id, {
+      speko_agent_id: "agent_support",
+      speko_agent_version: 7,
+    });
+    const updated = await db.getCallTemplateById(id);
+    assert.equal(updated.speko_agent_id, "agent_support");
+    assert.equal(updated.speko_agent_version, 7);
   });
 
   it("atomically advances sequence numbers and ignores duplicate or stale events", async () => {
@@ -177,6 +199,157 @@ describe("Speko persistent lifecycle ordering", () => {
       }),
       { claimed: false, stale: true, busy: false },
     );
+  });
+
+  it("deduplicates webhook notifications and fences delivery updates with atomic claims", async () => {
+    const callSid = "notification_claim_test";
+    await new Promise((resolve, reject) => {
+      db.db.run(
+        "INSERT INTO calls (call_sid, phone_number, user_chat_id) VALUES (?, ?, ?)",
+        [callSid, "+15551234567", "chat-1"],
+        (error) => error ? reject(error) : resolve(),
+      );
+    });
+
+    const firstId = await db.createEnhancedWebhookNotification(
+      callSid,
+      "call_completed",
+      "chat-1",
+      "normal",
+      { dedupeKey: "speko-event:stable-key" },
+    );
+    const unrelatedId = await db.createEnhancedWebhookNotification(
+      callSid,
+      "call_ringing",
+      "chat-1",
+      "normal",
+      { dedupeKey: "speko-event:another-key" },
+    );
+    assert.notEqual(unrelatedId, firstId);
+    const duplicateId = await db.createEnhancedWebhookNotification(
+      callSid,
+      "call_completed",
+      "chat-1",
+      "normal",
+      { dedupeKey: "speko-event:stable-key" },
+    );
+    assert.equal(duplicateId, firstId);
+    assert.equal(await db.updateEnhancedWebhookNotification(unrelatedId, "sent"), 1);
+
+    const secondDb = new Database();
+    secondDb.dbPath = dbPath;
+    await secondDb.initialize();
+    const claims = await Promise.all([
+      db.claimEnhancedPendingWebhookNotifications(10, 5, 30000),
+      secondDb.claimEnhancedPendingWebhookNotifications(10, 5, 30000),
+    ]);
+    const claimed = claims.flatMap((result) => result.notifications);
+    assert.equal(claimed.length, 1);
+    assert.equal(claimed[0].id, firstId);
+    assert.equal(await db.updateEnhancedWebhookNotification(firstId, "sent", null, null, {
+      lockToken: "stale-token",
+    }), 0);
+    assert.equal(await db.updateEnhancedWebhookNotification(firstId, "sent", null, null, {
+      lockToken: claimed[0].lock_token,
+    }), 1);
+    assert.equal((await db.getWebhookNotificationStatusSummary()).pending, 0);
+    await new Promise((resolve) => secondDb.db.close(() => resolve()));
+  });
+
+  it("quarantines expired in-flight notification leases as uncertain", async () => {
+    const callSid = "notification_expired_lease_test";
+    await new Promise((resolve, reject) => {
+      db.db.run(
+        "INSERT INTO calls (call_sid, phone_number, user_chat_id) VALUES (?, ?, ?)",
+        [callSid, "+15551234568", "chat-2"],
+        (error) => error ? reject(error) : resolve(),
+      );
+    });
+    const notificationId = await db.createEnhancedWebhookNotification(
+      callSid,
+      "call_failed",
+      "chat-2",
+    );
+    const [claimed] = (await db.claimEnhancedPendingWebhookNotifications()).notifications;
+    assert.equal(claimed.id, notificationId);
+    await new Promise((resolve, reject) => {
+      db.db.run(
+        "UPDATE webhook_notifications SET locked_until = datetime('now', '-1 minute') WHERE id = ?",
+        [notificationId],
+        (error) => error ? reject(error) : resolve(),
+      );
+    });
+
+    const result = await db.claimEnhancedPendingWebhookNotifications();
+    assert.equal(result.expired, 1);
+    assert.equal(result.notifications.length, 0);
+    const summary = await db.getWebhookNotificationStatusSummary();
+    assert.equal(summary.failed, 1);
+    assert.equal(summary.delivery_unknown, 1);
+    assert.equal(await db.updateEnhancedWebhookNotification(notificationId, "sent", null, null, {
+      lockToken: claimed.lock_token,
+    }), 0);
+  });
+
+  it("adds claim and dedupe columns to an existing notification table", async () => {
+    const legacyPath = path.join(
+      os.tmpdir(),
+      `voicednut-notification-migration-${Date.now()}-${Math.random()}.sqlite`,
+    );
+    let legacyDb;
+    let migratedDb;
+    try {
+      legacyDb = await new Promise((resolve, reject) => {
+        const handle = new sqlite3.Database(legacyPath, (error) =>
+          error ? reject(error) : resolve(handle),
+        );
+      });
+      await new Promise((resolve, reject) => {
+        legacyDb.run(
+          `CREATE TABLE webhook_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            call_sid TEXT NOT NULL,
+            notification_type TEXT NOT NULL,
+            telegram_chat_id TEXT NOT NULL,
+            status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed', 'retrying')),
+            error_message TEXT,
+            retry_count INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            last_attempt_at DATETIME,
+            next_attempt_at DATETIME,
+            sent_at DATETIME,
+            delivery_time_ms INTEGER,
+            telegram_message_id INTEGER,
+            priority TEXT DEFAULT 'normal'
+          )`,
+          (error) => error ? reject(error) : resolve(),
+        );
+      });
+      await new Promise((resolve) => legacyDb.close(() => resolve()));
+      legacyDb = null;
+
+      migratedDb = new Database();
+      migratedDb.dbPath = legacyPath;
+      await migratedDb.initialize();
+      const columns = await new Promise((resolve, reject) => {
+        migratedDb.db.all(
+          "PRAGMA table_info(webhook_notifications)",
+          (error, rows) => error ? reject(error) : resolve(rows || []),
+        );
+      });
+      const names = new Set(columns.map((column) => column.name));
+      for (const column of ["dedupe_key", "lock_token", "locked_at", "locked_until"]) {
+        assert.equal(names.has(column), true);
+      }
+    } finally {
+      if (legacyDb) await new Promise((resolve) => legacyDb.close(() => resolve()));
+      if (migratedDb?.db) await new Promise((resolve) => migratedDb.db.close(() => resolve()));
+      [legacyPath, `${legacyPath}-wal`, `${legacyPath}-shm`].forEach((file) => {
+        try {
+          fs.unlinkSync(file);
+        } catch (_) {}
+      });
+    }
   });
 
   it("allows only one concurrent reservation for a repeated outbound idempotency key", async () => {

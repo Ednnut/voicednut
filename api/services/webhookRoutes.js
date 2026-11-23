@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const {
   buildCanonicalCallStatusEvent,
   buildCanonicalSmsInboundEvent,
@@ -3005,6 +3006,9 @@ function createSpekoWebhookHandler(ctx = {}) {
     const eventId = String(
       req.headers["webhook-id"] || payload.webhook_id || payload.event_id || "",
     ).trim();
+    if (eventId.length > 512) {
+      return res.status(400).json({ error: "invalid_speko_event" });
+    }
     if (!eventType) {
       return res.status(400).json({ error: "invalid_speko_event" });
     }
@@ -3181,6 +3185,10 @@ function createSpekoWebhookHandler(ctx = {}) {
                 ? Number(data.sequence)
                 : null,
               end_reason: data.end_reason || null,
+              notification_dedupe_key: `speko:${crypto
+                .createHash("sha256")
+                .update(eventId)
+                .digest("hex")}`,
             },
           );
         }

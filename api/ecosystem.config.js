@@ -8,7 +8,7 @@ module.exports = {
     {
       name: 'API',
       script: 'app.js',
-      cwd: '/home/ubuntu/voxly/api',
+      cwd: __dirname,
       instances: 1,
       exec_mode: 'fork',
 

@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const axios = require('axios');
 const { InlineKeyboard } = require('grammy');
 const config = require('../config');
@@ -35,6 +36,7 @@ const {
 const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require('../utils/actions');
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
+const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
 const {
   PROFILE_FLOW_TYPES,
 } = require('../../api/functions/Dating');
@@ -1118,6 +1120,173 @@ async function collectPromptAndVoice(conversation, ctx, defaults = {}, ensureAct
   };
 }
 
+async function offerSpekoKnowledgeToolsSetup(conversation, ctx, agentId, ensureActive) {
+  const normalizedAgentId = String(agentId || '').trim();
+  if (!normalizedAgentId) return;
+  const shouldInstall = await confirm(
+    conversation,
+    ctx,
+    `Enable Voicednut read-only knowledge tools for agent *${escapeMarkdown(normalizedAgentId)}*? This updates the agent’s tools and allows knowledge, runbook, policy, and product-document lookup during calls.`,
+    ensureActive,
+  );
+  if (!shouldInstall) return;
+  try {
+    const result = await scriptsApiRequest({
+      method: 'post',
+      url: `/admin/speko/agents/${encodeURIComponent(normalizedAgentId)}/tools/sync-knowledge`,
+      data: { confirm_agent_tool_sync: normalizedAgentId },
+      retry: { retries: 0 },
+    });
+    if (typeof ensureActive === 'function') ensureActive();
+    const added = Array.isArray(result?.created) ? result.created.length : 0;
+    const alreadyPresent = Array.isArray(result?.already_present) ? result.already_present.length : 0;
+    await ctx.reply(`✅ Knowledge tools are ready for this agent (${added} added, ${alreadyPresent} already configured).`);
+  } catch (error) {
+    if (error instanceof OperationCancelledError) throw error;
+    await ctx.reply(`${formatScriptsApiError(error, 'Could not configure Speko knowledge tools')} Refresh the agent tool list before retrying if the request timed out.`);
+  }
+}
+
+async function collectSpekoAgentBinding(conversation, ctx, options = {}, ensureActive) {
+  const safeEnsureActive = typeof ensureActive === 'function'
+    ? ensureActive
+    : () => ensureOperationActive(ctx, getCurrentOpId(ctx));
+  let catalog = { agents: [], defaultAgentId: '' };
+  try {
+    catalog = await fetchSpekoAgentCatalog();
+    safeEnsureActive();
+  } catch (error) {
+    if (error instanceof OperationCancelledError) throw error;
+    console.warn('Could not load Speko agents for script binding:', error?.message || error);
+    await ctx.reply('⚠️ Speko agents could not be loaded. You can still use the workspace default or save without a pinned agent.');
+  }
+
+  const choices = [{ id: 'runtime-default', label: '⚙️ Use workspace default at call time' }];
+  if (options.currentAgentId && catalog.agents.some((agent) => agent.id === options.currentAgentId)) {
+    choices.unshift({ id: 'keep-current', label: `🔁 Keep current agent (${String(options.currentAgentId).slice(0, 32)})` });
+  }
+  if (catalog.defaultAgentId) {
+    choices.push({ id: 'pinned-default', label: `📌 Pin workspace default (${catalog.defaultAgentId.slice(0, 28)})` });
+  }
+  catalog.agents.slice(0, 18).forEach((agent) => {
+    const index = choices.filter((choice) => choice.id.startsWith('agent-')).length;
+    choices.push({ id: `agent-${index}`, label: `🧠 ${String(agent.label || agent.id).slice(0, 52)}` });
+  });
+  if (String(options.prompt || '').trim()) {
+    choices.push({ id: 'create', label: '➕ Create Speko agent from this script' });
+  }
+  choices.push({ id: 'skip', label: '↩️ Leave current setting' });
+  choices.push({ id: 'cancel', label: '❌ Cancel' });
+
+  const selection = await askOptionWithButtons(
+    conversation,
+    ctx,
+    '🧠 *Speko agent for this script*\nChoose an available agent, create one from this script, or use the workspace default.',
+    choices,
+    { prefix: 'script-speko-agent', columns: 1, ensureActive: safeEnsureActive },
+  );
+  safeEnsureActive();
+  if (!selection || selection.id === 'cancel') return { cancelled: true };
+  if (selection.id === 'skip') return { unchanged: true };
+  if (selection.id === 'keep-current') {
+    await offerSpekoKnowledgeToolsSetup(conversation, ctx, options.currentAgentId, safeEnsureActive);
+    return { unchanged: true };
+  }
+  if (selection.id === 'runtime-default') return { speko_agent_id: null, speko_agent_version: null };
+  if (selection.id === 'pinned-default') {
+    await offerSpekoKnowledgeToolsSetup(conversation, ctx, catalog.defaultAgentId, safeEnsureActive);
+    return { speko_agent_id: catalog.defaultAgentId, speko_agent_version: null };
+  }
+  if (selection.id.startsWith('agent-')) {
+    const index = Number(selection.id.slice('agent-'.length));
+    const agentId = Number.isInteger(index) ? catalog.agents[index]?.id : null;
+    if (!agentId) return { unchanged: true };
+    await offerSpekoKnowledgeToolsSetup(conversation, ctx, agentId, safeEnsureActive);
+    return { speko_agent_id: agentId, speko_agent_version: null };
+  }
+  if (selection.id !== 'create') return { unchanged: true };
+
+  const defaultName = `${String(options.scriptName || 'Call Script').trim().slice(0, 100)} Agent`;
+  const nameInput = await promptText(conversation, ctx, '🆕 Enter the Speko agent name.', {
+    allowEmpty: false, defaultValue: defaultName, parse: (value) => value.trim(), ensureActive: safeEnsureActive,
+  });
+  if (!nameInput) return { cancelled: true };
+  const name = nameInput === undefined ? defaultName : nameInput;
+  const languageInput = await promptText(conversation, ctx, '🌐 Enter the agent language tag (for example, en or en-US).', {
+    allowEmpty: false, defaultValue: 'en', parse: (value) => value.trim(), ensureActive: safeEnsureActive,
+  });
+  if (!languageInput) return { cancelled: true };
+  const language = languageInput === undefined ? 'en' : languageInput;
+  const optimize = await askOptionWithButtons(conversation, ctx, 'Choose the agent’s optimization target.', [
+    { id: 'latency', label: '⚡ Latency' },
+    { id: 'quality', label: '✨ Quality' },
+    { id: 'cost', label: '💰 Cost' },
+    { id: 'cancel', label: '❌ Cancel' },
+  ], { prefix: 'script-speko-optimize', columns: 2, ensureActive: safeEnsureActive });
+  safeEnsureActive();
+  if (!optimize || optimize.id === 'cancel') return { cancelled: true };
+
+  let voice;
+  try {
+    const voiceData = await scriptsApiRequest({ method: 'get', url: '/admin/speko/tts/voices' });
+    const voices = Array.isArray(voiceData?.voices?.voices) ? voiceData.voices.voices : [];
+    if (voices.length) {
+      const voiceSelection = await askVoiceModelWithPagination(conversation, ctx, {
+        prompt: '🎙️ Select a Speko voice for the new agent.',
+        models: voices.map((entry) => ({ id: String(entry?.id || '').trim(), gender: 'unknown' })).filter((entry) => entry.id),
+        topOptions: [
+          { id: 'auto', label: '⚙️ Use workspace default voice' },
+          ...(options.scriptVoice && voices.some((entry) => String(entry?.id || '').trim() === options.scriptVoice)
+            ? [{ id: 'script', label: `🎤 Use script voice (${options.scriptVoice})` }]
+            : []),
+        ],
+        bottomOptions: [{ id: 'cancel', label: '❌ Cancel' }],
+        prefix: 'script-speko-agent-voice',
+        ensureActive: safeEnsureActive,
+      });
+      safeEnsureActive();
+      if (!voiceSelection || voiceSelection.id === 'cancel') return { cancelled: true };
+      if (voiceSelection.id === 'script') voice = options.scriptVoice;
+      else if (voiceSelection.id.startsWith('model:')) voice = voiceSelection.id.slice('model:'.length);
+    }
+  } catch (error) {
+    if (error instanceof OperationCancelledError) throw error;
+    console.warn('Speko voice catalog unavailable during agent setup:', error?.message || error);
+    await ctx.reply('⚠️ Speko voices could not be loaded. The new agent will use its workspace default voice.');
+  }
+
+  const confirmed = await confirm(
+    conversation,
+    ctx,
+    `Create Speko agent *${escapeMarkdown(name)}* from this script? This creates an agent in the Speko workspace; it does not place a call.`,
+    safeEnsureActive,
+  );
+  if (!confirmed) return { cancelled: true };
+  try {
+    const agent = await createSpekoAgentFromScript({
+      name,
+      systemPrompt: String(options.prompt || '').trim(),
+      ...(voice ? { voice } : {}),
+      intent: { language, optimizeFor: optimize.id },
+      confirm_create_agent: name,
+    });
+    safeEnsureActive();
+    if (!agent?.id) throw new Error('Agent creation returned no ID; refresh the agent catalog before retrying.');
+    await ctx.reply(`✅ Speko agent created: ${escapeMarkdown(agent.id)}.`);
+    await offerSpekoKnowledgeToolsSetup(conversation, ctx, String(agent.id), safeEnsureActive);
+    return { speko_agent_id: String(agent.id), speko_agent_version: null };
+  } catch (error) {
+    if (error instanceof OperationCancelledError) throw error;
+    const message = error.response?.data?.uncertain === true ||
+      error.response?.data?.error === 'speko_agent_create_outcome_unknown' ||
+      (!error.response && Boolean(error.request))
+      ? 'No response confirmed Speko agent creation. Refresh the agent list before retrying to avoid duplicates.'
+      : formatScriptsApiError(error, 'Failed to create Speko agent');
+    await ctx.reply(message);
+    return { creationFailed: true };
+  }
+}
+
 async function collectDigitCaptureConfig(conversation, ctx, ensureActive) {
   const safeEnsureActive = typeof ensureActive === 'function'
     ? ensureActive
@@ -1296,6 +1465,21 @@ async function createCallScript(payload) {
   return data.script;
 }
 
+async function fetchSpekoAgentCatalog() {
+  const data = await scriptsApiRequest({ method: 'get', url: '/admin/speko/agents' });
+  return normalizeSpekoAgentCatalog(data);
+}
+
+async function createSpekoAgentFromScript(payload) {
+  const data = await scriptsApiRequest({
+    method: 'post',
+    url: '/admin/speko/agents',
+    data: payload,
+    retry: { retries: 0 },
+  });
+  return data.agent;
+}
+
 async function updateCallScript(id, payload) {
   const data = await scriptsApiRequest({ method: 'put', url: `/api/call-scripts/${id}`, data: payload });
   return data.script;
@@ -1427,6 +1611,9 @@ function formatCallScriptSummary(script) {
 
   if (script.voice_model) {
     summary.push(`🎤 Voice model: ${escapeMarkdown(script.voice_model)}`);
+  }
+  if (script.speko_agent_id) {
+    summary.push(`🧠 Speko agent template: ${escapeMarkdown(script.speko_agent_id)}${script.speko_agent_version ? ` (v${Number(script.speko_agent_version)})` : ''}`);
   }
 
   const placeholders = new Set([
@@ -1585,8 +1772,35 @@ async function previewCallScript(conversation, ctx, script, ensureActive) {
 
   const payload = {
     number: testNumber,
-    user_chat_id: ctx.from.id.toString()
+    user_chat_id: ctx.from.id.toString(),
+    idempotency_key: crypto.randomUUID(),
   };
+  try {
+    const providerStatus = await scriptsApiRequest({
+      method: 'get',
+      url: '/admin/provider',
+      params: { channel: 'call' },
+    });
+    const provider = String(providerStatus?.provider || '').trim().toLowerCase();
+    if (!provider) throw new Error('The API did not report an active call provider.');
+    payload.preferred_provider = provider;
+    if (provider === 'speko') {
+      if (script.speko_agent_id) payload.speko_agent_id = script.speko_agent_id;
+      if (script.speko_agent_version) payload.speko_agent_version = script.speko_agent_version;
+      if (script.voice_model) {
+        const voiceData = await scriptsApiRequest({ method: 'get', url: '/admin/speko/tts/voices' });
+        const voices = Array.isArray(voiceData?.voices?.voices) ? voiceData.voices.voices : [];
+        if (voices.some((voice) => String(voice?.id || '').trim() === String(script.voice_model).trim())) {
+          payload.voice_model = script.voice_model;
+        } else {
+          await ctx.reply('ℹ️ The script voice is not in the Speko catalog; preview will use the agent/workspace default voice.');
+        }
+      }
+    }
+  } catch (error) {
+    await ctx.reply(`❌ Preview stopped before submission: ${formatScriptsApiError(error, 'Could not verify provider settings')}`);
+    return;
+  }
   const scriptProfileRouting = resolveScriptProfileRouting(script);
 
   if (script.business_id) {
@@ -1808,6 +2022,42 @@ async function createCallScriptFlow(conversation, ctx, ensureActive) {
     }
   }
 
+  let spekoAgentBinding = {};
+  const configureSpekoAgent = await confirm(
+    conversation,
+    ctx,
+    'Would you like to attach an existing Speko agent or create one from this script?',
+    safeEnsureActive,
+  );
+  if (configureSpekoAgent) {
+    spekoAgentBinding = await collectSpekoAgentBinding(
+      conversation,
+      ctx,
+      { scriptName: name, prompt: promptAndVoice.prompt, scriptVoice: promptAndVoice.voice_model },
+      safeEnsureActive,
+    );
+    if (spekoAgentBinding.cancelled) {
+      await ctx.reply('❌ Script creation cancelled.');
+      return;
+    }
+    if (spekoAgentBinding.creationFailed) {
+      const saveWithoutAgent = await confirm(
+        conversation,
+        ctx,
+        'Save this call script without a linked Speko agent?',
+        safeEnsureActive,
+      );
+      if (!saveWithoutAgent) {
+        await ctx.reply('❌ Script creation cancelled.');
+        return;
+      }
+      spekoAgentBinding = {};
+    } else if (spekoAgentBinding.speko_agent_id !== undefined) {
+      scriptPayload.speko_agent_id = spekoAgentBinding.speko_agent_id;
+      scriptPayload.speko_agent_version = spekoAgentBinding.speko_agent_version || null;
+    }
+  }
+
   try {
     const apiPayload = { ...scriptPayload };
     delete apiPayload.capture_group;
@@ -1836,7 +2086,10 @@ async function createCallScriptFlow(conversation, ctx, ensureActive) {
     await ctx.reply(`✅ Script *${escapeMarkdown(script.name)}* created successfully!`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to create script:', error);
-    await ctx.reply(formatScriptsApiError(error, 'Failed to create script'));
+    const orphanNote = spekoAgentBinding.speko_agent_id
+      ? ` Speko agent ${spekoAgentBinding.speko_agent_id} was created separately and remains available to link later.`
+      : '';
+    await ctx.reply(`${formatScriptsApiError(error, 'Failed to create script')}${orphanNote}`);
   }
 }
 
@@ -1957,11 +2210,6 @@ async function editCallScriptFlow(conversation, ctx, script, ensureActive) {
     }
   }
 
-  if (Object.keys(updates).length === 0) {
-    await ctx.reply('ℹ️ No changes made.');
-    return;
-  }
-
   const merged = { ...script, ...updates };
   const validation = validateCallScriptPayload(merged);
   if (validation.errors.length) {
@@ -1977,6 +2225,51 @@ async function editCallScriptFlow(conversation, ctx, script, ensureActive) {
     }
   }
 
+  const adjustSpekoAgent = await confirm(
+    conversation,
+    ctx,
+    'Update this script’s linked Speko agent or create one from its prompt?',
+    safeEnsureActive,
+  );
+  if (adjustSpekoAgent) {
+    const binding = await collectSpekoAgentBinding(
+      conversation,
+      ctx,
+      {
+        scriptName: updates.name || script.name,
+        prompt: updates.prompt || script.prompt,
+        scriptVoice: updates.voice_model || script.voice_model,
+        currentAgentId: script.speko_agent_id || null,
+        currentAgentVersion: script.speko_agent_version || null,
+      },
+      safeEnsureActive,
+    );
+    if (binding.cancelled) {
+      await ctx.reply('❌ Update cancelled.');
+      return;
+    }
+    if (!binding.unchanged && !binding.creationFailed) {
+      updates.speko_agent_id = binding.speko_agent_id;
+      updates.speko_agent_version = binding.speko_agent_version || null;
+    } else if (binding.creationFailed) {
+      const continueWithoutAgent = await confirm(
+        conversation,
+        ctx,
+        'Continue saving other script edits without changing the Speko agent link?',
+        safeEnsureActive,
+      );
+      if (!continueWithoutAgent) {
+        await ctx.reply('❌ Update cancelled.');
+        return;
+      }
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    await ctx.reply('ℹ️ No changes made.');
+    return;
+  }
+
   try {
     const apiUpdates = stripUndefined({ ...updates });
     delete apiUpdates.capture_group;
@@ -1987,7 +2280,10 @@ async function editCallScriptFlow(conversation, ctx, script, ensureActive) {
     await ctx.reply(`✅ Script *${escapeMarkdown(updated.name)}* updated.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to update script:', error);
-    await ctx.reply(formatScriptsApiError(error, 'Failed to update script'));
+    const unattachedAgent = updates.speko_agent_id && updates.speko_agent_id !== script.speko_agent_id
+      ? ` Speko agent ${updates.speko_agent_id} remains available in the agent list and can be linked later.`
+      : '';
+    await ctx.reply(`${formatScriptsApiError(error, 'Failed to update script')}${unattachedAgent}`);
   }
 }
 

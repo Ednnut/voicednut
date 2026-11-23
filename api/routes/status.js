@@ -2,6 +2,25 @@ require("../utils/bootstrapLogger");
 const axios = require('axios');
 const config = require('../config');
 
+function classifyTelegramDeliveryError(error) {
+  const status = Number(error?.response?.status) || 0;
+  const code = String(error?.code || '').toUpperCase();
+  const definitelyNotConnected = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(code);
+  const outcomeUnknown =
+    status >= 500 ||
+    (!status && error?.request && !definitelyNotConnected) ||
+    error?.telegramOutcomeUnknown === true;
+  if (outcomeUnknown) {
+    return { code: 'telegram_delivery_outcome_unknown_requires_review', outcomeUnknown: true };
+  }
+  if (status === 429) return { code: 'telegram_rate_limited', retryable: true };
+  if (definitelyNotConnected) return { code: 'telegram_delivery_failed', retryable: true };
+  if (code === 'TELEGRAM_API_REJECTED' || (status >= 400 && status < 500)) {
+    return { code: 'telegram_rejected_request', retryable: false };
+  }
+  return { code: 'telegram_delivery_failed', retryable: false };
+}
+
 function normalizePhoneDigits(value) {
   return String(value || '').replace(/\D/g, '');
 }
@@ -187,6 +206,11 @@ class EnhancedWebhookService {
       Number(config.webhook?.telegramRequestTimeoutMs) || 15000;
     this.notificationProcessing = false;
     this.notificationOverlapSkips = 0;
+    this.notificationWorkerStartedAt = null;
+    this.notificationWorkerCompletedAt = null;
+    this.notificationWorkerLastErrorCode = null;
+    this.notificationWorkerLastClaimed = 0;
+    this.notificationWorkerLastExpired = 0;
     this.pendingTranscriptTimers = new Map();
     this.transcriptRetryMs = 3000;
     this.transcriptMaxWaitMs = 10 * 60 * 1000;
@@ -701,6 +725,7 @@ class EnhancedWebhookService {
     if (!this.db || !this.telegramBotToken) return;
 
     if (!this.db.isInitialized) {
+      this.notificationWorkerLastErrorCode = 'notification_database_not_initialized';
       return;
     }
     if (this.corruptDbBackoffUntilMs > Date.now()) {
@@ -725,9 +750,28 @@ class EnhancedWebhookService {
     }
 
     this.notificationProcessing = true;
+    this.notificationWorkerStartedAt = new Date().toISOString();
     try {
-      const notifications = await this.db.getEnhancedPendingWebhookNotifications(50, this.retryMaxAttempts);
-      
+      let notifications;
+      if (typeof this.db.claimEnhancedPendingWebhookNotifications !== 'function') {
+        const error = new Error('Atomic notification claims are unavailable');
+        error.code = 'notification_claim_unavailable';
+        throw error;
+      }
+      const claimed = await this.db.claimEnhancedPendingWebhookNotifications(
+        50,
+        this.retryMaxAttempts,
+        300000,
+      );
+      notifications = claimed.notifications || [];
+      this.notificationWorkerLastExpired = Number(claimed.expired) || 0;
+      if (this.notificationWorkerLastExpired > 0) {
+        console.error('Notification delivery lease expired; outcomes require review', {
+          count: this.notificationWorkerLastExpired,
+        });
+      }
+      this.notificationWorkerLastClaimed = notifications.length;
+      this.notificationWorkerLastErrorCode = null;
       if (notifications.length === 0) return;
 
       for (const notification of notifications) {
@@ -736,10 +780,13 @@ class EnhancedWebhookService {
           // Small delay between notifications to prevent rate limiting
           await this.delay(150);
         } catch (error) {
-          console.error(`❌ Failed to send notification ${notification.id}:`, error.message);
+          console.error(`❌ Failed to send notification ${notification.id}:`, {
+            code: error?.code || 'notification_delivery_failed',
+          });
         }
       }
     } catch (error) {
+      this.notificationWorkerLastErrorCode = error?.code || 'notification_worker_failed';
       if (isSqliteCorruptionError(error)) {
         this.corruptDbBackoffUntilMs = Date.now() + this.corruptDbPauseMs;
         if (Date.now() - this.lastCorruptDbLogAtMs > 10000) {
@@ -751,10 +798,27 @@ class EnhancedWebhookService {
         }
         return;
       }
-      console.error('❌ Error processing notifications:', error);
+      console.error('❌ Error processing notifications:', {
+        code: this.notificationWorkerLastErrorCode,
+      });
     } finally {
       this.notificationProcessing = false;
+      this.notificationWorkerCompletedAt = new Date().toISOString();
     }
+  }
+
+  getNotificationWorkerStatus() {
+    return {
+      enabled: Boolean(this.telegramBotToken),
+      scheduled: Boolean(this.isRunning && this.interval),
+      running: this.notificationProcessing,
+      last_started_at: this.notificationWorkerStartedAt,
+      last_completed_at: this.notificationWorkerCompletedAt,
+      last_error_code: this.notificationWorkerLastErrorCode,
+      last_claimed_count: this.notificationWorkerLastClaimed,
+      last_expired_lease_count: this.notificationWorkerLastExpired,
+      interval_ms: this.processInterval,
+    };
   }
 
   scheduleNoResponseCheck(call_sid, telegram_chat_id) {
@@ -1077,7 +1141,13 @@ class EnhancedWebhookService {
 
       return true;
     } catch (error) {
-      console.error('❌ Failed to send enhanced call status update:', error);
+      console.error('❌ Failed to send enhanced call status update:', {
+        code: error?.code || 'telegram_delivery_failed',
+        status: Number(error?.response?.status) || null,
+      });
+      if (additionalData && typeof additionalData === 'object') {
+        additionalData.notification_delivery_error = error;
+      }
       
       // Log failed notification metric
       if (this.db && this.db.logNotificationMetric) {
@@ -1089,7 +1159,7 @@ class EnhancedWebhookService {
   }
 
   // Enhanced transcript preview with expandable full transcript
-  async sendCallTranscript(call_sid, telegram_chat_id) {
+  async sendCallTranscript(call_sid, telegram_chat_id, deliveryContext = null) {
     try {
       const callDetails = await this.db.getCall(call_sid);
       const transcripts = await this.db.getCallTranscripts(call_sid);
@@ -1142,17 +1212,30 @@ class EnhancedWebhookService {
       return true;
       
     } catch (error) {
-      console.error('❌ Failed to send enhanced call transcript:', error);
+      const deliveryFailure = classifyTelegramDeliveryError(error);
+      if (deliveryContext && typeof deliveryContext === 'object') {
+        deliveryContext.notification_delivery_error = error;
+        deliveryContext.notification_delivery_code = deliveryFailure.code;
+      }
+      console.error('❌ Failed to send enhanced call transcript:', {
+        code: deliveryFailure.code,
+        status: Number(error?.response?.status) || null,
+      });
       
       // Log failed transcript metric
       if (this.db && this.db.logNotificationMetric) {
         await this.db.logNotificationMetric('call_transcript', false);
       }
       
-      try {
-        await this.sendTelegramMessage(telegram_chat_id, '❌ Error retrieving call transcript');
-      } catch (fallbackError) {
-        console.error('Failed to send error message:', fallbackError);
+      if (!deliveryFailure.outcomeUnknown) {
+        try {
+          await this.sendTelegramMessage(telegram_chat_id, '❌ Error retrieving call transcript');
+        } catch (fallbackError) {
+          console.error('Failed to send error message:', {
+            code: classifyTelegramDeliveryError(fallbackError).code,
+            status: Number(fallbackError?.response?.status) || null,
+          });
+        }
       }
       
       return false;
@@ -1172,11 +1255,17 @@ class EnhancedWebhookService {
       await this.sendTelegramMessage(telegram_chat_id, intro, false, { replyMarkup });
       return true;
     } catch (error) {
-      console.error('❌ Failed to send call recap:', error);
+      console.error('❌ Failed to send call recap:', {
+        code: error?.code || 'telegram_delivery_failed',
+        status: Number(error?.response?.status) || null,
+      });
       try {
         await this.sendTelegramMessage(telegram_chat_id, '❌ Error sending call recap');
       } catch (fallbackError) {
-        console.error('Failed to send recap error message:', fallbackError);
+        console.error('Failed to send recap error message:', {
+          code: fallbackError?.code || 'telegram_delivery_failed',
+          status: Number(fallbackError?.response?.status) || null,
+        });
       }
       return false;
     }
@@ -1264,13 +1353,22 @@ class EnhancedWebhookService {
 
       return true;
     } catch (error) {
-      console.error('❌ Failed to send full transcript:', error);
-      try {
-        await this.sendTelegramMessage(telegram_chat_id, '❌ Error retrieving full transcript', false, {
-          replyToMessageId
-        });
-      } catch (fallbackError) {
-        console.error('Failed to send transcript error message:', fallbackError);
+      const deliveryFailure = classifyTelegramDeliveryError(error);
+      console.error('❌ Failed to send full transcript:', {
+        code: deliveryFailure.code,
+        status: Number(error?.response?.status) || null,
+      });
+      if (!deliveryFailure.outcomeUnknown) {
+        try {
+          await this.sendTelegramMessage(telegram_chat_id, '❌ Error retrieving full transcript', false, {
+            replyToMessageId
+          });
+        } catch (fallbackError) {
+          console.error('Failed to send transcript error message:', {
+            code: classifyTelegramDeliveryError(fallbackError).code,
+            status: Number(fallbackError?.response?.status) || null,
+          });
+        }
       }
       return false;
     }
@@ -1278,7 +1376,20 @@ class EnhancedWebhookService {
 
   // Process individual notification with enhanced error handling
   async sendNotification(notification) {
-    const { id, call_sid, notification_type, telegram_chat_id } = notification;
+    const { id, call_sid, notification_type, telegram_chat_id, lock_token: lockToken } = notification;
+    const sendStatusUpdate = async (status, data = {}) => {
+      const deliveryContext = { ...data };
+      const success = await this.sendCallStatusUpdate(
+        call_sid,
+        status,
+        telegram_chat_id,
+        deliveryContext,
+      );
+      if (!success && deliveryContext.notification_delivery_error) {
+        throw deliveryContext.notification_delivery_error;
+      }
+      return success;
+    };
 
     try {
       let success = false;
@@ -1287,20 +1398,20 @@ class EnhancedWebhookService {
       switch (notification_type) {
         case 'call_initiated':
         case 'call_queued':
-          success = await this.sendCallStatusUpdate(call_sid, 'initiated', telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate('initiated', { status_source: 'provider' });
           break;
         case 'call_ringing':
-          success = await this.sendCallStatusUpdate(call_sid, 'ringing', telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate('ringing', { status_source: 'provider' });
           break;
         case 'call_answered':
-          success = await this.sendCallStatusUpdate(call_sid, 'answered', telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate('answered', { status_source: 'provider' });
           break;
         case 'call_in_progress':
-          success = await this.sendCallStatusUpdate(call_sid, 'in-progress', telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate('in-progress', { status_source: 'provider' });
           break;
         case 'call_completed':
           const callDetails = await this.db.getCall(call_sid);
-          success = await this.sendCallStatusUpdate(call_sid, 'completed', telegram_chat_id, { 
+          success = await sendStatusUpdate('completed', {
             duration: callDetails?.duration,
             status_source: 'provider'
           });
@@ -1319,18 +1430,18 @@ class EnhancedWebhookService {
         }
         case 'call_failed':
           const failedCall = await this.db.getCall(call_sid);
-          success = await this.sendCallStatusUpdate(call_sid, 'failed', telegram_chat_id, { 
+          success = await sendStatusUpdate('failed', {
             error_message: failedCall?.error_message,
             status_source: 'provider'
           });
           break;
         case 'call_busy':
-          success = await this.sendCallStatusUpdate(call_sid, 'busy', telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate('busy', { status_source: 'provider' });
           break;
         case 'call_no_answer':
         case 'call_no-answer':
           const noAnswerCall = await this.db.getCall(call_sid);
-          success = await this.sendCallStatusUpdate(call_sid, 'no-answer', telegram_chat_id, {
+          success = await sendStatusUpdate('no-answer', {
             ring_duration: noAnswerCall?.ring_duration,
             answered_by: noAnswerCall?.answered_by,
             voicemail_detected: this.isVoicemailAnswer(noAnswerCall?.answered_by),
@@ -1339,7 +1450,7 @@ class EnhancedWebhookService {
           break;
         case 'call_voicemail': {
           const voicemailCall = await this.db.getCall(call_sid);
-          success = await this.sendCallStatusUpdate(call_sid, 'no-answer', telegram_chat_id, {
+          success = await sendStatusUpdate('no-answer', {
             ring_duration: voicemailCall?.ring_duration,
             answered_by: voicemailCall?.answered_by || 'machine',
             voicemail_detected: true,
@@ -1348,7 +1459,7 @@ class EnhancedWebhookService {
           break;
         }
         case 'call_canceled':
-          success = await this.sendCallStatusUpdate(call_sid, 'canceled', telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate('canceled', { status_source: 'provider' });
           break;
         case 'call_stream_started':
           // Informational only; mark as processed without noisy logs
@@ -1356,37 +1467,92 @@ class EnhancedWebhookService {
           break;
         default:
         console.warn(`⚠️ Unknown notification type: ${notification_type}`);
-          success = await this.sendCallStatusUpdate(call_sid, notification_type.replace('call_', ''), telegram_chat_id, { status_source: 'provider' });
+          success = await sendStatusUpdate(notification_type.replace('call_', ''), { status_source: 'provider' });
       }
 
       if (success) {
         if (shouldMarkSent) {
-          await this.db.updateEnhancedWebhookNotification(id, 'sent', null, null);
+          let updated;
+          try {
+            updated = await this.db.updateEnhancedWebhookNotification(id, 'sent', null, null, {
+              lockToken,
+            });
+          } catch (error) {
+            console.error('Notification sent but delivery state could not be persisted', {
+              notification_id: id,
+              code: error?.code || 'notification_state_persist_failed',
+            });
+            return;
+          }
+          if (!updated) {
+            console.error('Notification sent after its delivery lease was lost', {
+              notification_id: id,
+              code: 'notification_claim_lost',
+            });
+            return;
+          }
           console.log(`✅ Processed enhanced notification ${id} (${notification_type})`);
         } else {
+          const deferredUntil = new Date(Date.now() + this.transcriptMaxWaitMs + 1000).toISOString();
+          const released = await this.db.releaseEnhancedWebhookNotificationClaim(
+            id,
+            lockToken,
+            deferredUntil,
+          );
+          if (!released) {
+            console.error('Deferred transcript notification lease was lost', {
+              notification_id: id,
+              code: 'notification_claim_lost',
+            });
+            return;
+          }
           console.log(`✅ Deferred enhanced notification ${id} (${notification_type})`);
         }
       } else {
-        throw new Error('Failed to send notification');
+        if (notification.notification_delivery_error) {
+          throw notification.notification_delivery_error;
+        }
+        const error = new Error('Failed to send notification');
+        error.code = 'notification_delivery_failed';
+        throw error;
       }
 
     } catch (error) {
-      console.error(`❌ Failed to send notification ${id}:`, error.message);
+      const deliveryFailure = classifyTelegramDeliveryError(error);
+      const outcomeUnknown = deliveryFailure.outcomeUnknown === true;
       const retryCount = Number(notification.retry_count) || 0;
-      const shouldRetry = retryCount + 1 < this.retryMaxAttempts;
+      const shouldRetry =
+        !outcomeUnknown &&
+        retryCount + 1 < this.retryMaxAttempts &&
+        deliveryFailure.retryable === true;
       const status = shouldRetry ? 'retrying' : 'failed';
       const nextAttemptAt = shouldRetry ? this.computeNextAttemptAt(retryCount) : null;
-      await this.db.updateEnhancedWebhookNotification(id, status, error.message, null, {
-        nextAttemptAt
+      const safeErrorCode = error?.code === 'notification_delivery_failed'
+        ? 'notification_delivery_failed'
+        : deliveryFailure.code;
+      console.error(`❌ Failed to send notification ${id}:`, {
+        code: safeErrorCode,
+      });
+      await this.db.updateEnhancedWebhookNotification(id, status, safeErrorCode, null, {
+        nextAttemptAt,
+        lockToken,
+      }).catch((updateError) => {
+        console.error('Failed to persist notification delivery failure', {
+          notification_id: id,
+          code: updateError?.code || 'notification_state_persist_failed',
+        });
       });
       
-      if (!shouldRetry) {
+      if (!shouldRetry && !outcomeUnknown) {
         // For critical failures, try to send error notification to user
         if (['call_failed', 'call_transcript'].includes(notification_type)) {
           try {
             await this.sendTelegramMessage(telegram_chat_id, `❌ Error processing ${notification_type.replace('_', ' ')}`);
           } catch (errorNotificationError) {
-            console.error('Failed to send error notification:', errorNotificationError);
+            console.error('Failed to send error notification:', {
+              code: errorNotificationError?.code || 'telegram_delivery_failed',
+              status: Number(errorNotificationError?.response?.status) || null,
+            });
           }
         }
       }
@@ -1425,7 +1591,9 @@ class EnhancedWebhookService {
     });
 
     if (!response.data.ok) {
-      throw new Error(`Telegram API error: ${response.data.description || 'Unknown error'}`);
+      const error = new Error('Telegram API rejected the message');
+      error.code = 'TELEGRAM_API_REJECTED';
+      throw error;
     }
 
     return response.data;
@@ -2769,7 +2937,7 @@ class EnhancedWebhookService {
   async deferTranscriptIfNeeded(notification) {
     const { id, call_sid, telegram_chat_id } = notification;
     if (this.isTerminalMessageSent(call_sid)) {
-      const sent = await this.sendCallTranscript(call_sid, telegram_chat_id);
+      const sent = await this.sendCallTranscript(call_sid, telegram_chat_id, notification);
       return { ok: sent, deferred: false };
     }
 
@@ -2814,16 +2982,21 @@ class EnhancedWebhookService {
       return;
     }
 
-    const sent = await this.sendCallTranscript(callSid, pending.telegram_chat_id);
+    const sent = await this.sendCallTranscript(callSid, pending.telegram_chat_id, pending);
     if (sent) {
       await this.db.updateEnhancedWebhookNotification(pending.id, 'sent', null, null);
       this.pendingTranscriptNotifs.delete(callSid);
     } else {
-      if (ageMs < this.transcriptMaxWaitMs) {
+      const deliveryUnknown =
+        pending.notification_delivery_code === 'telegram_delivery_outcome_unknown_requires_review';
+      if (!deliveryUnknown && ageMs < this.transcriptMaxWaitMs) {
         this.pendingTranscriptNotifs.set(callSid, pending);
         this.scheduleTranscriptRetry(callSid);
       } else {
-        await this.db.updateEnhancedWebhookNotification(pending.id, 'failed', 'Transcript deferred too long', null);
+        const errorCode = deliveryUnknown
+          ? 'telegram_delivery_outcome_unknown_requires_review'
+          : pending.notification_delivery_code || 'transcript_deferred_too_long';
+        await this.db.updateEnhancedWebhookNotification(pending.id, 'failed', errorCode, null);
         this.pendingTranscriptNotifs.delete(callSid);
       }
     }
@@ -2834,13 +3007,19 @@ class EnhancedWebhookService {
     try {
       return await this.sendCallStatusUpdate(call_sid, status, telegram_chat_id, { status_source: 'manual' });
     } catch (error) {
-      console.error(`❌ Failed to send immediate status for ${call_sid}:`, error);
+      console.error(`❌ Failed to send immediate status for ${call_sid}:`, {
+        code: error?.code || 'telegram_delivery_failed',
+        status: Number(error?.response?.status) || null,
+      });
       // Try to send a generic notification
       try {
         await this.sendTelegramMessage(telegram_chat_id, `📱 Call ${call_sid.slice(-6)} status: ${status}`);
         return true;
       } catch (fallbackError) {
-        console.error(`❌ Fallback notification also failed:`, fallbackError);
+        console.error(`❌ Fallback notification also failed:`, {
+          code: fallbackError?.code || 'telegram_delivery_failed',
+          status: Number(fallbackError?.response?.status) || null,
+        });
         return false;
       }
     }

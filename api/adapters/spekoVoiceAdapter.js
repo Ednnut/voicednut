@@ -2,6 +2,7 @@ const { isSpekoWebhookSecret } = require("./spekoWebhookSecurity");
 
 const E164_PATTERN = /^\+[1-9]\d{1,14}$/;
 const DEFAULT_BASE_URL = "https://api.speko.dev";
+const SPEKO_ROUTER_BASE_URL = "https://router.speko.dev";
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_TIMEOUT_MS = 120000;
 const MAX_COMPLETION_MESSAGES = 100;
@@ -9,6 +10,7 @@ const MAX_COMPLETION_MESSAGE_CHARS = 64000;
 const MAX_COMPLETION_TOTAL_CHARS = 256000;
 const CHAT_MESSAGE_ROLES = new Set(["system", "user", "assistant", "tool"]);
 const PHONE_SESSION_OPTION_KEYS = new Set([
+  "agentId",
   "agentVersion",
   "constraints",
   "voice",
@@ -169,6 +171,9 @@ class SpekoVoiceAdapter {
     this.clientFactory = options.clientFactory || null;
     this.sdkLoader = options.sdkLoader || (() => import("@spekoai/sdk"));
     this.clientPromise = null;
+    this.agentCache = new Map();
+    this.agentCacheTtlMs = 5 * 60 * 1000;
+    this.voiceCache = null;
     if (typeof this.fetch !== "function") {
       throw new Error("A fetch implementation is required for Speko");
     }
@@ -264,7 +269,7 @@ class SpekoVoiceAdapter {
   }
 
   async dial(options = {}) {
-    this.validateConfig();
+    this.validateConfig({ requireAgent: false });
     if (!isE164(options.to)) {
       throw new SpekoAdapterError("Destination must be a valid E.164 number", {
         code: "speko_invalid_destination",
@@ -279,9 +284,40 @@ class SpekoVoiceAdapter {
       );
     }
 
+    const directAgentId = Object.prototype.hasOwnProperty.call(options, "agentId")
+      ? String(options.agentId || "").trim()
+      : "";
+    const nestedAgentId =
+      options.spekoOptions &&
+      typeof options.spekoOptions === "object" &&
+      Object.prototype.hasOwnProperty.call(options.spekoOptions, "agentId")
+        ? String(options.spekoOptions.agentId || "").trim()
+        : "";
+    if (
+      (Object.prototype.hasOwnProperty.call(options, "agentId") && !directAgentId) ||
+      (options.spekoOptions &&
+        typeof options.spekoOptions === "object" &&
+        Object.prototype.hasOwnProperty.call(options.spekoOptions, "agentId") &&
+        !nestedAgentId)
+    ) {
+      throw new SpekoAdapterError("Speko agent ID is invalid", {
+        code: "speko_invalid_agent_id",
+        status: 400,
+      });
+    }
+    const requestedAgentId = directAgentId || nestedAgentId;
+    const agentId = requestedAgentId || String(this.config.agentId || "").trim();
+    if (!agentId) {
+      throw new SpekoAdapterError("Speko agent ID is not configured", {
+        code: "speko_missing_agent_id",
+        status: 400,
+      });
+    }
+    await this.resolveAgent(agentId);
+
     const body = {
       to: String(options.to).trim(),
-      agentId: this.config.agentId,
+      agentId,
       metadata: { voicednut_call_id: String(options.callId || "") },
     };
     if (this.config.agentVersion !== undefined && this.config.agentVersion !== null) {
@@ -324,6 +360,26 @@ class SpekoVoiceAdapter {
             });
           }
           body.metadata = { ...(body.metadata || {}), ...value };
+        } else if (key === "agentId") {
+          const overrideAgentId = String(options.agentId || value).trim();
+          if (!overrideAgentId) {
+            throw new SpekoAdapterError("Speko agent ID is invalid", {
+              code: "speko_invalid_agent_id",
+              status: 400,
+            });
+          }
+          await this.resolveAgent(overrideAgentId);
+          body.agentId = overrideAgentId;
+        } else if (key === "voice") {
+          const voiceId = String(value).trim();
+          if (!voiceId) {
+            throw new SpekoAdapterError("Speko voice ID is invalid", {
+              code: "speko_invalid_voice",
+              status: 400,
+            });
+          }
+          await this.resolveVoice(voiceId);
+          body.voice = voiceId;
         } else if (key === "agentVersion") {
           body.agentVersion = normalizeOptionalNumber(value, {
             label: "agent version",
@@ -637,6 +693,97 @@ class SpekoVoiceAdapter {
     return client.agents.get(normalizedAgentId);
   }
 
+  invalidateAgentCache(agentId) {
+    if (agentId === undefined) {
+      this.agentCache.clear();
+      return;
+    }
+    this.agentCache.delete(String(agentId || "").trim());
+  }
+
+  async resolveVoice(voiceId) {
+    const normalizedVoiceId = String(voiceId || "").trim();
+    if (!normalizedVoiceId) {
+      throw new SpekoAdapterError("Speko voice ID is required", {
+        code: "speko_invalid_voice",
+        status: 400,
+      });
+    }
+    if (this.voiceCache && this.voiceCache.expiresAt > Date.now()) {
+      if (this.voiceCache.voices.some((voice) =>
+        String(voice?.id || voice?.voiceId || "").trim() === normalizedVoiceId
+      )) return normalizedVoiceId;
+      throw new SpekoAdapterError("Speko voice was not found in the workspace catalogue", {
+        code: "speko_voice_not_found",
+        status: 404,
+      });
+    }
+    const catalog = await this.listVoices();
+    const entries = Array.isArray(catalog?.voices)
+      ? catalog.voices
+      : Array.isArray(catalog)
+        ? catalog
+        : null;
+    if (!entries) {
+      throw new SpekoAdapterError("Speko returned an invalid voice catalogue", {
+        code: "speko_voice_catalog_invalid",
+        status: 502,
+        uncertain: true,
+      });
+    }
+    this.voiceCache = {
+      voices: entries,
+      expiresAt: Date.now() + this.agentCacheTtlMs,
+    };
+    if (!entries.some((voice) =>
+      String(voice?.id || voice?.voiceId || "").trim() === normalizedVoiceId
+    )) {
+      throw new SpekoAdapterError("Speko voice was not found in the workspace catalogue", {
+        code: "speko_voice_not_found",
+        status: 404,
+      });
+    }
+    return normalizedVoiceId;
+  }
+
+  async resolveAgent(agentId) {
+    const normalizedAgentId = String(agentId || "").trim();
+    if (!normalizedAgentId) {
+      throw new SpekoAdapterError("Speko agent ID is required", {
+        code: "speko_missing_agent_id",
+        status: 400,
+      });
+    }
+    const cached = this.agentCache.get(normalizedAgentId);
+    if (cached && cached.expiresAt > Date.now()) return cached.agent;
+    if (cached) this.agentCache.delete(normalizedAgentId);
+
+    let agent;
+    try {
+      agent = await this.getAgent(normalizedAgentId);
+    } catch (error) {
+      const status = Number(error?.status);
+      if (status === 404) {
+        throw new SpekoAdapterError("Speko agent was deleted or is not accessible", {
+          code: "speko_agent_not_found",
+          status: 404,
+        });
+      }
+      throw error;
+    }
+    if (!agent || String(agent.id || "").trim() !== normalizedAgentId) {
+      throw new SpekoAdapterError("Configured Speko agent was not found", {
+        code: "speko_agent_not_found",
+        status: 404,
+      });
+    }
+    this.agentCache.set(normalizedAgentId, {
+      agent,
+      expiresAt: Date.now() + this.agentCacheTtlMs,
+    });
+    return agent;
+  }
+
   async listAgentTools(agentId, options = {}) {
     this.validateConfig({ requireWebhook: false, requireAgent: false });
     const normalizedAgentId = String(agentId || "").trim();
@@ -663,7 +810,9 @@ class SpekoVoiceAdapter {
       });
     }
     const client = await this.getClient();
-    return client.agents.create(params);
+    const agent = await client.agents.create(params);
+    this.invalidateAgentCache();
+    return agent;
   }
 
   async updateAgent(agentId, params) {
@@ -682,7 +831,9 @@ class SpekoVoiceAdapter {
       });
     }
     const client = await this.getClient();
-    return client.agents.update(normalizedAgentId, params);
+    const agent = await client.agents.update(normalizedAgentId, params);
+    this.invalidateAgentCache(normalizedAgentId);
+    return agent;
   }
 
   async deleteAgent(agentId) {
@@ -695,7 +846,9 @@ class SpekoVoiceAdapter {
       });
     }
     const client = await this.getClient();
-    return client.agents.delete(normalizedAgentId);
+    const result = await client.agents.delete(normalizedAgentId);
+    this.invalidateAgentCache(normalizedAgentId);
+    return result;
   }
 
   async requestAgentLifecycle(agentId, suffix, options = {}) {
@@ -757,6 +910,29 @@ class SpekoVoiceAdapter {
     return this.requestAgentLifecycle(agentId, "draft");
   }
 
+  async getAgentDraftSummary(agentId) {
+    const normalizedAgentId = String(agentId || "").trim();
+    const [live, draft] = await Promise.all([
+      this.getAgent(normalizedAgentId),
+      this.getAgentDraft(normalizedAgentId),
+    ]);
+    const changedFields = Array.isArray(draft?.changed_fields)
+      ? draft.changed_fields.map((field) => String(field)).filter(Boolean)
+      : [];
+    return {
+      agent_id: normalizedAgentId,
+      live_configuration: live || null,
+      draft: draft || null,
+      has_draft: draft?.has_draft === true,
+      stale: draft?.stale === true,
+      draft_version_number: Number.isInteger(Number(draft?.draft_version_number))
+        ? Number(draft.draft_version_number)
+        : null,
+      changed_fields: changedFields,
+      live_deployment_unchanged: draft?.stale !== true,
+    };
+  }
+
   async updateAgentDraft(agentId, params) {
     if (!params || typeof params !== "object" || Array.isArray(params)) {
       throw new SpekoAdapterError("Speko agent draft must be an object", {
@@ -786,7 +962,13 @@ class SpekoVoiceAdapter {
   }
 
   async deployAgentDraft(agentId) {
-    return this.requestAgentLifecycle(agentId, "deploy", { method: "POST", body: {} });
+    const normalizedAgentId = String(agentId || "").trim();
+    const result = await this.requestAgentLifecycle(normalizedAgentId, "deploy", {
+      method: "POST",
+      body: {},
+    });
+    this.invalidateAgentCache(normalizedAgentId);
+    return result;
   }
 
   async rollbackAgent(agentId, targetVersionNumber) {
@@ -797,10 +979,13 @@ class SpekoVoiceAdapter {
         status: 400,
       });
     }
-    return this.requestAgentLifecycle(agentId, "rollback", {
+    const normalizedAgentId = String(agentId || "").trim();
+    const result = await this.requestAgentLifecycle(normalizedAgentId, "rollback", {
       method: "POST",
       body: { target_version_number: version },
     });
+    this.invalidateAgentCache(normalizedAgentId);
+    return result;
   }
 
   async listAgentCalls(agentId, params = {}) {
@@ -1448,9 +1633,12 @@ class SpekoVoiceAdapter {
     return client.webhooks.deliveries.redeliver(normalizedId);
   }
 
-  async directGet(path, params = {}) {
+  async directGet(path, params = {}, options = {}) {
     this.validateApiConfig();
-    const url = new URL(`${normalizeBaseUrl(this.config.baseUrl)}${path}`);
+    const baseUrl = options.service === "router"
+      ? SPEKO_ROUTER_BASE_URL
+      : normalizeBaseUrl(this.config.baseUrl);
+    const url = new URL(`${baseUrl}${path}`);
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === null || value === "") continue;
       if (Array.isArray(value)) {
@@ -1503,6 +1691,21 @@ class SpekoVoiceAdapter {
     }
   }
 
+  async listRouterModels(params = {}) {
+    const query = {};
+    if (params.kind !== undefined && params.kind !== "") {
+      const kind = String(params.kind).trim().toLowerCase();
+      if (!["stt", "tts", "llm", "s2s", "evaluation"].includes(kind)) {
+        throw new SpekoAdapterError("Speko model catalog kind is invalid", {
+          code: "speko_invalid_model_catalog_filter",
+          status: 400,
+        });
+      }
+      query.kind = kind;
+    }
+    return this.directGet("/v1/models", query, { service: "router" });
+  }
+
   async listSessions(params = {}) {
     const query = {};
     for (const key of [
@@ -1540,11 +1743,169 @@ class SpekoVoiceAdapter {
     return this.directGet(`/v1/sessions/${encodeURIComponent(normalizedId)}`);
   }
 
-  // Kept as an adapter-level alias for existing callers. The SDK's verified
-  // catalogue endpoint is /v1/voices; there is no separate TTS-model endpoint
-  // in @spekoai/sdk 0.5.7.
+  async listTtsVoiceCatalog(params = {}) {
+    const query = {};
+    const enumValues = {
+      use_case: new Set(["longform", "phone"]),
+      pace: new Set(["slow", "normal", "brisk", "fast"]),
+      gender: new Set(["male", "female", "neutral"]),
+      sort: new Set(["model_naturalness", "latency", "model_cost", "pace", "max_chars", "name"]),
+    };
+    for (const [key, values] of Object.entries(enumValues)) {
+      if (params[key] === undefined || params[key] === "") continue;
+      const value = String(params[key]).trim().toLowerCase();
+      if (!values.has(value)) {
+        throw new SpekoAdapterError(`Speko TTS voice ${key} is invalid`, {
+          code: "speko_invalid_tts_voice_filter",
+          status: 400,
+        });
+      }
+      query[key] = value;
+    }
+    for (const key of ["language", "vendor", "accent", "model", "benchmark_language"]) {
+      if (params[key] === undefined || params[key] === "") continue;
+      const value = String(params[key]).trim();
+      if (!value || value.length > 128) {
+        throw new SpekoAdapterError(`Speko TTS voice ${key} is invalid`, {
+          code: "speko_invalid_tts_voice_filter",
+          status: 400,
+        });
+      }
+      query[key] = value;
+    }
+    if (params.pace !== undefined && params.pace !== "") {
+      const pace = String(params.pace).trim().toLowerCase();
+      if (!["slow", "normal", "brisk", "fast"].includes(pace)) {
+        throw new SpekoAdapterError("Speko TTS voice pace is invalid", {
+          code: "speko_invalid_tts_voice_filter",
+          status: 400,
+        });
+      }
+      query.pace = pace;
+    }
+    if (params.quality !== undefined && params.quality !== "") {
+      const quality = Array.isArray(params.quality) ? params.quality : [params.quality];
+      if (quality.length > 16 || quality.some((value) => typeof value !== "string" || !value.trim() || value.length > 64)) {
+        throw new SpekoAdapterError("Speko TTS voice quality filters are invalid", {
+          code: "speko_invalid_tts_voice_filter",
+          status: 400,
+        });
+      }
+      query.quality = quality.map((value) => value.trim());
+    }
+    if (params.min_chars_per_call !== undefined && params.min_chars_per_call !== "") {
+      const minChars = Number(params.min_chars_per_call);
+      if (![5000, 7500, 10000, 20000].includes(minChars)) {
+        throw new SpekoAdapterError("Speko TTS voice character limit is invalid", {
+          code: "speko_invalid_tts_voice_filter",
+          status: 400,
+        });
+      }
+      query.min_chars_per_call = minChars;
+    }
+    if (params.limit !== undefined && params.limit !== "") {
+      const limit = Number(params.limit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new SpekoAdapterError("Speko TTS voice limit must be between 1 and 100", {
+          code: "speko_invalid_tts_voice_limit",
+          status: 400,
+        });
+      }
+      query.limit = limit;
+    }
+    if (params.order !== undefined && params.order !== "") {
+      const order = String(params.order).trim().toLowerCase();
+      if (!["asc", "desc"].includes(order)) {
+        throw new SpekoAdapterError("Speko TTS voice order is invalid", {
+          code: "speko_invalid_tts_voice_filter",
+          status: 400,
+        });
+      }
+      query.order = order;
+    }
+    for (const key of ["include_unmeasured"]) {
+      if (params[key] !== undefined && params[key] !== "") {
+        const value = String(params[key]).toLowerCase();
+        if (!["true", "false", "1", "0"].includes(value)) {
+          throw new SpekoAdapterError(`Speko TTS voice ${key} is invalid`, {
+            code: "speko_invalid_tts_voice_filter",
+            status: 400,
+          });
+        }
+        query[key] = value;
+      }
+    }
+    if (params.cursor !== undefined && params.cursor !== "") {
+      const cursor = String(params.cursor).trim();
+      if (!cursor || cursor.length > 1024) {
+        throw new SpekoAdapterError("Speko TTS voice cursor is invalid", {
+          code: "speko_invalid_tts_voice_cursor",
+          status: 400,
+        });
+      }
+      query.cursor = cursor;
+    }
+    return this.directGet("/v1/tts/voices", query);
+  }
+
+  // Preserve the existing /admin/speko/tts/voices response contract.
   async listTtsVoices(params = {}) {
     return this.listVoices(params);
+  }
+
+  async listTtsModels(params = {}) {
+    const query = {};
+    if (params.language !== undefined && params.language !== "") {
+      const language = String(params.language).trim();
+      if (!language || language.length > 64) {
+        throw new SpekoAdapterError("Speko TTS model language is invalid", {
+          code: "speko_invalid_tts_model_filter",
+          status: 400,
+        });
+      }
+      query.language = language;
+    }
+    if (params.use_case !== undefined && params.use_case !== "") {
+      const useCase = String(params.use_case).trim().toLowerCase();
+      if (!["longform", "phone"].includes(useCase)) {
+        throw new SpekoAdapterError("Speko TTS model use case is invalid", {
+          code: "speko_invalid_tts_model_filter",
+          status: 400,
+        });
+      }
+      query.use_case = useCase;
+    }
+    if (params.sort !== undefined && params.sort !== "") {
+      const sort = String(params.sort).trim().toLowerCase();
+      if (!["natural", "latency", "cost", "robustness"].includes(sort)) {
+        throw new SpekoAdapterError("Speko TTS model sort is invalid", {
+          code: "speko_invalid_tts_model_filter",
+          status: 400,
+        });
+      }
+      query.sort = sort;
+    }
+    if (params.order !== undefined && params.order !== "") {
+      const order = String(params.order).trim().toLowerCase();
+      if (!["asc", "desc"].includes(order)) {
+        throw new SpekoAdapterError("Speko TTS model order is invalid", {
+          code: "speko_invalid_tts_model_filter",
+          status: 400,
+        });
+      }
+      query.order = order;
+    }
+    if (params.include_unroutable !== undefined && params.include_unroutable !== "") {
+      const includeUnroutable = String(params.include_unroutable).toLowerCase();
+      if (!["true", "false", "1", "0"].includes(includeUnroutable)) {
+        throw new SpekoAdapterError("Speko TTS model include_unroutable filter is invalid", {
+          code: "speko_invalid_tts_model_filter",
+          status: 400,
+        });
+      }
+      query.include_unroutable = includeUnroutable;
+    }
+    return this.directGet("/v1/tts/models", query);
   }
 
   async createAgentTool(agentId, params) {

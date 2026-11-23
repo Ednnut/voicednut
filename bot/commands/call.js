@@ -1,5 +1,10 @@
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
+const { isCallOutcomeUncertain, getCallFailureMessage } = require('../utils/callError');
+const { normalizeSpekoAgentCatalog, normalizeSpekoVoiceCatalog } = require('../utils/callProviderCatalogs');
+const { buildOutboundCallPayload } = require('../utils/callPayload');
+const { sanitizeRecipientName, buildPersonalizedFirstMessage } = require('../utils/callGreeting');
+const { getPendingCallAttempt, savePendingCallAttempt, clearPendingCallAttempt, resolvePendingCallAttempt } = require('../db/db');
 const { getAccessProfile } = require('../utils/capabilities');
 const {
   getBusinessOptions,
@@ -49,8 +54,9 @@ const {
   setupStepMessage
 } = require('../utils/ui');
 
-async function notifyCallError(ctx, lines = []) {
+async function notifyCallError(ctx, lines = [], requestId = null) {
   const body = Array.isArray(lines) ? lines : [lines];
+  if (requestId) body.push(`Support reference: ${requestId}`);
   await ctx.reply(section('❌ Call Alert', body), {
     reply_markup: buildBackToMenuReplyMarkup(ctx, {
       backAction: 'CALL',
@@ -216,29 +222,6 @@ function replacePlaceholders(text = '', values = {}) {
   return output;
 }
 
-function sanitizeVictimName(rawName) {
-  if (!rawName) {
-    return null;
-  }
-  const cleaned = rawName.replace(/[^a-zA-Z0-9\\s'\\-]/g, '').trim();
-  return cleaned || null;
-}
-
-function buildPersonalizedFirstMessage(baseMessage, victimName, personaLabel) {
-  if (!victimName) {
-    return baseMessage;
-  }
-  const greeting = `Hello ${victimName}!`;
-  const trimmedBase = (baseMessage || '').trim();
-  if (!trimmedBase) {
-    const brandLabel = personaLabel || 'our team';
-    return `${greeting} Welcome to ${brandLabel}! For your security, we'll complete a quick verification to help protect your account from online fraud. If you've received your 6-digit one-time password by SMS, please enter it now.`;
-  }
-  const withoutExistingGreeting = trimmedBase.replace(/^hello[^.!?]*[.!?]?\\s*/i, '').trim();
-  const remainder = withoutExistingGreeting.length ? withoutExistingGreeting : trimmedBase;
-  return `${greeting} ${remainder}`;
-}
-
 async function getCallScriptById(scriptId) {
   const response = await httpClient.get(null, `${scriptsApiBase}/api/call-scripts/${scriptId}`, { timeout: 12000 });
   return response.data;
@@ -290,7 +273,66 @@ async function fetchCallScriptById(id) {
   return data.script;
 }
 
-async function selectCallScript(conversation, ctx, ensureActive) {
+async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureActive) {
+  const response = await httpClient.get(null, `${scriptsApiBase}/admin/speko/agents`, {
+    timeout: 10000,
+    headers: { 'x-admin-token': config.admin.apiToken },
+  });
+  ensureActive();
+  const { agents, defaultAgentId } = normalizeSpekoAgentCatalog(response?.data);
+  if (!agents.length) {
+    throw new Error('Speko returned no available agents.');
+  }
+  const listedAgentIds = new Set(agents.map((agent) => agent.id));
+  const selectableAgents = agents.slice(0, 20);
+  const agentIdByOption = new Map();
+  const agentOptions = selectableAgents.map((agent, index) => {
+    const optionId = `agent-${index}`;
+    agentIdByOption.set(optionId, agent.id);
+    return { id: optionId, label: `🧠 ${String(agent.label || agent.id).slice(0, 52)}` };
+  });
+  const scriptAgentId = String(script.speko_agent_id || '').trim();
+  if (scriptAgentId && !listedAgentIds.has(scriptAgentId)) {
+    await ctx.reply('⚠️ This script’s Speko agent is no longer in the workspace. Choose an available agent below.');
+  }
+  if ((scriptAgentId && listedAgentIds.has(scriptAgentId)) || (!scriptAgentId && defaultAgentId)) {
+    agentOptions.unshift({
+      id: 'script',
+      label: scriptAgentId
+        ? `Script agent template (${scriptAgentId.slice(0, 32)})`
+        : `Script default (${defaultAgentId.slice(0, 32)})`,
+    });
+  }
+  if (defaultAgentId) {
+    agentOptions.push({ id: 'default', label: `Workspace default (${defaultAgentId.slice(0, 32)})` });
+  }
+  agentOptions.push({ id: 'cancel', label: '❌ Cancel' });
+  const agentSelection = await askOptionWithButtons(
+    conversation,
+    ctx,
+    '🧠 *Speko agent selection*\nChoose an available agent or this script’s agent template.',
+    agentOptions,
+    { prefix: 'call-speko-agent', columns: 1, ensureActive }
+  );
+  ensureActive();
+  if (!agentSelection || agentSelection.id === 'cancel') {
+    throw new OperationCancelledError('Speko agent selection cancelled');
+  }
+  if (agentSelection.id === 'script') {
+    return {
+      speko_agent_id: scriptAgentId || defaultAgentId,
+      speko_agent_version: script.speko_agent_version || null,
+    };
+  }
+  if (agentSelection.id === 'default') {
+    return { speko_agent_id: defaultAgentId, speko_agent_version: null };
+  }
+  const selectedAgentId = agentIdByOption.get(agentSelection.id);
+  if (!selectedAgentId) throw new Error('Speko agent selection expired. Restart call setup and choose an available agent.');
+  return { speko_agent_id: selectedAgentId, speko_agent_version: null };
+}
+
+async function selectCallScript(conversation, ctx, ensureActive, providerSnapshot) {
   let scripts;
   try {
     scripts = await fetchCallScripts();
@@ -361,19 +403,11 @@ async function selectCallScript(conversation, ctx, ensureActive) {
   const scriptProfileRouting = resolveScriptProfileRouting(script);
   const scriptObjectiveTags = scriptProfileRouting.objectiveTags;
   if (scriptFlowTypes.includes('payment_collection')) {
-    let activeProvider = null;
-    try {
-      activeProvider = await getActiveCallProvider();
-      ensureActive();
-    } catch (error) {
-      console.warn('Failed to fetch active provider for payment flow guard:', error?.message || error);
-    }
-
-    if (activeProvider && activeProvider !== 'twilio') {
+    if (providerSnapshot !== 'twilio') {
       const providerGuard = await askOptionWithButtons(
         conversation,
         ctx,
-        `⚠️ *Payment flow selected*\nActive provider is *${activeProvider}*.\nPayment capture is most reliable on *twilio*.`,
+        `⚠️ *Payment flow selected*\nActive provider is *${providerSnapshot}*.\nPayment capture is most reliable on *twilio*.`,
         [
           { id: 'continue', label: '✅ Continue anyway' },
           { id: 'reselect', label: '↩️ Choose another script' },
@@ -410,6 +444,8 @@ async function selectCallScript(conversation, ctx, ensureActive) {
     prompt: filledPrompt,
     first_message: filledFirstMessage,
     voice_model: script.voice_model || null,
+    speko_agent_id: script.speko_agent_id || null,
+    speko_agent_version: script.speko_agent_version || null,
     script: script.name,
     script_id: script.id
   };
@@ -433,6 +469,24 @@ async function selectCallScript(conversation, ctx, ensureActive) {
   }
   if (scriptProfileRouting.purpose) {
     payloadUpdates.purpose = scriptProfileRouting.purpose;
+  }
+
+  if (providerSnapshot === 'speko') {
+    try {
+      Object.assign(payloadUpdates, await selectSpekoAgentForCall(
+        conversation,
+        ctx,
+        script,
+        ensureActive,
+      ));
+    } catch (error) {
+      if (error instanceof OperationCancelledError) throw error;
+      console.warn('Failed to load Speko agents:', error?.message || error);
+      if (/no available agents/i.test(String(error?.message || ''))) {
+        throw new Error('Speko has no selectable agents or verified default configured. Ask an administrator to configure an active agent before placing a call.');
+      }
+      throw new Error('Could not load Speko agents. Call setup was stopped; try again when the API is available.');
+    }
   }
 
   const summary = [
@@ -728,6 +782,28 @@ async function callFlow(conversation, ctx) {
     return update;
   };
 
+  let providerSnapshot = null;
+  let outboundPayload = null;
+  let outboundRequestStarted = false;
+  let outboundCallConfirmed = false;
+  const persistUncertainAttempt = async (requestId) => {
+    const attempt = {
+      telegram_id: String(ctx.from?.id || ''),
+      idempotency_key: String(outboundPayload?.idempotency_key || ''),
+      request_id: requestId,
+      provider: providerSnapshot,
+    };
+    try {
+      await savePendingCallAttempt(attempt);
+    } catch (persistError) {
+      console.error('Failed to persist uncertain call attempt:', {
+        code: persistError?.code || 'pending_call_attempt_persist_failed',
+        request_id: requestId,
+      });
+      if (ctx.session) ctx.session.pendingCallAttempt = attempt;
+    }
+  };
+
   try {
     await sendEphemeral(ctx, 'Starting call process…');
     const access = await getAccessProfile(ctx);
@@ -736,6 +812,87 @@ async function callFlow(conversation, ctx) {
       await ctx.reply('❌ Access denied. Your account is not authorized for this action.');
       return;
     }
+    const pendingAttempt =
+      await getPendingCallAttempt(ctx.from?.id) || ctx.session?.pendingCallAttempt || null;
+    ensureActive();
+    if (pendingAttempt) {
+      if (!access.isAdmin) {
+        await notifyCallError(
+          ctx,
+          'A previous call has an uncertain outcome. No new call was started. Contact an administrator and provide the support reference below.',
+          pendingAttempt.request_id,
+        );
+        return;
+      }
+      const review = await askOptionWithButtons(
+        conversation,
+        ctx,
+        '⚠️ A previous outbound call is still marked uncertain. Check its API outcome or reconcile it before clearing this block.',
+        [
+          { id: 'check-api', label: '🔎 Check API outcome' },
+          { id: 'keep', label: 'Keep blocked' },
+          { id: 'resolved', label: '✅ I verified the outcome' },
+        ],
+        { prefix: 'call-pending-review', columns: 1, ensureActive },
+      );
+      ensureActive();
+      if (review?.id === 'check-api') {
+        const key = String(pendingAttempt.idempotency_key || '').trim();
+        if (!key) {
+          await notifyCallError(ctx, 'This attempt has no stored lookup key. Keep it blocked and reconcile it from call history.', pendingAttempt.request_id);
+          return;
+        }
+        try {
+          const lookup = await httpClient.get(ctx, `${config.apiUrl}/api/call-attempts/${encodeURIComponent(key)}`, { timeout: 10000 });
+          ensureActive();
+          const result = lookup?.data || {};
+          if (result.attempt_status === 'completed' && result.call_sid) {
+            await clearPendingCallAttempt(ctx.from?.id);
+            if (ctx.session) delete ctx.session.pendingCallAttempt;
+            await ctx.reply(`✅ The API confirms call ${escapeMarkdown(result.call_sid)} was accepted${result.call_status ? ` (status: ${escapeMarkdown(result.call_status)})` : ''}. No new call was started.`);
+          } else {
+            const safeStatus = escapeMarkdown(result.attempt_status || 'unknown');
+            await notifyCallError(ctx, `The API reports this attempt as ${safeStatus}${result.call_sid ? ` for call ${escapeMarkdown(result.call_sid)}` : ''}. Keep it blocked until the provider outcome is confirmed.`, pendingAttempt.request_id);
+          }
+        } catch (lookupError) {
+          ensureActive();
+          await notifyCallError(ctx, 'The API could not confirm this attempt. It remains blocked; check call history or retry the lookup later.', httpClient.getRequestId(lookupError) || pendingAttempt.request_id);
+        }
+        return;
+      }
+      if (review?.id !== 'resolved') {
+        await notifyCallError(ctx, 'No new call was started. The previous attempt remains blocked until it is reconciled.', pendingAttempt.request_id);
+        return;
+      }
+      await ctx.reply('Describe how the previous call outcome was verified (at least 10 characters).');
+      const reasonUpdate = await conversation.wait();
+      ensureActive();
+      const resolutionReason = String(reasonUpdate?.message?.text || '').trim();
+      if (resolutionReason.length < 10 || resolutionReason.length > 500) {
+        await notifyCallError(ctx, 'The reconciliation note must be between 10 and 500 characters. The previous attempt remains blocked.', pendingAttempt.request_id);
+        return;
+      }
+      await resolvePendingCallAttempt(ctx.from?.id, ctx.from?.id, resolutionReason);
+      if (ctx.session) delete ctx.session.pendingCallAttempt;
+      console.info('Pending outbound call block cleared after administrator verification:', {
+        telegram_id: String(ctx.from?.id || ''),
+        provider: pendingAttempt.provider || null,
+        request_id: pendingAttempt.request_id || null,
+      });
+      await ctx.reply('✅ The previous call outcome was recorded as reconciled. Restart /call when ready; this flow will not create a call automatically.');
+      return;
+    }
+    try {
+      providerSnapshot = await getActiveCallProvider();
+      ensureActive();
+    } catch (error) {
+      console.warn('Failed to fetch active provider for call setup:', error?.message || error);
+      throw new Error('Could not verify the active call provider. Call setup was stopped; try again when the API is available.');
+    }
+    if (!providerSnapshot) {
+      throw new Error('The API did not report an active call provider. Call setup was stopped until provider status is available.');
+    }
+    providerSnapshot = String(providerSnapshot).toLowerCase();
     flow.touch('authorized');
 
     const businessOptions = await getBusinessOptions();
@@ -776,13 +933,13 @@ async function callFlow(conversation, ctx) {
       await ctx.reply(`👤 Using victim name: ${victimName}`);
     } else {
       await ctx.reply(setupStepMessage('Caller details', [
-        'Enter the victim name as it should be spoken on the call.',
+        'Enter the recipient name as it should be spoken in the opening greeting.',
         'Type `skip` to leave blank.'
       ]), { parse_mode: 'Markdown' });
       const nameMsg = await waitForMessage();
       const providedName = nameMsg?.message?.text?.trim();
       if (providedName && providedName.toLowerCase() !== 'skip') {
-        const sanitized = sanitizeVictimName(providedName);
+        const sanitized = sanitizeRecipientName(providedName);
         if (sanitized) {
           victimName = sanitized;
           flow.touch('victim-name');
@@ -815,7 +972,7 @@ async function callFlow(conversation, ctx) {
 
     let configuration = null;
     if (configurationMode.id === 'script') {
-      const selection = await selectCallScript(conversation, ctx, ensureActive);
+      const selection = await selectCallScript(conversation, ctx, ensureActive, providerSnapshot);
       if (selection?.status === 'ok') {
         configuration = selection;
       } else if (selection?.status === 'cancel') {
@@ -868,14 +1025,33 @@ async function callFlow(conversation, ctx) {
       });
       return;
     }
+    if (providerSnapshot === 'speko' && configurationMode.id === 'custom') {
+      try {
+        configuration.payloadUpdates = configuration.payloadUpdates || {};
+        Object.assign(configuration.payloadUpdates, await selectSpekoAgentForCall(
+          conversation,
+          ctx,
+          {},
+          ensureActive,
+        ));
+      } catch (error) {
+        if (error instanceof OperationCancelledError) throw error;
+        console.warn('Failed to load Speko agents for custom call:', error?.message || error);
+        throw new Error(/no available agents/i.test(String(error?.message || ''))
+          ? 'Speko has no selectable agents or verified default configured. Ask an administrator to configure an active agent before placing a call.'
+          : 'Could not load Speko agents. Call setup was stopped; try again when the API is available.');
+      }
+    }
     flow.touch('configuration-ready');
 
-    const payload = {
+    const payload = buildOutboundCallPayload({
       number,
-      user_chat_id: ctx.from.id.toString(),
-      customer_name: victimName || null,
-      ...configuration.payloadUpdates
-    };
+      userChatId: ctx.from.id,
+      customerName: victimName,
+      payloadUpdates: configuration.payloadUpdates,
+      provider: providerSnapshot,
+    });
+    outboundPayload = payload;
 
     payload.business_id = payload.business_id || config.defaultBusinessId;
     payload.purpose = payload.purpose || config.defaultPurpose;
@@ -898,13 +1074,7 @@ async function callFlow(conversation, ctx) {
       : [];
 
     const defaultVoice = config.defaultVoiceModel;
-    let activeProviderForVoice = null;
-    try {
-      activeProviderForVoice = await getActiveCallProvider();
-      ensureActive();
-    } catch (error) {
-      console.warn('Failed to fetch active provider for voice selection:', error?.message || error);
-    }
+    const activeProviderForVoice = providerSnapshot;
 
     let availableVoiceModels = [];
     if (String(activeProviderForVoice || '').toLowerCase() === 'speko') {
@@ -916,22 +1086,13 @@ async function callFlow(conversation, ctx) {
           },
         });
         ensureActive();
-        const entries = Array.isArray(response?.data?.voices?.voices)
-          ? response.data.voices.voices
-          : [];
-        availableVoiceModels = entries
-          .map((entry) => ({
-            id: String(entry?.id || '').trim(),
-            label: String(entry?.name || entry?.id || '').trim(),
-            description: String(entry?.vendor || '').trim(),
-            gender: 'unknown',
-            style: 'balanced',
-          }))
-          .filter((entry) => entry.id);
+        availableVoiceModels = normalizeSpekoVoiceCatalog(response?.data);
+        if (!availableVoiceModels.length) {
+          await ctx.reply('ℹ️ Speko returned no selectable voices. Auto voice selection is still available.');
+        }
       } catch (error) {
         console.warn('Failed to fetch Speko voice catalogue:', error?.message || error);
-        const voiceCatalog = await fetchVoiceModelCatalog(ctx);
-        availableVoiceModels = Array.isArray(voiceCatalog.models) ? voiceCatalog.models : [];
+        throw new Error('Could not load Speko voices. Call setup was stopped; try again when the API is available.');
       }
     } else {
       const voiceCatalog = await fetchVoiceModelCatalog(ctx);
@@ -949,15 +1110,15 @@ async function callFlow(conversation, ctx) {
         models: availableVoiceModels,
         topOptions: [
           { id: 'auto', label: '⚙️ Auto (best for flow)' },
-          ...(scriptVoiceModel
+          ...(scriptVoiceModel && (activeProviderForVoice !== 'speko' || availableVoiceModels.some((entry) => entry.id === scriptVoiceModel))
             ? [{ id: 'script', label: `🎤 Script voice (${scriptVoiceModel})` }]
             : []),
-          ...(defaultVoice && defaultVoice !== scriptVoiceModel
+          ...(activeProviderForVoice !== 'speko' && defaultVoice && defaultVoice !== scriptVoiceModel
             ? [{ id: 'default', label: `🎧 Default voice (${defaultVoice})` }]
             : []),
         ],
         bottomOptions: [
-          { id: 'custom', label: '✍️ Custom voice id' },
+          ...(activeProviderForVoice === 'speko' ? [] : [{ id: 'custom', label: '✍️ Custom voice id' }]),
           { id: 'cancel', label: '❌ Cancel' },
         ],
         prefix: 'call-voice',
@@ -1007,12 +1168,70 @@ async function callFlow(conversation, ctx) {
       personaLabel
     );
 
-    let activeProvider = null;
+    const activeProvider = providerSnapshot;
+    let sharedToolSummary = 'Unavailable';
     try {
-      activeProvider = await getActiveCallProvider();
+      const toolQuery = new URLSearchParams({ provider: String(activeProvider || '') });
+      if (activeProvider === 'speko' && payload.speko_agent_id) {
+        toolQuery.set('agent_id', String(payload.speko_agent_id));
+      }
+      const toolResponse = await httpClient.get(
+        ctx,
+        `${scriptsApiBase}/admin/call-tools?${toolQuery.toString()}`,
+        { timeout: 10000 },
+      );
       ensureActive();
+      const toolData = toolResponse?.data;
+      if (toolData?.success === true && Array.isArray(toolData.tools)) {
+        const toolMode = toolData.mode === 'signed_webhook'
+          ? 'provider callback'
+          : (toolData.mode === 'native_runtime' ? 'Voicednut runtime' : 'unsupported');
+        sharedToolSummary = toolData.mode === 'unsupported'
+          ? 'Not supported'
+          : `${toolData.tools.length} shared tools (${toolMode})`;
+        if (Array.isArray(toolData.agent_tools)) {
+          const configured = toolData.agent_tools.filter((tool) => tool.configured === true).length;
+          sharedToolSummary += `; ${configured}/${toolData.agent_tools.length} enabled on agent`;
+        }
+      }
     } catch (error) {
-      console.warn('Failed to fetch active provider for launch summary:', error?.message || error);
+      ensureActive();
+      console.warn('Could not load shared tool capability summary:', error?.code || error?.response?.status || 'unavailable');
+    }
+    if (activeProvider === 'speko') {
+      const query = new URLSearchParams({
+        agent_id: String(payload.speko_agent_id || '').trim(),
+        voice_id: String(payload.voice_model || '').trim(),
+        number: String(number || '').trim(),
+      });
+      try {
+        const preflight = await httpClient.get(
+          ctx,
+          `${scriptsApiBase}/admin/speko/call-preflight?${query.toString()}`,
+          { timeout: 15000 },
+        );
+        ensureActive();
+        if (preflight?.data?.success !== true) {
+          const failedChecks = Array.isArray(preflight?.data?.checks)
+            ? preflight.data.checks.filter((check) => check?.ready === false)
+            : [];
+          const summary = failedChecks.map((check) =>
+            `• ${escapeMarkdown(String(check.key || 'setup'))}: ${escapeMarkdown(String(check.code || 'not_ready'))}`,
+          ).join('\n');
+          await ctx.reply(`⚠️ Speko call preflight failed. No call was submitted.${summary ? `\n${summary}` : ''}`);
+          return;
+        }
+      } catch (error) {
+        ensureActive();
+        const failedChecks = Array.isArray(error?.response?.data?.checks)
+          ? error.response.data.checks.filter((check) => check?.ready === false)
+          : [];
+        const summary = failedChecks.map((check) =>
+          `• ${escapeMarkdown(String(check.key || 'setup'))}: ${escapeMarkdown(String(check.code || 'not_ready'))}`,
+        ).join('\n');
+        await ctx.reply(`⚠️ Speko setup could not be verified. No call was submitted.${summary ? `\n${summary}` : ''}`);
+        return;
+      }
     }
 
     const toneValue = payload.emotion || 'auto';
@@ -1026,7 +1245,7 @@ async function callFlow(conversation, ctx) {
 
     const detailLines = [
       buildLine('📋', 'To', number),
-      victimName ? buildLine('👤', 'Victim', escapeMarkdown(victimName)) : null,
+      victimName ? buildLine('👤', 'Recipient', escapeMarkdown(victimName)) : null,
       buildLine('🧩', 'Script', escapeMarkdown(scriptName)),
       scriptFlowLabel ? buildLine('🧭', 'Flow', escapeMarkdown(scriptFlowLabel)) : null,
       buildLine('🪪', 'Attached profile', escapeMarkdown(attachedProfile || 'None')),
@@ -1034,8 +1253,13 @@ async function callFlow(conversation, ctx) {
         ? buildLine('🏷️', 'Objective tags', escapeMarkdown(scriptObjectiveTags.join(', ')))
         : null,
       buildLine('🎤', 'Voice', escapeMarkdown(payload.voice_model || 'Auto (best for flow)')),
+      payload.speko_agent_id
+        ? buildLine('🧠', 'Speko agent', escapeMarkdown(payload.speko_agent_id))
+        : null,
       payload.purpose ? buildLine('🎯', 'Purpose', escapeMarkdown(payload.purpose)) : null,
       buildLine('📡', 'Provider', escapeMarkdown(providerLabel)),
+      buildLine('🧰', 'Shared tools', escapeMarkdown(sharedToolSummary)),
+      buildLine('🗨️', 'Opening greeting', escapeMarkdown(payload.first_message)),
       buildLine('🔒', 'Profile lock', escapeMarkdown(formatCallProfileLockState(payload.conversation_profile_lock))),
       buildLine('🧩', 'Placeholder values', escapeMarkdown(placeholderSummary)),
       buildLine('🪜', 'Follow-up mode', escapeMarkdown(expectedFollowUpMode))
@@ -1116,6 +1340,22 @@ async function callFlow(conversation, ctx) {
     }
     await sendEphemeral(ctx, '⏳ Making the call…');
 
+    let providerBeforeSubmit;
+    try {
+      providerBeforeSubmit = await getActiveCallProvider();
+      ensureActive();
+    } catch (error) {
+      console.warn('Failed to revalidate provider before call submission:', error?.message || error);
+      const providerError = new Error('Could not verify the active provider before submission. No call was submitted; restart setup when the API is available.');
+      providerError.userMessage = providerError.message;
+      throw providerError;
+    }
+    if (String(providerBeforeSubmit || '').toLowerCase() !== providerSnapshot) {
+      const providerError = new Error('Call provider changed during setup. No call was submitted; restart setup using the current provider.');
+      providerError.userMessage = providerError.message;
+      throw providerError;
+    }
+
     const payloadForLog = { ...payload };
     if (payloadForLog.prompt) {
       payloadForLog.prompt = `${payloadForLog.prompt.substring(0, 50)}${payloadForLog.prompt.length > 50 ? '...' : ''}`;
@@ -1127,70 +1367,107 @@ async function callFlow(conversation, ctx) {
     const release = registerAbortController(ctx, controller);
     let data;
     try {
+      outboundRequestStarted = true;
       const response = await httpClient.post(ctx, `${config.apiUrl}/outbound-call`, payload, {
         headers: {
           'Content-Type': 'application/json'
         },
         timeout: 30000,
-        signal: controller.signal
+        signal: controller.signal,
+        retry: { retries: 0 }
       });
       data = response?.data;
+      outboundCallConfirmed = Boolean(data?.success && data?.call_sid);
       ensureActive();
     } finally {
       release();
     }
     if (data?.success && data.call_sid) {
+      await clearPendingCallAttempt(ctx.from?.id);
+      if (ctx.session) delete ctx.session.pendingCallAttempt;
       flow.touch('completed');
+      await ctx.reply(`✅ Call accepted by ${toTitleCase(providerSnapshot)}. I’ll send status updates as they arrive.\nCall reference: ${escapeMarkdown(data.call_sid)}`);
     } else {
-      await ctx.reply('⚠️ Call was sent but response format unexpected. Check logs.', {
-        reply_markup: buildBackToMenuReplyMarkup(ctx, {
-          backAction: 'CALL',
-          backLabel: '⬅️ Back to Call'
-        })
-      });
+      const requestId = httpClient.getRequestId({ response: { data } });
+      await persistUncertainAttempt(requestId);
+      await notifyCallError(ctx, 'The API response did not confirm the call. Check call history before trying again; no second call can be started until this attempt is reconciled.', requestId);
     }
   } catch (error) {
     if (error instanceof OperationCancelledError || error?.name === 'AbortError' || error?.name === 'CanceledError') {
+      if (outboundRequestStarted && !outboundCallConfirmed) {
+        await persistUncertainAttempt(httpClient.getRequestId(error));
+      } else if (outboundCallConfirmed) {
+        await clearPendingCallAttempt(ctx.from?.id).catch(() => {});
+      }
       console.log('Call flow cancelled');
       return;
     }
 
+    const requestId = httpClient.getRequestId(error);
+    const uncertainSubmission =
+      isCallOutcomeUncertain(error.response?.data) ||
+      (error.response?.status >= 500 && error.response?.data?.uncertain !== false) ||
+      (!error.response && Boolean(error.request)) ||
+      error.response?.data?.code === 'idempotency_in_progress';
+    if (uncertainSubmission) {
+      await persistUncertainAttempt(requestId);
+    }
     console.error('Call error:', {
-      message: error.message,
       status: error.response?.status,
-      statusText: error.response?.statusText
+      code: error.response?.data?.code || error.code || 'call_request_failed',
+      request_id: requestId,
     });
 
     let handled = false;
     if (error.response) {
       const status = error.response.status;
       const apiError = (error.response.data?.error || '').toString();
+      const callFailureMessage = getCallFailureMessage(status, error.response.data);
       const unknownBusinessMatch = apiError.match(/Unknown business_id "([^"]+)"/i);
-      if (unknownBusinessMatch) {
+      if (isCallOutcomeUncertain(error.response.data)) {
+        await notifyCallError(
+          ctx,
+          callFailureMessage,
+          requestId,
+        );
+        handled = true;
+      } else if (unknownBusinessMatch) {
         const invalidId = unknownBusinessMatch[1];
-        await notifyCallError(ctx, `${tipLine('🧩', `Unrecognized service “${escapeMarkdown(invalidId)}”. Choose a valid profile.`)}`);
+        await notifyCallError(ctx, `${tipLine('🧩', `Unrecognized service “${escapeMarkdown(invalidId)}”. Choose a valid profile.`)}`, requestId);
+        handled = true;
+      } else if (callFailureMessage && status < 500) {
+        await notifyCallError(ctx, `${tipLine('🔍', escapeMarkdown(callFailureMessage))}`, requestId);
         handled = true;
       } else if (status === 400) {
-        await notifyCallError(ctx, 'Invalid request. Check the provided details and try again.');
+        await notifyCallError(ctx, 'Invalid request. Check the provided details and try again.', requestId);
         handled = true;
       } else if (status === 401 || status === 403) {
-        await notifyCallError(ctx, 'Not authorized. Check the ADMIN token / API secret.');
+        await notifyCallError(ctx, 'Not authorized. Check the ADMIN token / API secret.', requestId);
         handled = true;
-      } else if (status === 503) {
-        await notifyCallError(ctx, 'Service unavailable. Please try again shortly.');
+      } else if (status >= 500) {
+        await notifyCallError(
+          ctx,
+          callFailureMessage,
+          requestId,
+        );
         handled = true;
       }
 
       if (!handled) {
         const errorData = error.response.data;
-        await notifyCallError(ctx, `${tipLine('🔍', `Call failed with status ${status}: ${escapeMarkdown(errorData?.error || error.response.statusText)}`)}`);
+        const userMessage = callFailureMessage || `Call failed with status ${status}: ${errorData?.error || error.response.statusText}`;
+        await notifyCallError(ctx, `${tipLine('🔍', escapeMarkdown(userMessage))}`, requestId);
         handled = true;
       }
     } else if (error.request) {
-      await notifyCallError(ctx, httpClient.getUserMessage(error, 'API unreachable. Please try again.'));
+      await notifyCallError(
+        ctx,
+        'The connection ended before the call was confirmed. The provider may have accepted it. Check call history and do not create another call until the outcome is confirmed.',
+        requestId,
+      );
       handled = true;
     } else {
-      await notifyCallError(ctx, httpClient.getUserMessage(error, `Unexpected error: ${escapeMarkdown(error.message)}`));
+      await notifyCallError(ctx, httpClient.getUserMessage(error, `Unexpected error: ${escapeMarkdown(error.message)}`), requestId);
       handled = true;
     }
 

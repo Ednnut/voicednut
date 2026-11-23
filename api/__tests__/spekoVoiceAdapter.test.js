@@ -134,6 +134,9 @@ describe("Speko voice adapter", () => {
     let request;
     const adapter = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async (url, options) => {
         request = { url, options };
         return createResponse(201, {
@@ -147,7 +150,7 @@ describe("Speko voice adapter", () => {
       callId: "voicednut_123",
       to: "+12015550123",
       systemPrompt: "Agent prompt",
-      firstMessage: "Hello",
+      firstMessage: "Hello Mary Jane!",
       idempotencyKey: "operation-123",
       webhookTags: { ignored: "untrusted" },
       voice: "ignored",
@@ -160,7 +163,7 @@ describe("Speko voice adapter", () => {
       from: "+12015550199",
       agentId: "agent_test",
       systemPrompt: "Agent prompt",
-      firstMessage: "Hello",
+      firstMessage: "Hello Mary Jane!",
       metadata: { voicednut_call_id: "voicednut_123" },
       maxDurationSeconds: 300,
       ringTimeoutSeconds: 45,
@@ -169,10 +172,41 @@ describe("Speko voice adapter", () => {
     assert.equal(result.status, "dialing");
   });
 
+  it("rejects a stale configured default agent before submitting a call", async () => {
+    let submitted = false;
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async () => { throw Object.assign(new Error("Not found"), { status: 404 }); } },
+      }),
+      fetch: async () => {
+        submitted = true;
+        return createResponse(201, { sessionId: "unexpected" });
+      },
+    });
+
+    await assert.rejects(
+      adapter.dial({
+        to: "+12015550123",
+        idempotencyKey: "operation_stale_default",
+      }),
+      { code: "speko_agent_not_found", status: 404 },
+    );
+    assert.equal(submitted, false);
+  });
+
   it("passes through documented per-call settings and rejects unsupported fields", async () => {
     let requestBody;
     const adapter = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+        voices: {
+          list: async () => ({
+            voices: [{ id: "voice_123", name: "Support" }],
+          }),
+        },
+      }),
       fetch: async (_url, options) => {
         requestBody = JSON.parse(options.body);
         return createResponse(201, { sessionId: "session_456" });
@@ -218,10 +252,128 @@ describe("Speko voice adapter", () => {
     );
   });
 
+  it("validates per-call Speko voices through the catalogue", async () => {
+    let voiceLookups = 0;
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+        voices: {
+          list: async () => {
+            voiceLookups += 1;
+            return { voices: [{ id: "voice_valid", name: "Valid voice" }] };
+          },
+        },
+      }),
+      fetch: async (_url, options) => createResponse(201, {
+        sessionId: "session_voice",
+        status: "dialing",
+        callControlId: JSON.parse(options.body).callControlId || null,
+      }),
+    });
+
+    await adapter.dial({
+      callId: "voicednut_voice",
+      to: "+12015550123",
+      idempotencyKey: "operation_voice",
+      spekoOptions: { voice: "voice_valid" },
+    });
+    await adapter.dial({
+      callId: "voicednut_voice_cached",
+      to: "+12015550123",
+      idempotencyKey: "operation_voice_cached",
+      spekoOptions: { voice: "voice_valid" },
+    });
+    assert.equal(voiceLookups, 1);
+
+    await assert.rejects(
+      adapter.dial({
+        to: "+12015550123",
+        idempotencyKey: "operation_voice_missing",
+        spekoOptions: { voice: "voice_missing" },
+      }),
+      { code: "speko_voice_not_found" },
+    );
+  });
+
+  it("validates and sends a per-call Speko agent override", async () => {
+    let requestBody;
+    let agentLookups = 0;
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: {
+          get: async (agentId) => {
+            agentLookups += 1;
+            return { id: agentId, name: "Sales" };
+          },
+        },
+      }),
+      fetch: async (_url, options) => {
+        requestBody = JSON.parse(options.body);
+        return createResponse(201, { sessionId: "session_override" });
+      },
+    });
+
+    await adapter.dial({
+      callId: "voicednut_override",
+      to: "+12015550123",
+      idempotencyKey: "operation_override",
+      spekoOptions: { agentId: "agent_sales", agentVersion: 3 },
+    });
+
+    assert.equal(requestBody.agentId, "agent_sales");
+    assert.equal(requestBody.agentVersion, 3);
+    assert.equal(agentLookups, 1);
+
+    await adapter.dial({
+      callId: "voicednut_override_cached",
+      to: "+12015550123",
+      idempotencyKey: "operation_override_cached",
+      agentId: "agent_sales",
+    });
+    assert.equal(agentLookups, 1);
+
+    await assert.rejects(
+      adapter.dial({
+        to: "+12015550123",
+        idempotencyKey: "operation_missing_agent",
+        spekoOptions: { agentId: "" },
+      }),
+      { code: "speko_invalid_agent_id" },
+    );
+  });
+
+  it("builds a read-only live-and-draft agent summary", async () => {
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: {
+          get: async (agentId) => ({ id: agentId, name: "Support" }),
+        },
+      }),
+    });
+    adapter.requestAgentLifecycle = async (_agentId, suffix) => ({
+      has_draft: suffix === "draft",
+      stale: false,
+      draft_version_number: 4,
+      changed_fields: ["systemPrompt"],
+    });
+
+    const summary = await adapter.getAgentDraftSummary("agent_support");
+    assert.equal(summary.agent_id, "agent_support");
+    assert.equal(summary.has_draft, true);
+    assert.equal(summary.draft_version_number, 4);
+    assert.deepEqual(summary.changed_fields, ["systemPrompt"]);
+  });
+
   it("reconciles a pending call by Voicednut metadata before attempting another dial", async () => {
     const requests = [];
     const adapter = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async (url, options) => {
         requests.push({ url: String(url), options });
         if (options.method === "GET") {
@@ -258,6 +410,9 @@ describe("Speko voice adapter", () => {
     const requests = [];
     const adapter = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async (url, options) => {
         requests.push({ url: String(url), options });
         return options.method === "GET"
@@ -305,6 +460,9 @@ describe("Speko voice adapter", () => {
   it("marks ambiguous transport and idempotency outcomes as uncertain", async () => {
     const networkFailure = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async () => {
         throw new Error("transport closed");
       },
@@ -321,6 +479,9 @@ describe("Speko voice adapter", () => {
 
     const idempotencyPending = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async () =>
         createResponse(409, { code: "IDEMPOTENCY_KEY_IN_PROGRESS" }),
     });
@@ -403,6 +564,9 @@ describe("Speko voice adapter", () => {
     let sentBody;
     const adapter = new SpekoVoiceAdapter({
       config: { ...validConfig, agentVersion: 4 },
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async (_url, options) => {
         sentBody = JSON.parse(options.body);
         return createResponse(201, { sessionId: "session_versioned" });
@@ -413,6 +577,9 @@ describe("Speko voice adapter", () => {
 
     const rateLimited = new SpekoVoiceAdapter({
       config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
       fetch: async () => createResponse(429, {
         code: "RATE_LIMITED",
         retryable: true,
@@ -528,6 +695,51 @@ describe("Speko voice adapter", () => {
       ["agents.get", "agent_test"],
       ["agents.tools.list", "agent_test", undefined, { available: true }],
     ]);
+  });
+
+  it("reads the documented TTS model and voice catalogs with validated filters", async () => {
+    const requests = [];
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      fetch: async (url, options) => {
+        requests.push({ url: new URL(url), options });
+        return createResponse(200, { data: [], models: {} });
+      },
+    });
+
+    await adapter.listTtsModels({ use_case: "phone", sort: "latency", order: "asc" });
+    await adapter.listTtsVoiceCatalog({
+      language: "en-US",
+      quality: ["no_hiss", "steady_to_end"],
+      model: "cartesia:sonic-3.5",
+      limit: 50,
+    });
+    await adapter.listRouterModels({ kind: "llm" });
+
+    assert.equal(requests[0].url.pathname, "/v1/tts/models");
+    assert.equal(requests[0].url.searchParams.get("use_case"), "phone");
+    assert.equal(requests[0].url.searchParams.get("sort"), "latency");
+    assert.equal(requests[1].url.pathname, "/v1/tts/voices");
+    assert.deepEqual(requests[1].url.searchParams.getAll("quality"), ["no_hiss", "steady_to_end"]);
+    assert.equal(requests[1].url.searchParams.get("model"), "cartesia:sonic-3.5");
+    assert.equal(requests[2].url.origin, "https://router.speko.dev");
+    assert.equal(requests[2].url.pathname, "/v1/models");
+    assert.equal(requests[2].url.searchParams.get("kind"), "llm");
+    assert.equal(requests[2].options.headers.authorization, "Bearer test-key");
+
+    await assert.rejects(
+      adapter.listTtsModels({ sort: "unknown" }),
+      { code: "speko_invalid_tts_model_filter", status: 400 },
+    );
+    await assert.rejects(
+      adapter.listTtsVoiceCatalog({ limit: 1000 }),
+      { code: "speko_invalid_tts_voice_limit", status: 400 },
+    );
+    await assert.rejects(
+      adapter.listRouterModels({ kind: "unknown" }),
+      { code: "speko_invalid_model_catalog_filter", status: 400 },
+    );
+    assert.equal(requests.length, 3);
   });
 
   it("supports explicit agent, tool, and human call-control SDK operations", async () => {
@@ -900,6 +1112,7 @@ describe("Speko webhook verification and lifecycle mapping", () => {
     let sequence = 0;
     let duplicate = false;
     let recordedMetrics = 0;
+    const recordedStatuses = [];
     const handler = createSpekoWebhookHandler({
       config: { speko: { webhookSecret: validConfig.webhookSecret } },
       shouldProcessProviderEventAsync: async () => !duplicate,
@@ -918,8 +1131,9 @@ describe("Speko webhook verification and lifecycle mapping", () => {
       recordSpekoWebhookMetric: async () => {
         recordedMetrics += 1;
       },
-      recordCallStatus: async () => {
+      recordCallStatus: async (...args) => {
         processed += 1;
+        recordedStatuses.push(args);
         if (processed === 1) throw new Error("temporary DB failure");
       },
     });
@@ -946,6 +1160,11 @@ describe("Speko webhook verification and lifecycle mapping", () => {
     assert.equal(sequence, 7);
     assert.equal(processed, 2);
     assert.equal(recordedMetrics, 1);
+    assert.match(recordedStatuses[0][3].notification_dedupe_key, /^speko:[a-f0-9]{64}$/);
+    assert.equal(
+      recordedStatuses[0][3].notification_dedupe_key,
+      recordedStatuses[1][3].notification_dedupe_key,
+    );
 
     duplicate = true;
     const third = makeResponse();

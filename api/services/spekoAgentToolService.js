@@ -1,16 +1,16 @@
 const crypto = require("node:crypto");
 const { connectorPackTools } = require("../functions/connectorPacks");
+const {
+  FunctionExecutionService,
+  SPEKO_INITIAL_TOOL_SET,
+  validateFunctionArguments,
+} = require("../functions/FunctionExecutionService");
 const { verifySpekoAgentToolWebhook } = require("../adapters/spekoWebhookSecurity");
 
 const TOOL_TIMEOUT_MS = 3500;
 const MAX_REQUEST_BYTES = 32 * 1024;
 const MAX_RESULT_BYTES = 8 * 1024;
-const ALLOWED_TOOL_NAMES = new Set([
-  "kb_search",
-  "runbook_lookup",
-  "policy_lookup",
-  "product_doc_lookup",
-]);
+const ALLOWED_TOOL_NAMES = SPEKO_INITIAL_TOOL_SET;
 const ALLOWED_ENVELOPE_KEYS = new Set([
   "tool",
   "args",
@@ -19,15 +19,13 @@ const ALLOWED_ENVELOPE_KEYS = new Set([
   "tool_call_id",
 ]);
 
-const toolSchemas = new Map(
-  connectorPackTools
-    .filter((entry) => {
-      const name = String(entry?.function?.name || "");
-      const connector = entry?.function?.connector || {};
-      return ALLOWED_TOOL_NAMES.has(name) && connector.class === "read";
-    })
-    .map((entry) => [entry.function.name, entry.function.parameters]),
-);
+const functionExecutionService = new FunctionExecutionService({
+  provider: "speko",
+  tools: connectorPackTools,
+  maxDurationMs: TOOL_TIMEOUT_MS,
+  maxResultBytes: MAX_RESULT_BYTES,
+  maxExecutions: 8,
+});
 
 function fail(code, status = 400) {
   const error = new Error(code);
@@ -37,68 +35,19 @@ function fail(code, status = 400) {
 }
 
 function validateJsonValue(value, schema, path = "args", depth = 0) {
-  if (depth > 12) throw fail("speko_tool_arguments_too_deep");
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
-    throw fail("speko_tool_schema_invalid", 500);
-  }
-  const type = schema.type;
-  if (type === "object") {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw fail("speko_tool_arguments_invalid");
-    }
-    const properties = schema.properties || {};
-    const keys = Object.keys(value);
-    if (keys.some((key) => !Object.prototype.hasOwnProperty.call(properties, key))) {
-      throw fail("speko_tool_arguments_unknown_property");
-    }
-    for (const required of schema.required || []) {
-      if (!Object.prototype.hasOwnProperty.call(value, required)) {
-        throw fail("speko_tool_arguments_missing_property");
-      }
-    }
-    for (const [key, child] of Object.entries(value)) {
-      validateJsonValue(child, properties[key], `${path}.${key}`, depth + 1);
-    }
-    return;
-  }
-  if (type === "array") {
-    if (!Array.isArray(value)) throw fail("speko_tool_arguments_invalid");
-    for (const [index, child] of value.entries()) {
-      validateJsonValue(child, schema.items, `${path}[${index}]`, depth + 1);
-    }
-    return;
-  }
-  if (type === "string") {
-    if (typeof value !== "string") throw fail("speko_tool_arguments_invalid");
-    if (schema.minLength !== undefined && value.length < schema.minLength) {
-      throw fail("speko_tool_arguments_invalid");
-    }
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) {
-      throw fail("speko_tool_arguments_invalid");
-    }
-  } else if (type === "integer") {
-    if (!Number.isSafeInteger(value)) throw fail("speko_tool_arguments_invalid");
-  } else if (type === "number") {
-    if (typeof value !== "number" || !Number.isFinite(value)) {
-      throw fail("speko_tool_arguments_invalid");
-    }
-  } else if (type === "boolean") {
-    if (typeof value !== "boolean") throw fail("speko_tool_arguments_invalid");
-  } else if (type === "null") {
-    if (value !== null) throw fail("speko_tool_arguments_invalid");
-  } else {
-    throw fail("speko_tool_schema_unsupported", 500);
-  }
-  if (typeof value === "number") {
-    if (schema.minimum !== undefined && value < schema.minimum) {
-      throw fail("speko_tool_arguments_invalid");
-    }
-    if (schema.maximum !== undefined && value > schema.maximum) {
-      throw fail("speko_tool_arguments_invalid");
-    }
-  }
-  if (schema.enum && !schema.enum.some((allowed) => allowed === value)) {
-    throw fail("speko_tool_arguments_invalid");
+  try {
+    validateFunctionArguments(value, schema, depth);
+  } catch (error) {
+    const codes = {
+      tool_arguments_invalid: "speko_tool_arguments_invalid",
+      tool_arguments_unknown_property: "speko_tool_arguments_unknown_property",
+      tool_arguments_missing_property: "speko_tool_arguments_missing_property",
+      tool_arguments_too_deep: "speko_tool_arguments_too_deep",
+      tool_schema_invalid: "speko_tool_schema_invalid",
+      tool_schema_unsupported: "speko_tool_schema_unsupported",
+    };
+    error.code = codes[error.code] || error.code;
+    throw error;
   }
 }
 
@@ -110,7 +59,7 @@ function validateToolEnvelope(payload) {
     throw fail("speko_tool_payload_invalid");
   }
   const toolName = String(payload.tool || "");
-  if (!ALLOWED_TOOL_NAMES.has(toolName) || !toolSchemas.has(toolName)) {
+  if (!ALLOWED_TOOL_NAMES.has(toolName) || !functionExecutionService.getTool(toolName)) {
     throw fail("speko_tool_not_allowed", 403);
   }
   const sessionId = String(payload.session_id || "");
@@ -124,7 +73,7 @@ function validateToolEnvelope(payload) {
   ) {
     throw fail("speko_tool_payload_invalid");
   }
-  validateJsonValue(payload.args, toolSchemas.get(toolName));
+  validateJsonValue(payload.args, functionExecutionService.getTool(toolName).function.parameters);
   return { toolName, sessionId, idempotencyKey };
 }
 
@@ -194,21 +143,19 @@ function createSpekoAgentToolHandler(ctx = {}) {
       return res.status(200).json({ status: "duplicate", idempotency_key: envelope.idempotencyKey });
     }
 
-    let timeoutId;
     try {
       if (typeof ctx.executeTool !== "function") throw fail("speko_tool_runtime_unavailable", 503);
-      const timeout = new Promise((_resolve, reject) => {
-        timeoutId = setTimeout(() => reject(fail("speko_tool_timeout", 503)), TOOL_TIMEOUT_MS);
-      });
-      const result = await Promise.race([
-        ctx.executeTool({
+      const result = await functionExecutionService.execute({
+        name: envelope.toolName,
+        args: payload.args,
+        callSid: call.call_sid,
+        handler: ({ callSid, tool, args }) => ctx.executeTool({
           call,
-          callSid: call.call_sid,
-          tool: envelope.toolName,
-          args: payload.args,
+          callSid,
+          tool: tool.function.name,
+          args,
         }),
-        timeout,
-      ]);
+      });
       const serialized = JSON.stringify(result === undefined ? null : result);
       if (Buffer.byteLength(serialized, "utf8") > MAX_RESULT_BYTES) {
         throw fail("speko_tool_result_too_large", 502);
@@ -221,15 +168,21 @@ function createSpekoAgentToolHandler(ctx = {}) {
       return res.status(200).json(JSON.parse(serialized));
     } catch (error) {
       await ctx.releaseToolCall?.(envelope.idempotencyKey).catch(() => {});
+      const spekoCodes = {
+        tool_not_allowed: "speko_tool_not_allowed",
+        tool_timeout: "speko_tool_timeout",
+        tool_budget_exceeded: "speko_tool_budget_exceeded",
+        tool_runtime_unavailable: "speko_tool_runtime_unavailable",
+        tool_result_too_large: "speko_tool_result_too_large",
+      };
       console.warn("speko_agent_tool_failed", {
         tool: envelope.toolName,
-        code: error?.code || "speko_tool_execution_failed",
+        code: spekoCodes[error?.code] || error?.code || "speko_tool_execution_failed",
       });
       return res.status(error.status || 503).json({
-        error: error.code || "speko_tool_execution_failed",
+        error: spekoCodes[error?.code] || error.code || "speko_tool_execution_failed",
       });
     } finally {
-      clearTimeout(timeoutId);
     }
   };
 }
@@ -239,4 +192,5 @@ module.exports = {
   createSpekoAgentToolHandler,
   validateJsonValue,
   validateToolEnvelope,
+  functionExecutionService,
 };

@@ -6,7 +6,13 @@ const { app, __testables } = require("../app");
 describe("Speko agent management routes", () => {
   const priorAdminToken = config.admin.apiToken;
   const priorAdminUserTokens = config.admin.userTokens;
-  const priorSpekoConfig = { callControlEnabled: config.speko.callControlEnabled, brokerId: config.speko.brokerId };
+  const priorSpekoConfig = {
+    callControlEnabled: config.speko.callControlEnabled,
+    brokerId: config.speko.brokerId,
+    agentId: config.speko.agentId,
+    agentToolsEnabled: config.speko.agentToolsEnabled,
+    agentToolWebhookSecret: config.speko.agentToolWebhookSecret,
+  };
   const priorOperators = config.telegram.operatorUserIds;
   const adminToken = "speko-agent-management-test-token";
   let adapter;
@@ -38,12 +44,248 @@ describe("Speko agent management routes", () => {
     config.admin.userTokens = priorAdminUserTokens;
     config.speko.callControlEnabled = priorSpekoConfig.callControlEnabled;
     config.speko.brokerId = priorSpekoConfig.brokerId;
+    config.speko.agentId = priorSpekoConfig.agentId;
+    config.speko.agentToolsEnabled = priorSpekoConfig.agentToolsEnabled;
+    config.speko.agentToolWebhookSecret = priorSpekoConfig.agentToolWebhookSecret;
     config.telegram.operatorUserIds = priorOperators;
+  });
+
+  it("normalizes script-level Speko agent settings into version snapshots", () => {
+    const script = __testables.normalizeScriptTemplateRecord({
+      id: 7,
+      name: "Sales",
+      speko_agent_id: " agent_sales ",
+      speko_agent_version: "3",
+    });
+    assert.equal(script.speko_agent_id, "agent_sales");
+    assert.equal(script.speko_agent_version, 3);
+    const snapshot = __testables.buildCallTemplateVersionSnapshot(script);
+    assert.equal(snapshot.speko_agent_id, "agent_sales");
+    assert.equal(snapshot.speko_agent_version, 3);
+  });
+
+  it("returns a bounded Speko draft summary behind admin authentication", async () => {
+    adapter.getAgentDraftSummary = async (agentId) => ({
+      agent_id: agentId,
+      has_draft: true,
+      stale: false,
+      draft_version_number: 4,
+      changed_fields: ["systemPrompt"],
+      live_deployment_unchanged: true,
+    });
+
+    const denied = await request(app).get("/admin/speko/agents/agent_1/draft/summary");
+    assert.equal(denied.status, 403);
+
+    const response = await request(app)
+      .get("/admin/speko/agents/agent_1/draft/summary")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.deepEqual(response.body.summary.changed_fields, ["systemPrompt"]);
   });
 
   it("requires admin authentication for agent draft management", async () => {
     const response = await request(app).get("/admin/speko/agents/agent_1/draft");
     assert.equal(response.status, 403);
+  });
+
+  it("returns agent catalog with only a listed configured default agent", async () => {
+    adapter.listAgents = async () => [{ id: "agent_1", name: "Agent One" }];
+    config.speko.agentId = "agent_1";
+    const response = await request(app)
+      .get("/admin/speko/agents")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.agents, [{ id: "agent_1", name: "Agent One" }]);
+    assert.equal(response.body.default_agent_id, "agent_1");
+  });
+
+  it("preflights the selected agent, voice, and destination before a call", async () => {
+    const resolved = [];
+    adapter.validateConfig = (options) => assert.deepEqual(options, { requireAgent: false });
+    adapter.resolveAgent = async (agentId) => { resolved.push(["agent", agentId]); return { id: agentId }; };
+    adapter.resolveVoice = async (voiceId) => { resolved.push(["voice", voiceId]); return voiceId; };
+    const response = await request(app)
+      .get("/admin/speko/call-preflight")
+      .query({ agent_id: "agent_1", voice_id: "voice_1", number: "+12015550123" })
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.success, true);
+    assert.deepEqual(response.body.checks.map((check) => [check.key, check.ready]), [
+      ["provider", true], ["agent", true], ["voice", true], ["destination", true],
+    ]);
+    assert.deepEqual(resolved, [["agent", "agent_1"], ["voice", "voice_1"]]);
+    assert.equal(response.headers["cache-control"], "no-store");
+  });
+
+  it("reports unavailable agent and voice resources without exposing provider details", async () => {
+    adapter.validateConfig = () => true;
+    adapter.resolveAgent = async () => { throw Object.assign(new Error("private detail"), { code: "speko_agent_not_found" }); };
+    adapter.resolveVoice = async () => { throw Object.assign(new Error("private detail"), { code: "speko_voice_not_found" }); };
+    const response = await request(app)
+      .get("/admin/speko/call-preflight")
+      .query({ agent_id: "missing", voice_id: "missing", number: "not-a-number" })
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 409);
+    assert.deepEqual(response.body.checks.map((check) => check.code), [
+      undefined, "speko_agent_not_found", "speko_voice_not_found", "invalid_phone_number",
+    ]);
+    assert.doesNotMatch(JSON.stringify(response.body), /private detail/);
+  });
+
+  it("returns each provider's shared call-tool manifest without exposing implementations", async () => {
+    const speko = await request(app)
+      .get("/admin/call-tools?provider=speko")
+      .set("x-admin-token", adminToken);
+    assert.equal(speko.status, 200);
+    assert.equal(speko.body.mode, "signed_webhook");
+    assert.deepEqual(speko.body.tools.map((tool) => tool.name), [
+      "kb_search", "runbook_lookup", "policy_lookup", "product_doc_lookup",
+    ]);
+    assert(speko.body.tools.every((tool) => tool.class === "read"));
+    assert.equal(speko.body.tools[0].implementation, undefined);
+    assert.equal(speko.headers["cache-control"], "no-store");
+
+    const twilio = await request(app)
+      .get("/admin/call-tools?provider=twilio")
+      .set("x-admin-token", adminToken);
+    assert.equal(twilio.status, 200);
+    assert.equal(twilio.body.mode, "native_runtime");
+    assert(twilio.body.tools.length > speko.body.tools.length);
+  });
+
+  it("installs only explicitly confirmed shared knowledge tools and is safe to repeat", async () => {
+    const previousUrl = process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL;
+    process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL = "https://api.example.test/webhook/speko/tools";
+    config.speko.agentToolsEnabled = true;
+    config.speko.agentToolWebhookSecret = "test-agent-tool-secret";
+    const installed = [];
+    adapter.listAgentTools = async () => installed;
+    adapter.createAgentTool = async (agentId, params) => {
+      assert.equal(agentId, "agent_1");
+      installed.push({ name: params.name, description: params.description, parameters: params.parameters, source: { kind: "webhook", url: params.source.url } });
+      return { name: params.name };
+    };
+    try {
+      const denied = await request(app)
+        .post("/admin/speko/agents/agent_1/tools/sync-knowledge")
+        .set("x-admin-token", adminToken)
+        .send({});
+      assert.equal(denied.status, 400);
+
+      const first = await request(app)
+        .post("/admin/speko/agents/agent_1/tools/sync-knowledge")
+        .set("x-admin-token", adminToken)
+        .send({ confirm_agent_tool_sync: "agent_1" });
+      assert.equal(first.status, 200);
+      assert.equal(first.body.created.length, 4);
+      assert(installed.every((tool) => tool.source.url === "https://api.example.test/webhook/speko/tools"));
+
+      const second = await request(app)
+        .post("/admin/speko/agents/agent_1/tools/sync-knowledge")
+        .set("x-admin-token", adminToken)
+        .send({ confirm_agent_tool_sync: "agent_1" });
+      assert.equal(second.status, 200);
+      assert.equal(second.body.created.length, 0);
+      assert.equal(second.body.already_present.length, 4);
+      assert.equal(installed.length, 4);
+      installed[0].source.url = "https://untrusted.example/tools";
+      const conflict = await request(app)
+        .post("/admin/speko/agents/agent_1/tools/sync-knowledge")
+        .set("x-admin-token", adminToken)
+        .send({ confirm_agent_tool_sync: "agent_1" });
+      assert.equal(conflict.status, 409);
+      assert.deepEqual(conflict.body.conflicts, ["kb_search"]);
+      assert.equal(installed.length, 4);
+      const availability = await request(app)
+        .get("/admin/call-tools?provider=speko&agent_id=agent_1")
+        .set("x-admin-token", adminToken);
+      assert.equal(availability.status, 200);
+      assert(availability.body.agent_tools.every((tool) => tool.configured));
+    } finally {
+      if (previousUrl === undefined) delete process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL;
+      else process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL = previousUrl;
+    }
+  });
+
+  it("creates an agent from a script template only after explicit admin confirmation", async () => {
+    let createParams = null;
+    adapter.resolveVoice = async (voice) => voice;
+    adapter.createAgent = async (params) => {
+      createParams = params;
+      return { id: "agent_from_script", name: params.name, voice: params.voice, intent: params.intent };
+    };
+
+    const denied = await request(app).post("/admin/speko/agents").send({
+      name: "Script Agent",
+      systemPrompt: "Be helpful.",
+      intent: { language: "en" },
+      confirm_create_agent: "Script Agent",
+    });
+    assert.equal(denied.status, 403);
+    assert.equal(createParams, null);
+
+    const unconfirmed = await request(app)
+      .post("/admin/speko/agents")
+      .set("x-admin-token", adminToken)
+      .send({ name: "Script Agent", systemPrompt: "Be helpful.", intent: { language: "en" } });
+    assert.equal(unconfirmed.status, 400);
+    assert.equal(createParams, null);
+
+    const created = await request(app)
+      .post("/admin/speko/agents")
+      .set("x-admin-token", adminToken)
+      .send({
+        name: "Script Agent",
+        systemPrompt: "Be helpful.",
+        voice: "voice_1",
+        intent: { language: "en-US", optimizeFor: "quality" },
+        confirm_create_agent: "Script Agent",
+        unexpected_field: "not forwarded",
+      });
+    assert.equal(created.status, 201);
+    assert.deepEqual(createParams, {
+      name: "Script Agent",
+      systemPrompt: "Be helpful.",
+      voice: "voice_1",
+      intent: { language: "en-US", optimizeFor: "quality" },
+    });
+    assert.deepEqual(created.body.agent, {
+      id: "agent_from_script",
+      name: "Script Agent",
+      voice: "voice_1",
+      intent: { language: "en-US", optimizeFor: "quality" },
+    });
+    assert.equal("systemPrompt" in created.body.agent, false);
+  });
+
+  it("marks lost create responses as uncertain so the bot tells admins to refresh before retrying", async () => {
+    adapter.createAgent = async () => {
+      const error = new TypeError("fetch failed");
+      throw error;
+    };
+    const response = await request(app)
+      .post("/admin/speko/agents")
+      .set("x-admin-token", adminToken)
+      .send({
+        name: "Uncertain Agent",
+        systemPrompt: "Be helpful.",
+        intent: { language: "en" },
+        confirm_create_agent: "Uncertain Agent",
+      });
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error, "speko_agent_create_outcome_unknown");
+    assert.equal(response.body.uncertain, true);
+  });
+
+  it("keeps the Speko TTS voice catalog response shape explicit", async () => {
+    adapter.listTtsVoices = async () => ({ voices: [{ id: "voice_1" }], providers: [] });
+    const response = await request(app)
+      .get("/admin/speko/tts/voices")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.voices, { voices: [{ id: "voice_1" }], providers: [] });
   });
 
   it("prevents caching authenticated Speko administration responses", async () => {

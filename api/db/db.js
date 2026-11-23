@@ -327,6 +327,8 @@ class EnhancedDatabase {
                 version INTEGER DEFAULT 1,
                 business_id TEXT,
                 voice_model TEXT,
+                speko_agent_id TEXT,
+                speko_agent_version INTEGER,
                 objective_tags TEXT,
                 supports_payment INTEGER,
                 supports_digit_capture INTEGER,
@@ -384,6 +386,10 @@ class EnhancedDatabase {
                 sent_at DATETIME,
                 delivery_time_ms INTEGER,
                 telegram_message_id INTEGER,
+                dedupe_key TEXT,
+                lock_token TEXT,
+                locked_at DATETIME,
+                locked_until DATETIME,
                 priority TEXT DEFAULT 'normal' CHECK(priority IN ('low', 'normal', 'high', 'urgent')),
                 FOREIGN KEY(call_sid) REFERENCES calls(call_sid)
             )`,
@@ -847,6 +853,8 @@ class EnhancedDatabase {
             'supports_digit_capture',
             'requires_otp',
             'default_profile',
+            'speko_agent_id',
+            'speko_agent_version',
             'expected_length',
             'allow_terminator',
             'terminator_char',
@@ -868,7 +876,14 @@ class EnhancedDatabase {
             'live_at',
             'live_by'
         ]);
-        await this.ensureNotificationColumns(['last_attempt_at', 'next_attempt_at']);
+        await this.ensureNotificationColumns([
+            'last_attempt_at',
+            'next_attempt_at',
+            'dedupe_key',
+            'lock_token',
+            'locked_at',
+            'locked_until',
+        ]);
         await this.ensureCallQualityReportColumns(['profile']);
 
         // Create comprehensive indexes for optimal performance
@@ -914,6 +929,9 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_notifications_chat_id ON webhook_notifications(telegram_chat_id)',
             'CREATE INDEX IF NOT EXISTS idx_notifications_priority ON webhook_notifications(priority)',
             'CREATE INDEX IF NOT EXISTS idx_notifications_next_attempt ON webhook_notifications(next_attempt_at)',
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe_key ON webhook_notifications(dedupe_key) WHERE dedupe_key IS NOT NULL',
+            'CREATE INDEX IF NOT EXISTS idx_notifications_locked_until ON webhook_notifications(locked_until)',
+            'CREATE INDEX IF NOT EXISTS idx_notifications_error_message ON webhook_notifications(error_message)',
             
             // Metrics indexes
             'CREATE INDEX IF NOT EXISTS idx_metrics_date ON notification_metrics(date)',
@@ -1116,6 +1134,10 @@ class EnhancedDatabase {
                 await addColumn('version', 'INTEGER DEFAULT 1');
             } else if (column === 'objective_tags') {
                 await addColumn('objective_tags', 'TEXT');
+            } else if (column === 'speko_agent_id') {
+                await addColumn('speko_agent_id', 'TEXT');
+            } else if (column === 'speko_agent_version') {
+                await addColumn('speko_agent_version', 'INTEGER');
             } else if (column === 'supports_payment') {
                 await addColumn('supports_payment', 'INTEGER');
             } else if (column === 'supports_digit_capture') {
@@ -1239,6 +1261,14 @@ class EnhancedDatabase {
                 await addColumn('last_attempt_at', 'DATETIME');
             } else if (column === 'next_attempt_at') {
                 await addColumn('next_attempt_at', 'DATETIME');
+            } else if (column === 'dedupe_key') {
+                await addColumn('dedupe_key', 'TEXT');
+            } else if (column === 'lock_token') {
+                await addColumn('lock_token', 'TEXT');
+            } else if (column === 'locked_at') {
+                await addColumn('locked_at', 'DATETIME');
+            } else if (column === 'locked_until') {
+                await addColumn('locked_until', 'DATETIME');
             }
         }
     }
@@ -1796,6 +1826,7 @@ class EnhancedDatabase {
         return new Promise((resolve, reject) => {
             const sql = `
                 SELECT id, name, description, prompt, first_message, version, business_id, voice_model,
+                       speko_agent_id, speko_agent_version,
                        objective_tags, supports_payment, supports_digit_capture,
                        requires_otp, default_profile, expected_length, allow_terminator, terminator_char,
                        payment_enabled, payment_connector, payment_amount, payment_currency, payment_description,
@@ -1820,6 +1851,7 @@ class EnhancedDatabase {
         return new Promise((resolve, reject) => {
             const sql = `
                 SELECT id, name, description, prompt, first_message, version, business_id, voice_model,
+                       speko_agent_id, speko_agent_version,
                        objective_tags, supports_payment, supports_digit_capture,
                        requires_otp, default_profile, expected_length, allow_terminator, terminator_char,
                        payment_enabled, payment_connector, payment_amount, payment_currency, payment_description,
@@ -1849,6 +1881,8 @@ class EnhancedDatabase {
             version = 1,
             business_id = null,
             voice_model = null,
+            speko_agent_id = null,
+            speko_agent_version = null,
             objective_tags = null,
             supports_payment = null,
             supports_digit_capture = null,
@@ -1961,6 +1995,14 @@ class EnhancedDatabase {
         const normalizedPaymentRetryMessage = payment_retry_message
             ? String(payment_retry_message).trim().slice(0, 240)
             : null;
+        const normalizedSpekoAgentId = speko_agent_id
+            ? String(speko_agent_id).trim().slice(0, 128)
+            : null;
+        const parsedSpekoAgentVersion = Number(speko_agent_version);
+        const normalizedSpekoAgentVersion =
+            Number.isInteger(parsedSpekoAgentVersion) && parsedSpekoAgentVersion >= 1
+                ? parsedSpekoAgentVersion
+                : null;
         const normalizedLifecycleState = String(lifecycle_state || 'draft')
             .trim()
             .toLowerCase();
@@ -1971,6 +2013,7 @@ class EnhancedDatabase {
             const sql = `
                 INSERT INTO call_templates (
                     name, description, prompt, first_message, version, business_id, voice_model,
+                    speko_agent_id, speko_agent_version,
                     objective_tags, supports_payment, supports_digit_capture,
                     requires_otp, default_profile, expected_length, allow_terminator, terminator_char,
                     payment_enabled, payment_connector, payment_amount, payment_currency, payment_description,
@@ -1979,7 +2022,7 @@ class EnhancedDatabase {
                     lifecycle_state, submitted_for_review_at, reviewed_at, reviewed_by, review_note, live_at, live_by,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             `;
             this.db.run(
                 sql,
@@ -1991,6 +2034,8 @@ class EnhancedDatabase {
                     normalizedVersion,
                     business_id,
                     voice_model,
+                    normalizedSpekoAgentId,
+                    normalizedSpekoAgentVersion,
                     normalizedObjectiveTags,
                     normalizedSupportsPayment,
                     normalizedSupportsDigitCapture,
@@ -2038,6 +2083,8 @@ class EnhancedDatabase {
             first_message: 'first_message',
             business_id: 'business_id',
             voice_model: 'voice_model',
+            speko_agent_id: 'speko_agent_id',
+            speko_agent_version: 'speko_agent_version',
             objective_tags: 'objective_tags',
             supports_payment: 'supports_payment',
             supports_digit_capture: 'supports_digit_capture',
@@ -2062,6 +2109,15 @@ class EnhancedDatabase {
                 let value = payload[key];
                 if (key === 'payment_enabled') {
                     value = value ? 1 : 0;
+                } else if (key === 'speko_agent_id') {
+                    value = value === null || value === undefined || value === ''
+                        ? null
+                        : String(value).trim().slice(0, 128);
+                } else if (key === 'speko_agent_version') {
+                    const version = Number(value);
+                    value = value === null || value === undefined || value === ''
+                        ? null
+                        : (Number.isInteger(version) && version >= 1 ? version : null);
                 } else if (key === 'supports_payment' || key === 'supports_digit_capture') {
                     value = value === null || value === undefined || value === '' ? null : (value ? 1 : 0);
                 } else if (key === 'objective_tags') {
@@ -4631,22 +4687,36 @@ class EnhancedDatabase {
     }
 
     // Enhanced webhook notification creation with priority
-    async createEnhancedWebhookNotification(call_sid, notification_type, telegram_chat_id, priority = 'normal') {
-        return new Promise((resolve, reject) => {
-            const stmt = this.db.prepare(`
-                INSERT INTO webhook_notifications (call_sid, notification_type, telegram_chat_id, priority, retry_count)
-                VALUES (?, ?, ?, ?, 0)
-            `);
-            
-            stmt.run([call_sid, notification_type, telegram_chat_id, priority], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.lastID);
-                }
-            });
-            stmt.finalize();
+    async createEnhancedWebhookNotification(call_sid, notification_type, telegram_chat_id, priority = 'normal', options = {}) {
+        const dedupeKey = String(options?.dedupeKey || '').trim().slice(0, 256) || null;
+        const result = await new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT INTO webhook_notifications (
+                    call_sid, notification_type, telegram_chat_id, priority, retry_count, dedupe_key
+                ) VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT DO NOTHING`,
+                [call_sid, notification_type, telegram_chat_id, priority, dedupeKey],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve({
+                        id: this.changes ? this.lastID || null : null,
+                        changes: this.changes || 0,
+                    });
+                },
+            );
         });
+        if (result.id) return result.id;
+        if (dedupeKey) {
+            const existing = await new Promise((resolve, reject) => {
+                this.db.get(
+                    'SELECT id FROM webhook_notifications WHERE dedupe_key = ? LIMIT 1',
+                    [dedupeKey],
+                    (err, row) => err ? reject(err) : resolve(row || null),
+                );
+            });
+            if (existing?.id) return existing.id;
+        }
+        throw new Error('Webhook notification was not inserted');
     }
 
     // Backward compatibility method
@@ -4656,60 +4726,164 @@ class EnhancedDatabase {
 
     // Enhanced webhook notification update with delivery metrics
     async updateEnhancedWebhookNotification(id, status, error_message = null, telegram_message_id = null, options = {}) {
+        const lockToken = options.lockToken ? String(options.lockToken) : null;
         return new Promise((resolve, reject) => {
             const sent_at = status === 'sent' ? new Date().toISOString() : null;
             const last_attempt_at = options.lastAttemptAt || new Date().toISOString();
             const next_attempt_at = options.nextAttemptAt || null;
-            
-            // Calculate delivery time if we're marking as sent
-            if (status === 'sent') {
-                this.db.get('SELECT created_at FROM webhook_notifications WHERE id = ?', [id], (err, row) => {
-                    if (err) {
-                        reject(err);
-                        return;
-                    }
-                    
-                    let delivery_time_ms = null;
-                    if (row) {
-                        const created = new Date(row.created_at);
-                        delivery_time_ms = new Date() - created;
-                    }
-                    
-                    const stmt = this.db.prepare(`
-                        UPDATE webhook_notifications 
-                        SET status = ?, error_message = ?, sent_at = ?, 
-                            telegram_message_id = ?, delivery_time_ms = ?, 
-                            last_attempt_at = ?, next_attempt_at = ?
-                        WHERE id = ?
-                    `);
-                    
-                    stmt.run([status, error_message, sent_at, telegram_message_id, delivery_time_ms, last_attempt_at, null, id], function(err) {
-                        if (err) {
-                            reject(err);
-                        } else {
-                            resolve(this.changes);
-                        }
-                    });
-                    stmt.finalize();
-                });
-            } else {
-                const stmt = this.db.prepare(`
-                    UPDATE webhook_notifications 
-                    SET status = ?, error_message = ?, retry_count = retry_count + 1,
-                        last_attempt_at = ?, next_attempt_at = ?
-                    WHERE id = ?
-                `);
-                
-                stmt.run([status, error_message, last_attempt_at, next_attempt_at, id], function(err) {
-                    if (err) {
-                        reject(err);
-                    } else {
-                        resolve(this.changes);
-                    }
-                });
-                stmt.finalize();
-            }
+            this.db.run(
+                `UPDATE webhook_notifications
+                 SET status = ?, error_message = ?, sent_at = ?,
+                     telegram_message_id = ?,
+                     delivery_time_ms = CASE
+                         WHEN ? = 'sent' THEN MAX(0, CAST((julianday(?) - julianday(created_at)) * 86400000 AS INTEGER))
+                         ELSE delivery_time_ms
+                     END,
+                     retry_count = CASE WHEN ? = 'sent' THEN retry_count ELSE retry_count + 1 END,
+                     last_attempt_at = ?, next_attempt_at = ?,
+                     lock_token = NULL, locked_at = NULL, locked_until = NULL
+                 WHERE id = ? AND (? IS NULL OR lock_token = ?)`,
+                [
+                    status,
+                    error_message,
+                    sent_at,
+                    telegram_message_id,
+                    status,
+                    sent_at,
+                    status,
+                    last_attempt_at,
+                    next_attempt_at,
+                    id,
+                    lockToken,
+                    lockToken,
+                ],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
         });
+    }
+
+    async releaseEnhancedWebhookNotificationClaim(id, lockToken, nextAttemptAt) {
+        if (!lockToken) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `UPDATE webhook_notifications
+                 SET status = 'pending', next_attempt_at = ?, error_message = NULL,
+                     lock_token = NULL, locked_at = NULL, locked_until = NULL
+                 WHERE id = ? AND status = 'retrying' AND lock_token = ?`,
+                [nextAttemptAt || null, id, String(lockToken)],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
+        });
+    }
+
+    async claimEnhancedPendingWebhookNotifications(limit = 50, maxRetries = 3, leaseMs = 30000) {
+        const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)));
+        const safeRetries = Math.max(1, Math.min(20, Math.floor(Number(maxRetries) || 3)));
+        const safeLeaseMs = Math.max(10000, Math.min(300000, Math.floor(Number(leaseMs) || 30000)));
+        const now = new Date().toISOString();
+        const lockedUntil = new Date(Date.now() + safeLeaseMs).toISOString();
+        const usesDedicatedConnection = this.dbPath !== ':memory:';
+        const connection = usesDedicatedConnection
+            ? await new Promise((resolve, reject) => {
+                const handle = new sqlite3.Database(this.dbPath, (err) => {
+                    if (err) reject(err);
+                    else resolve(handle);
+                });
+            })
+            : this.db;
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+        const all = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.all(sql, params, (err, rows) => err ? reject(err) : resolve(rows || []));
+        });
+        let transactionStarted = false;
+        try {
+            await run('PRAGMA busy_timeout = 5000');
+            await run('BEGIN IMMEDIATE');
+            transactionStarted = true;
+            const expired = await run(
+                `UPDATE webhook_notifications
+                 SET status = 'failed',
+                     error_message = 'telegram_delivery_outcome_unknown_requires_review',
+                     next_attempt_at = NULL, lock_token = NULL, locked_at = NULL, locked_until = NULL
+                 WHERE status = 'retrying'
+                   AND lock_token IS NOT NULL
+                   AND julianday(locked_until) <= julianday('now')`,
+            );
+            const candidates = await all(
+                `SELECT wn.*,
+                        c.phone_number, c.call_summary, c.ai_analysis,
+                        c.status AS call_status, c.duration AS call_duration,
+                        c.twilio_status
+                 FROM webhook_notifications wn
+                 JOIN calls c ON wn.call_sid = c.call_sid
+                 WHERE wn.status IN ('pending', 'retrying')
+                   AND wn.retry_count < ?
+                   AND (wn.next_attempt_at IS NULL OR julianday(wn.next_attempt_at) <= julianday('now'))
+                   AND (wn.lock_token IS NULL OR julianday(wn.locked_until) <= julianday('now'))
+                 ORDER BY
+                   CASE wn.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
+                     WHEN 'normal' THEN 3 WHEN 'low' THEN 4 ELSE 5 END,
+                   CASE wn.notification_type WHEN 'call_failed' THEN 1
+                     WHEN 'call_completed' THEN 2 WHEN 'call_transcript' THEN 3 ELSE 4 END,
+                   wn.created_at ASC
+                 LIMIT ?`,
+                [safeRetries, safeLimit],
+            );
+            const claimed = [];
+            for (const candidate of candidates) {
+                const lockToken = randomUUID();
+                const changed = await run(
+                    `UPDATE webhook_notifications
+                     SET status = 'retrying', lock_token = ?, locked_at = ?, locked_until = ?
+                     WHERE id = ? AND status IN ('pending', 'retrying')
+                       AND (lock_token IS NULL OR julianday(locked_until) <= julianday('now'))`,
+                    [lockToken, now, lockedUntil, candidate.id],
+                );
+                if (changed) claimed.push({ ...candidate, status: 'retrying', lock_token: lockToken });
+            }
+            await run('COMMIT');
+            transactionStarted = false;
+            return { notifications: claimed, expired };
+        } catch (error) {
+            if (transactionStarted) await run('ROLLBACK').catch(() => {});
+            throw error;
+        } finally {
+            if (usesDedicatedConnection) {
+                await new Promise((resolve) => connection.close(() => resolve()));
+            }
+        }
+    }
+
+    async getWebhookNotificationStatusSummary() {
+        const row = await new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT
+                   (SELECT COUNT(*) FROM webhook_notifications WHERE status = 'pending') AS pending,
+                   (SELECT COUNT(*) FROM webhook_notifications WHERE status = 'retrying') AS retrying,
+                   (SELECT COUNT(*) FROM webhook_notifications
+                    WHERE status = 'failed' AND created_at >= datetime('now', '-7 days')) AS failed,
+                   (SELECT COUNT(*) FROM webhook_notifications
+                    WHERE error_message = 'telegram_delivery_outcome_unknown_requires_review') AS delivery_unknown`,
+                (err, result) => err ? reject(err) : resolve(result || {}),
+            );
+        });
+        return {
+            pending: Number(row.pending) || 0,
+            retrying: Number(row.retrying) || 0,
+            failed: Number(row.failed) || 0,
+            delivery_unknown: Number(row.delivery_unknown) || 0,
+        };
     }
 
     // Backward compatibility method

@@ -388,6 +388,10 @@ cd bot && pm2 start npm --name "voice-bot" -- start
 pm2 save && pm2 startup
 ```
 
+#### GitHub Actions EC2 releases
+
+The `main` deployment workflow prepares each commit in a separate Git worktree under `/home/ubuntu/voxly/releases`, installs and validates dependencies there, and keeps the existing checkout and runtime databases intact. PM2 operations are scoped to the `API` and `BOT` applications. Deployment is promoted only after both processes are online and the authenticated `/ready` check passes; failed startup or readiness restores the previous release (or the original checkout on first use). The workflow retains old release worktrees for rollback, so remove an old release only after confirming it is not the active `current` target or a PM2 process path.
+
 #### Using Docker
 
 ```dockerfile

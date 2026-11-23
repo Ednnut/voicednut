@@ -134,6 +134,8 @@ jobs:
             DEPLOY_ROOT=/home/ubuntu/voxly
             REPO_URL=https://github.com/crampd/voicednut.git
             LOG_ROOT="$DEPLOY_ROOT/logs"
+            RELEASE_ROOT="$DEPLOY_ROOT/releases/${{ github.sha }}-${{ github.run_id }}"
+            PREVIOUS_RELEASE="$(readlink -f "$DEPLOY_ROOT/current" 2>/dev/null || true)"
 
             mkdir -p "$DEPLOY_ROOT"
 
@@ -142,31 +144,108 @@ jobs:
             fi
 
             cd "$DEPLOY_ROOT"
-            git sparse-checkout init --cone
-            git sparse-checkout set api bot
-
             git fetch --depth=1 origin "${{ github.sha }}"
-            git checkout --force "${{ github.sha }}"
-            git clean -fd api bot
+            mkdir -p "$DEPLOY_ROOT/releases"
+            git worktree add --detach "$RELEASE_ROOT" "${{ github.sha }}"
+            git -C "$RELEASE_ROOT" sparse-checkout init --cone
+            git -C "$RELEASE_ROOT" sparse-checkout set api bot
 
             mkdir -p "$LOG_ROOT/api" "$LOG_ROOT/bot"
+            mkdir -p "$DEPLOY_ROOT/api/db" "$DEPLOY_ROOT/bot/db"
+            touch "$DEPLOY_ROOT/api/db/data.db" "$DEPLOY_ROOT/bot/db/data.db"
+            ln -sfn "$LOG_ROOT" "$RELEASE_ROOT/logs"
+            ln -sfn "$DEPLOY_ROOT/api/.env" "$RELEASE_ROOT/api/.env"
+            ln -sfn "$DEPLOY_ROOT/api/db/data.db" "$RELEASE_ROOT/api/db/data.db"
+            ln -sfn "$DEPLOY_ROOT/bot/.env" "$RELEASE_ROOT/bot/.env"
+            ln -sfn "$DEPLOY_ROOT/bot/db/data.db" "$RELEASE_ROOT/bot/db/data.db"
 
-            # Reset PM2 to a known-empty state without failing when nothing is running.
-            pm2 delete all || true
-            pm2 kill || true
-
-            # Deploy API
-            cd "$DEPLOY_ROOT/api"
+            # Validate and install the new release without changing the running checkout.
+            cd "$RELEASE_ROOT/api"
             npm ci --omit=dev --no-audit --no-fund
             npm run parity:providers
-            pm2 startOrRestart ecosystem.config.js --env production
 
-            # Deploy Bot
-            cd "$DEPLOY_ROOT/bot"
+            cd "$RELEASE_ROOT/bot"
             npm ci --omit=dev --no-audit --no-fund
-            pm2 startOrRestart ecosystem.config.js --env production
 
-            # Save PM2 process list
+            wait_for_readiness() {
+              readiness_root="${1:-$RELEASE_ROOT}"
+              attempt=0
+              while [ "$attempt" -lt 30 ]; do
+                if (
+                  cd "$readiness_root/api"
+                  node <<'NODE'
+            const http = require("http");
+            const config = require("./config");
+            const token = config.admin?.apiToken;
+            if (!token) process.exit(2);
+            const request = http.get("http://127.0.0.1:1337/ready", {
+              headers: { "x-admin-token": token },
+            }, (response) => {
+              let body = "";
+              response.setEncoding("utf8");
+              response.on("data", (chunk) => { body += chunk; });
+              response.on("end", () => {
+                try {
+                  const result = JSON.parse(body);
+                  process.exit(response.statusCode === 200 && result.readiness === "ready" ? 0 : 1);
+                } catch {
+                  process.exit(1);
+                }
+              });
+            });
+            request.setTimeout(3000, () => request.destroy());
+            request.on("error", () => process.exit(1));
+            NODE
+                ) && pm2 jlist | node -e '
+                  let input = "";
+                  process.stdin.setEncoding("utf8");
+                  process.stdin.on("data", chunk => input += chunk);
+                  process.stdin.on("end", () => {
+                    try {
+                      const apps = JSON.parse(input);
+                      const online = new Set(apps.filter(app => app.pm2_env?.status === "online").map(app => app.name));
+                      process.exit(online.has("API") && online.has("BOT") ? 0 : 1);
+                    } catch {
+                      process.exit(1);
+                    }
+                  });
+                '; then
+                  return 0
+                fi
+                attempt=$((attempt + 1))
+                sleep 3
+              done
+              return 1
+            }
+
+            deploy_failed=0
+            pm2 startOrRestart "$RELEASE_ROOT/api/ecosystem.config.js" --env production || deploy_failed=1
+            if [ "$deploy_failed" -eq 0 ]; then
+              pm2 startOrRestart "$RELEASE_ROOT/bot/ecosystem.config.js" --env production || deploy_failed=1
+            fi
+            if [ "$deploy_failed" -eq 0 ]; then
+              wait_for_readiness "$RELEASE_ROOT" || deploy_failed=1
+            fi
+
+            if [ "$deploy_failed" -ne 0 ]; then
+              echo "New release failed startup/readiness; restoring previous release." >&2
+              set +e
+              rollback_root="$DEPLOY_ROOT"
+              if [[ "$PREVIOUS_RELEASE" == "$DEPLOY_ROOT/releases/"* ]] && [ -f "$PREVIOUS_RELEASE/api/ecosystem.config.js" ]; then
+                rollback_root="$PREVIOUS_RELEASE"
+                pm2 startOrRestart "$PREVIOUS_RELEASE/api/ecosystem.config.js" --env production
+                pm2 startOrRestart "$PREVIOUS_RELEASE/bot/ecosystem.config.js" --env production
+              elif [ -f "$DEPLOY_ROOT/api/ecosystem.config.js" ] && [ -f "$DEPLOY_ROOT/bot/ecosystem.config.js" ]; then
+                pm2 startOrRestart "$DEPLOY_ROOT/api/ecosystem.config.js" --env production
+                pm2 startOrRestart "$DEPLOY_ROOT/bot/ecosystem.config.js" --env production
+              fi
+              wait_for_readiness "$rollback_root" || echo "Previous release did not pass readiness." >&2
+              pm2 save --force
+              exit 1
+            fi
+
+            ln -sfn "$RELEASE_ROOT" "$DEPLOY_ROOT/current.next"
+            mv -Tf "$DEPLOY_ROOT/current.next" "$DEPLOY_ROOT/current"
             pm2 status
             pm2 save --force
             EOF

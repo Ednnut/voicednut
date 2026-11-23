@@ -102,6 +102,8 @@ function createOutboundCallHandler(ctx = {}) {
         payment_retry_message: req.body?.payment_retry_message,
         payment_policy: req.body?.payment_policy,
         speko_options: req.body?.speko_options,
+        speko_agent_id: req.body?.speko_agent_id,
+        speko_agent_version: req.body?.speko_agent_version,
       };
 
       const host = resolveHost(req) || config.server?.hostname;
@@ -152,6 +154,12 @@ function createOutboundCallHandler(ctx = {}) {
         error?.uncertain === true || error?.code === "outbound_call_outcome_unknown";
       const spekoIdempotencyRequired =
         error?.code === "speko_idempotency_key_required";
+      const spekoErrorCode = String(error?.code || "").toLowerCase();
+      const spekoPreflightError =
+        /^speko_[a-z0-9_.-]{1,80}$/.test(spekoErrorCode) &&
+        error?.uncertain !== true &&
+        Number(error?.status) >= 400 &&
+        Number(error?.status) < 500;
       const isValidation =
         paymentRequiresScript ||
         paymentPolicyRequiresScript ||
@@ -159,18 +167,35 @@ function createOutboundCallHandler(ctx = {}) {
         paymentValidationError ||
         message.includes("Missing required fields") ||
         message.includes("Invalid phone number format");
-      const status = idempotencyConflict || idempotencyInProgress
-        ? 409
-        : Number(error?.status) === 429
-          ? 429
-          : outboundPersistenceFailed || outboundOutcomeUnknown
-          ? 503
-          : spekoIdempotencyRequired ||
-              paymentRequiresScript ||
-              paymentPolicyRequiresScript ||
-              isValidation
-            ? 400
-            : 500;
+      const knownPreflightFailure =
+        spekoPreflightError ||
+        spekoIdempotencyRequired ||
+        isValidation;
+      let status = 500;
+      if (
+        idempotencyConflict ||
+        idempotencyInProgress ||
+        spekoErrorCode === "speko_exclusive_mode_enabled"
+      ) {
+        status = 409;
+      } else if (Number(error?.status) === 429) {
+        status = 429;
+      } else if (outboundPersistenceFailed || outboundOutcomeUnknown) {
+        status = 503;
+      } else if (
+        spekoPreflightError &&
+        Number(error?.status) >= 400 &&
+        Number(error?.status) < 500
+      ) {
+        status = Number(error.status);
+      } else if (
+        spekoIdempotencyRequired ||
+        paymentRequiresScript ||
+        paymentPolicyRequiresScript ||
+        isValidation
+      ) {
+        status = 400;
+      }
       let code = "outbound_call_failed";
       if (paymentRequiresScript) {
         code = "payment_requires_script";
@@ -190,6 +215,8 @@ function createOutboundCallHandler(ctx = {}) {
         code = "outbound_call_outcome_unknown";
       } else if (spekoIdempotencyRequired) {
         code = "speko_idempotency_key_required";
+      } else if (spekoPreflightError) {
+        code = spekoErrorCode;
       } else if (outboundPersistenceFailed) {
         code = "outbound_persistence_failed";
       } else if (Number(error?.status) === 429 && /^[a-z0-9_.-]{1,80}$/i.test(String(error?.code || ""))) {
@@ -219,6 +246,8 @@ function createOutboundCallHandler(ctx = {}) {
                 : "The provider may have created the call. Do not retry or submit through another provider until the outcome is reconciled."
               : spekoIdempotencyRequired
                 ? "Speko calls require an idempotency_key or Idempotency-Key header."
+                : spekoPreflightError
+                  ? `Speko rejected the call setup (${spekoErrorCode}). No call was submitted.`
           : "Failed to create outbound call",
         req.requestId || null,
         {
@@ -226,6 +255,11 @@ function createOutboundCallHandler(ctx = {}) {
           ...(typeof error?.retryable === "boolean"
             ? { retryable: error.retryable }
             : {}),
+          ...(outboundOutcomeUnknown || outboundPersistenceFailed
+            ? { uncertain: true }
+            : knownPreflightFailure
+              ? { uncertain: false }
+              : {}),
           ...(retryAfterSeconds !== null
             ? { retry_after_seconds: retryAfterSeconds }
             : {}),
@@ -688,6 +722,42 @@ function createGetSpekoRecordingHandler(ctx = {}) {
         code: error?.code || "speko_recording_failed",
       });
       return res.status(502).json({ error: "speko_recording_failed" });
+    }
+  };
+}
+
+function createGetOutboundIdempotencyHandler(ctx = {}) {
+  return async function handleGetOutboundIdempotency(req, res) {
+    const key = String(req.params?.idempotencyKey || "").trim();
+    if (!/^[A-Za-z0-9._:-]{8,160}$/.test(key)) {
+      return res.status(400).json({ error: "invalid_idempotency_key" });
+    }
+    const db = typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
+    if (!db?.getOutboundCallIdempotency) {
+      return res.status(503).json({ error: "call_store_unavailable" });
+    }
+    try {
+      const record = await db.getOutboundCallIdempotency(key);
+      if (!record) return res.status(404).json({ error: "call_attempt_not_found" });
+      const callSid = String(record.call_sid || "").trim();
+      let callStatus = null;
+      if (callSid && typeof db.getCall === "function") {
+        const call = await db.getCall(callSid);
+        callStatus = call?.status || call?.twilio_status || null;
+      }
+      return res.json({
+        idempotency_key: key,
+        provider: record.provider || null,
+        attempt_status: record.status || "pending",
+        call_sid: callSid || null,
+        call_status: callStatus,
+        updated_at: record.updated_at || null,
+      });
+    } catch (error) {
+      console.error("Outbound call attempt lookup failed:", {
+        code: error?.code || "call_attempt_lookup_failed",
+      });
+      return res.status(503).json({ error: "call_attempt_lookup_unavailable" });
     }
   };
 }
@@ -2081,6 +2151,7 @@ function registerCallRoutes(app, ctx = {}) {
   const handleOutboundCall = createOutboundCallHandler(ctx);
   const handleGetCallDetails = createGetCallDetailsHandler(ctx);
   const handleGetSpekoRecording = createGetSpekoRecordingHandler(ctx);
+  const handleGetOutboundIdempotency = createGetOutboundIdempotencyHandler(ctx);
   const handleReconcileSpekoCall = createReconcileSpekoCallHandler(ctx);
   const handleGetTranscriptAudio = createGetTranscriptAudioHandler(ctx);
   const handleListCalls = createListCallsHandler(ctx);
@@ -2104,6 +2175,11 @@ function registerCallRoutes(app, ctx = {}) {
     handleOutboundCall,
   );
   app.get("/api/calls/:callSid", requireOutboundAuthorization, handleGetCallDetails);
+  app.get(
+    "/api/call-attempts/:idempotencyKey",
+    requireOutboundAuthorization,
+    handleGetOutboundIdempotency,
+  );
   app.get(
     "/api/calls/:callSid/recording",
     requireOutboundAuthorization,
@@ -2168,6 +2244,7 @@ module.exports = {
     createUpdateCallbackTaskStatusHandler,
     createGetCallDetailsHandler,
     createGetSpekoRecordingHandler,
+    createGetOutboundIdempotencyHandler,
     createReconcileSpekoCallHandler,
     createSearchCallsHandler,
   },

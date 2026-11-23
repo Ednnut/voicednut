@@ -88,6 +88,44 @@ describe("Speko recording authorization", () => {
   });
 });
 
+describe("outbound call attempt lookup", () => {
+  it("returns safe attempt and call status for a valid idempotency key", async () => {
+    const handler = __testables.createGetOutboundIdempotencyHandler({
+      db: {
+        async getOutboundCallIdempotency(key) {
+          assert.equal(key, "attempt-key-123");
+          return { provider: "speko", status: "completed", call_sid: "call_123", updated_at: "2026-11-23T00:00:00Z" };
+        },
+        async getCall(callSid) {
+          assert.equal(callSid, "call_123");
+          return { status: "in-progress" };
+        },
+      },
+    });
+    const res = response();
+    await handler({ params: { idempotencyKey: "attempt-key-123" } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, {
+      idempotency_key: "attempt-key-123",
+      provider: "speko",
+      attempt_status: "completed",
+      call_sid: "call_123",
+      call_status: "in-progress",
+      updated_at: "2026-11-23T00:00:00Z",
+    });
+  });
+
+  it("rejects malformed keys without querying storage", async () => {
+    const handler = __testables.createGetOutboundIdempotencyHandler({
+      db: { async getOutboundCallIdempotency() { throw new Error("should not query"); } },
+    });
+    const res = response();
+    await handler({ params: { idempotencyKey: "bad key" } }, res);
+    assert.equal(res.statusCode, 400);
+    assert.deepEqual(res.body, { error: "invalid_idempotency_key" });
+  });
+});
+
 describe("call details Speko report metadata", () => {
   it("requires the assigned owner identity before returning call details", async () => {
     const handler = __testables.createGetCallDetailsHandler({

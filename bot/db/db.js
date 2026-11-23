@@ -84,6 +84,17 @@ db.serialize(() => {
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_script_versions_lookup ON script_versions(script_id, script_type, version_number)`);
+  db.run(`CREATE TABLE IF NOT EXISTS pending_call_attempts (
+    telegram_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL,
+    request_id TEXT,
+    provider TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    status TEXT NOT NULL DEFAULT 'pending',
+    resolution_reason TEXT,
+    resolved_by TEXT,
+    resolved_at DATETIME
+  )`);
 });
 
 function getUser(id, usernameOrCb, maybeCb) {
@@ -173,6 +184,71 @@ function expireInactiveUsers(days = 30) {
     `DELETE FROM users WHERE role != 'ADMIN' AND timestamp <= datetime('now', ? || ' days')`,
     [`-${days}`],
   );
+}
+
+function getPendingCallAttempt(telegramId) {
+  return new Promise((resolve, reject) => {
+    db.get(
+      `SELECT telegram_id, idempotency_key, request_id, provider, created_at
+       FROM pending_call_attempts WHERE telegram_id = ? AND status = 'pending' LIMIT 1`,
+      [String(telegramId || '')],
+      (error, row) => error ? reject(error) : resolve(row || null),
+    );
+  });
+}
+
+function savePendingCallAttempt(attempt = {}) {
+  const telegramId = String(attempt.telegram_id || '').trim();
+  const idempotencyKey = String(attempt.idempotency_key || '').trim();
+  if (!telegramId || !idempotencyKey) {
+    return Promise.reject(new Error('telegram_id and idempotency_key are required'));
+  }
+  return new Promise((resolve, reject) => {
+    db.run(
+      `INSERT INTO pending_call_attempts (telegram_id, idempotency_key, request_id, provider, created_at, status)
+       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 'pending')
+       ON CONFLICT(telegram_id) DO UPDATE SET
+         idempotency_key = excluded.idempotency_key,
+         request_id = excluded.request_id,
+         provider = excluded.provider,
+         created_at = CURRENT_TIMESTAMP,
+         status = 'pending',
+         resolution_reason = NULL,
+         resolved_by = NULL,
+         resolved_at = NULL`,
+      [telegramId, idempotencyKey, String(attempt.request_id || '').slice(0, 128) || null, String(attempt.provider || '').slice(0, 32) || null],
+      (error) => error ? reject(error) : resolve(),
+    );
+  });
+}
+
+function resolvePendingCallAttempt(telegramId, resolvedBy, reason) {
+  const resolutionReason = String(reason || '').trim();
+  if (resolutionReason.length < 10 || resolutionReason.length > 500) {
+    return Promise.reject(new Error('resolution reason must contain 10 to 500 characters'));
+  }
+  return new Promise((resolve, reject) => {
+    db.run(
+      `UPDATE pending_call_attempts
+       SET status = 'resolved', resolution_reason = ?, resolved_by = ?, resolved_at = CURRENT_TIMESTAMP
+       WHERE telegram_id = ? AND status = 'pending'`,
+      [resolutionReason, String(resolvedBy || ''), String(telegramId || '')],
+      function onResolved(error) {
+        if (error) return reject(error);
+        resolve(this.changes || 0);
+      },
+    );
+  });
+}
+
+function clearPendingCallAttempt(telegramId) {
+  return new Promise((resolve, reject) => {
+    db.run(
+      'DELETE FROM pending_call_attempts WHERE telegram_id = ?',
+      [String(telegramId || '')],
+      (error) => error ? reject(error) : resolve(),
+    );
+  });
 }
 
 function getNextScriptVersion(scriptId, scriptType) {
@@ -271,6 +347,7 @@ function getLatestScriptVersion(scriptId, scriptType) {
 module.exports = {
   getUser, addUser, getUserList, promoteUser, removeUser,
   isAdmin, expireInactiveUsers,
+  getPendingCallAttempt, savePendingCallAttempt, clearPendingCallAttempt, resolvePendingCallAttempt,
   saveScriptVersion,
   listScriptVersions,
   getScriptVersion,

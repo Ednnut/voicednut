@@ -3,6 +3,7 @@ const {
   PROVIDER_CAPABILITY_REGISTRY,
   PROVIDER_CHANNELS,
   listProviderCapabilities,
+  getProviderToolCallingMode,
   providerSupportsCapability,
   resolveProviderExecutionOrder,
 } = require("../adapters/providerFlowPolicy");
@@ -20,6 +21,7 @@ describe("provider capability registry", () => {
 
   it("declares only application-integrated call capabilities", () => {
     assert.equal(providerSupportsCapability("call", "speko", "outbound_voice"), true);
+    assert.equal(providerSupportsCapability("call", "speko", "inbound_voice"), true);
     assert.equal(providerSupportsCapability("call", "speko", "status_webhooks"), true);
     assert.equal(providerSupportsCapability("call", "speko", "digit_capture"), false);
     assert.equal(providerSupportsCapability("call", "speko", "payment_native"), false);
@@ -31,6 +33,14 @@ describe("provider capability registry", () => {
       true,
     );
     assert.deepEqual(listProviderCapabilities("call", "unknown"), []);
+  });
+
+  it("declares the execution bridge each voice provider supports", () => {
+    assert.equal(getProviderToolCallingMode("twilio"), "native_runtime");
+    assert.equal(getProviderToolCallingMode("vonage"), "native_runtime");
+    assert.equal(getProviderToolCallingMode("plivo"), "native_runtime");
+    assert.equal(getProviderToolCallingMode("speko"), "signed_webhook");
+    assert.equal(getProviderToolCallingMode("unknown"), "unsupported");
   });
 
   it("excludes providers that lack a requested capability", () => {

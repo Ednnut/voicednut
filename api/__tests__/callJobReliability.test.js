@@ -179,6 +179,104 @@ describe("call job failure classification", () => {
     assert.doesNotMatch(apiError.message, /Speko/);
   });
 
+  it("preserves known Speko preflight errors and marks them as not submitted", async () => {
+    let apiError;
+    const handler = callRouteTestables.createOutboundCallHandler({
+      sendApiError: (_res, status, code, message, _requestId, extra) => {
+        apiError = { status, code, message, extra };
+        return apiError;
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => {
+        const error = new Error("Speko agent was deleted or is not accessible");
+        error.code = "speko_agent_not_found";
+        error.status = 404;
+        throw error;
+      },
+      buildErrorDetails: (error) => ({ code: error.code }),
+    });
+
+    await handler({
+      body: { number: "+12015550123", prompt: "Prompt", first_message: "Hello" },
+      headers: {},
+      requestId: "request-speko-preflight",
+    }, {});
+
+    assert.equal(apiError.status, 404);
+    assert.equal(apiError.code, "speko_agent_not_found");
+    assert.equal(apiError.extra.uncertain, false);
+  });
+
+  it("preserves new Speko 4xx adapter codes without turning them into server failures", async () => {
+    let apiError;
+    const handler = callRouteTestables.createOutboundCallHandler({
+      sendApiError: (_res, status, code, message, _requestId, extra) => {
+        apiError = { status, code, message, extra };
+        return apiError;
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => {
+        const error = new Error("provider details must not be sent to the bot");
+        error.code = "speko_invalid_agent_version";
+        error.status = 400;
+        throw error;
+      },
+      buildErrorDetails: (error) => ({ code: error.code }),
+    });
+
+    await handler({
+      body: { number: "+12015550123", prompt: "Prompt", first_message: "Hello" },
+      headers: {},
+      requestId: "request-speko-invalid-version",
+    }, {});
+
+    assert.equal(apiError.status, 400);
+    assert.equal(apiError.code, "speko_invalid_agent_version");
+    assert.equal(apiError.extra.uncertain, false);
+    assert.doesNotMatch(apiError.message, /provider details/);
+  });
+
+  it("keeps Speko exclusive mode from falling back to another call provider", async () => {
+    const previousSpekoConfig = config.speko;
+    config.speko = { ...(previousSpekoConfig || {}), exclusiveMode: true };
+    try {
+      await assert.rejects(
+        __testables.placeOutboundCall({
+          number: "+12015550123",
+          prompt: "Prompt",
+          first_message: "Hello",
+          preferred_provider: "twilio",
+        }, "api.example.test"),
+        (error) => error.code === "speko_exclusive_mode_enabled" && error.status === 409,
+      );
+    } finally {
+      config.speko = previousSpekoConfig;
+    }
+  });
+
+  it("maps the bot voice selection and agent overrides into documented Speko dial options", () => {
+    assert.deepEqual(
+      __testables.buildSpekoPhoneSessionOptions({
+        speko_options: { constraints: { voice: { language: "en" } } },
+        speko_agent_id: "agent_1",
+        speko_agent_version: 2,
+        voice_model: "voice_1",
+      }),
+      {
+        constraints: { voice: { language: "en" } },
+        agentId: "agent_1",
+        agentVersion: 2,
+        voice: "voice_1",
+      },
+    );
+    assert.deepEqual(
+      __testables.buildSpekoPhoneSessionOptions({ voice_model: "auto" }),
+      {},
+    );
+  });
+
   it("preserves a provider rate limit and retry guidance in the API response", async () => {
     let apiError;
     const handler = callRouteTestables.createOutboundCallHandler({

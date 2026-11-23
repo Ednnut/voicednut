@@ -8,6 +8,7 @@ const PROVIDER_FLOW_REGISTRY = Object.freeze({
   [PROVIDER_CHANNELS.CALL]: Object.freeze({
     twilio: Object.freeze({
       label: "Twilio Voice",
+      tool_calling_mode: "native_runtime",
       flows: Object.freeze([
         "outbound_voice",
         "inbound_voice",
@@ -19,6 +20,7 @@ const PROVIDER_FLOW_REGISTRY = Object.freeze({
     }),
     vonage: Object.freeze({
       label: "Vonage Voice",
+      tool_calling_mode: "native_runtime",
       flows: Object.freeze([
         "outbound_voice",
         "inbound_voice",
@@ -29,6 +31,7 @@ const PROVIDER_FLOW_REGISTRY = Object.freeze({
     }),
     plivo: Object.freeze({
       label: "Plivo Voice",
+      tool_calling_mode: "native_runtime",
       flows: Object.freeze([
         "outbound_voice",
         "inbound_voice",
@@ -38,7 +41,23 @@ const PROVIDER_FLOW_REGISTRY = Object.freeze({
     }),
     speko: Object.freeze({
       label: "Speko Voice",
-      flows: Object.freeze(["outbound_voice", "status_webhooks"]),
+      tool_calling_mode: "signed_webhook",
+      flows: Object.freeze([
+        "outbound_voice",
+        "inbound_voice",
+        "status_webhooks",
+        "recording_retrieval",
+        "transcription",
+        "post_call_analysis",
+        "agent_management",
+        "voice_configuration",
+        "tool_calling",
+        "human_call_control",
+        "call_transfer",
+        "hold_unhold",
+        "mute_unmute",
+        "dtmf",
+      ]),
     }),
   }),
   [PROVIDER_CHANNELS.SMS]: Object.freeze({
@@ -89,6 +108,7 @@ const PROVIDER_CAPABILITY_REGISTRY = Object.freeze(
             Object.freeze({
               label: entry.label,
               capabilities: Object.freeze([...(entry.flows || [])]),
+              tool_calling_mode: entry.tool_calling_mode || "unsupported",
             }),
           ]),
         ),
@@ -259,6 +279,13 @@ function listProviderCapabilities(channel, provider, context = {}) {
     return capabilities.filter((capability) => capability !== "digit_capture");
   }
   return capabilities;
+}
+
+function getProviderToolCallingMode(provider) {
+  const entry = PROVIDER_CAPABILITY_REGISTRY[PROVIDER_CHANNELS.CALL]?.[
+    normalizeProviderName(provider)
+  ];
+  return entry?.tool_calling_mode || "unsupported";
 }
 
 function providerSupportsCapability(channel, provider, capability, context = {}) {
@@ -838,6 +865,7 @@ module.exports = {
   listSupportedProviders,
   listProviderFlows,
   listProviderCapabilities,
+  getProviderToolCallingMode,
   providerSupportsFlow,
   providerSupportsCapability,
   resolveProviderExecutionOrder,

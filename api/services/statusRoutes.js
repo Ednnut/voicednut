@@ -303,8 +303,57 @@ function createHealthHandler(ctx = {}) {
         typeof db.getCallJobStatusSummary === "function"
           ? await db.getCallJobStatusSummary().catch(() => null)
           : null;
+      const notificationQueue =
+        typeof db.getWebhookNotificationStatusSummary === "function"
+          ? await db.getWebhookNotificationStatusSummary()
+          : null;
       const webhookHealth = await webhookService.healthCheck();
       const callStats = webhookService.getCallStatusStats();
+      const notificationWorker =
+        typeof webhookService.getNotificationWorkerStatus === "function"
+          ? webhookService.getNotificationWorkerStatus()
+          : null;
+      const spekoReconciler =
+        typeof ctx.getSpekoCallReconcilerStatus === "function"
+          ? ctx.getSpekoCallReconcilerStatus()
+          : null;
+      const readinessIssues = [];
+      if (isReadinessProbe && notificationWorker?.enabled) {
+        const lastHeartbeatAt = Math.max(
+          Date.parse(notificationWorker.last_started_at || "") || 0,
+          Date.parse(notificationWorker.last_completed_at || "") || 0,
+        );
+        const staleThresholdMs = Math.max(
+          60000,
+          (Number(notificationWorker.interval_ms) || 3000) * 10,
+        );
+        if (
+          !notificationWorker.scheduled ||
+          lastHeartbeatAt === 0 ||
+          Date.now() - lastHeartbeatAt > staleThresholdMs ||
+          Boolean(notificationWorker.last_error_code)
+        ) {
+          readinessIssues.push("notification_worker_unavailable");
+        }
+      }
+      if (isReadinessProbe && spekoReconciler?.enabled) {
+        const lastHeartbeatAt = Math.max(
+          Date.parse(spekoReconciler.last_started_at || "") || 0,
+          Date.parse(spekoReconciler.last_completed_at || "") || 0,
+        );
+        const staleThresholdMs = Math.max(300000, (Number(spekoReconciler.interval_ms) || 120000) * 3);
+        if (
+          !spekoReconciler.scheduled ||
+          lastHeartbeatAt === 0 ||
+          (!spekoReconciler.running && Date.now() - lastHeartbeatAt > staleThresholdMs) ||
+          Boolean(spekoReconciler.last_error_code)
+        ) {
+          readinessIssues.push("speko_reconciler_unavailable");
+        }
+      }
+      if (isReadinessProbe && config.speko?.enabled === true && !spekoReconciler) {
+        readinessIssues.push("speko_reconciler_status_unavailable");
+      }
       const notificationMetrics = await db.getNotificationAnalytics(1);
       await refreshInboundDefaultScript();
       const { inboundDefaultSummary, inboundEnvSummary } =
@@ -355,9 +404,11 @@ function createHealthHandler(ctx = {}) {
         );
       });
 
-      return res.json({
-        status: "healthy",
+      return res.status(isReadinessProbe && readinessIssues.length ? 503 : 200).json({
+        status: readinessIssues.length ? "degraded" : "healthy",
         timestamp,
+        readiness: readinessIssues.length ? "degraded" : "ready",
+        readiness_issues: readinessIssues,
         enhanced_features: true,
         services: {
           database: {
@@ -367,6 +418,9 @@ function createHealthHandler(ctx = {}) {
           webhook_service: webhookHealth,
           call_tracking: callStats,
           call_jobs: callJobSummary,
+          notification_worker: notificationWorker,
+          notification_queue: notificationQueue,
+          speko_reconciler: spekoReconciler,
           notification_system: {
             total_today: notificationMetrics.total_notifications,
             success_rate: notificationMetrics.overall_success_rate + "%",

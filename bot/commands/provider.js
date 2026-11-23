@@ -4,6 +4,7 @@ const { InlineKeyboard } = require('grammy');
 const { buildLine, section, escapeMarkdown, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
+const { buildCallReadinessMap, getProviderReadiness } = require('../utils/providerReadiness');
 
 const ADMIN_HEADER_NAME = 'x-admin-token';
 const SUPPORTED_PROVIDERS = ['twilio', 'plivo', 'vonage', 'speko'];
@@ -20,31 +21,6 @@ function normalizeProviders(status = {}) {
     const supported = Array.from(new Set(supportedValues.map((item) => String(item).toLowerCase()))).filter(Boolean);
     const active = typeof status.provider === 'string' ? status.provider.toLowerCase() : '';
     return { supported, active };
-}
-
-function buildCallReadinessMap(status = {}) {
-    const callReadiness = status.providers?.call?.readiness || {};
-    return {
-        twilio: typeof callReadiness.twilio === 'boolean' ? callReadiness.twilio : !!status.twilio_ready,
-        plivo: typeof callReadiness.plivo === 'boolean' ? callReadiness.plivo : !!status.plivo_ready,
-        vonage: typeof callReadiness.vonage === 'boolean' ? callReadiness.vonage : !!status.vonage_ready
-    };
-}
-
-function getProviderReadiness(status = {}, channel, provider) {
-    const normalizedProvider = String(provider || '').toLowerCase();
-    const state = status.providers?.[channel] || {};
-    const readiness = state.readiness || {};
-    if (typeof readiness[normalizedProvider] === 'boolean') {
-        return readiness[normalizedProvider];
-    }
-    if (channel === 'call') {
-        const callReadiness = buildCallReadinessMap(status);
-        if (typeof callReadiness[normalizedProvider] === 'boolean') {
-            return callReadiness[normalizedProvider];
-        }
-    }
-    return null;
 }
 
 function readinessBadge(value) {
@@ -223,21 +199,39 @@ async function renderProviderConfirm(ctx, requestedProvider) {
             return;
         }
 
-        const callReady = getProviderReadiness(status, 'call', normalized);
+        let callReady = getProviderReadiness(status, 'call', normalized);
+        let preflightNotice = null;
+        if (callReady === null) {
+            try {
+                const preflight = await httpClient.get(null, `${config.apiUrl}/admin/provider/preflight`, {
+                    timeout: 20000,
+                    headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+                    params: { channel: 'call', provider: normalized, network: 1 },
+                });
+                callReady = preflight.data?.success === true;
+                preflightNotice = callReady
+                    ? '✅ Live provider preflight passed.'
+                    : '⚠️ Live provider preflight failed. Switching is blocked.';
+            } catch (error) {
+                callReady = false;
+                preflightNotice = '⚠️ Provider readiness is unknown and preflight could not complete. Switching is blocked.';
+            }
+        }
         const smsReady = getProviderReadiness(status, 'sms', normalized);
         const emailReady = getProviderReadiness(status, 'email', normalized);
-        const canApply = callReady !== false;
+        const canApply = callReady === true;
         const lines = [
             buildLine('•', 'Current call provider', active.toUpperCase()),
             buildLine('•', 'Selected provider', normalized.toUpperCase()),
-            buildLine('•', 'Call readiness', callReady === false ? '⚠️ Not ready' : (callReady === true ? '✅ Ready' : '— Unknown')),
+            buildLine('•', 'Call readiness', callReady === false ? '⚠️ Not ready' : '✅ Ready'),
             buildLine('•', 'SMS readiness', smsReady === false ? '⚠️ Not ready' : (smsReady === true ? '✅ Ready' : '— Unknown')),
             buildLine('•', 'Email readiness', emailReady === false ? '⚠️ Not ready' : (emailReady === true ? '✅ Ready' : '— Unknown')),
             '',
+            preflightNotice,
             canApply
                 ? 'Apply switch when ready.'
                 : 'Switch blocked: selected call provider is not ready.'
-        ];
+        ].filter(Boolean);
         const message = section('🛡️ Confirm Provider Switch', lines);
         const keyboard = buildProviderConfirmKeyboard(ctx, normalized, canApply);
         await renderMenu(ctx, message, keyboard, { parseMode: 'Markdown' });
@@ -330,5 +324,8 @@ module.exports.handleProviderSwitch = handleProviderSwitch;
 module.exports.renderProviderMenu = renderProviderMenu;
 module.exports.renderProviderConfirm = renderProviderConfirm;
 module.exports.buildProviderKeyboard = buildProviderKeyboard;
+module.exports.buildCallReadinessMap = buildCallReadinessMap;
+module.exports.getProviderReadiness = getProviderReadiness;
+module.exports.buildProviderConfirmKeyboard = buildProviderConfirmKeyboard;
 module.exports.SUPPORTED_PROVIDERS = SUPPORTED_PROVIDERS;
 module.exports.ADMIN_HEADER_NAME = ADMIN_HEADER_NAME;
