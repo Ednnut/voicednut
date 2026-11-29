@@ -313,7 +313,7 @@ class SpekoVoiceAdapter {
         status: 400,
       });
     }
-    await this.resolveAgent(agentId);
+    await this.resolveAgent(agentId, { refresh: true });
 
     const body = {
       to: String(options.to).trim(),
@@ -393,6 +393,9 @@ class SpekoVoiceAdapter {
       }
     }
     validateNestedPhoneSessionOptions(body);
+    if (body.agentVersion !== undefined && body.agentVersion !== null) {
+      await this.resolveAgentVersion(body.agentId, body.agentVersion);
+    }
     body.metadata = {
       ...(body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
         ? body.metadata
@@ -746,7 +749,7 @@ class SpekoVoiceAdapter {
     return normalizedVoiceId;
   }
 
-  async resolveAgent(agentId) {
+  async resolveAgent(agentId, options = {}) {
     const normalizedAgentId = String(agentId || "").trim();
     if (!normalizedAgentId) {
       throw new SpekoAdapterError("Speko agent ID is required", {
@@ -754,7 +757,8 @@ class SpekoVoiceAdapter {
         status: 400,
       });
     }
-    const cached = this.agentCache.get(normalizedAgentId);
+    const cached = options.refresh === true ? null : this.agentCache.get(normalizedAgentId);
+    if (options.refresh === true) this.agentCache.delete(normalizedAgentId);
     if (cached && cached.expiresAt > Date.now()) return cached.agent;
     if (cached) this.agentCache.delete(normalizedAgentId);
 
@@ -782,6 +786,85 @@ class SpekoVoiceAdapter {
       expiresAt: Date.now() + this.agentCacheTtlMs,
     });
     return agent;
+  }
+
+  async validateAgentModelCatalog(agentId, options = {}) {
+    const agent = await this.getAgent(agentId);
+    const stackPreferences = agent?.stackPreferences || agent?.stack_preferences || {};
+    const allowedProviders = stackPreferences?.allowedProviders || stackPreferences?.allowed_providers || {};
+    if (!allowedProviders || typeof allowedProviders !== "object" || Array.isArray(allowedProviders)) {
+      throw new SpekoAdapterError("Speko agent stack preferences are invalid", {
+        code: "speko_agent_catalog_config_invalid",
+        status: 502,
+      });
+    }
+
+    const checks = [];
+    let needsReview = false;
+    for (const layer of ["stt", "llm", "tts", "s2s"]) {
+      const entries = allowedProviders[layer];
+      if (entries === undefined) {
+        checks.push({ layer, status: "unconstrained" });
+        continue;
+      }
+      if (!Array.isArray(entries) || entries.some((entry) => {
+        if (typeof entry !== "string" || !entry.trim() || entry.trim() !== entry) return true;
+        const parts = entry.split(":");
+        return parts.length > 2 || parts.some((part) => !/^[A-Za-z0-9_.-]{1,128}$/.test(part));
+      })) {
+        checks.push({ layer, status: "invalid", reason: "allowlist_shape_invalid" });
+        continue;
+      }
+      if (entries.length === 0) {
+        checks.push({ layer, status: "unconstrained" });
+        continue;
+      }
+      if (options.phoneCall === true && layer === "s2s") {
+        checks.push({
+          layer,
+          status: "not_verified",
+          reason: "model_catalog_does_not_report_phone_hostability",
+        });
+        needsReview = true;
+        continue;
+      }
+
+      const catalog = await this.listRouterModels({ kind: layer });
+      const models = Array.isArray(catalog?.models) ? catalog.models : null;
+      if (!models) {
+        throw new SpekoAdapterError("Speko model catalog response is invalid", {
+          code: "speko_model_catalog_invalid_response",
+          status: 502,
+        });
+      }
+      const missing = entries.filter((entry) => {
+        const [provider, ...modelParts] = entry.trim().split(":");
+        const modelId = modelParts.join(":");
+        return !models.some((row) => {
+          const rowProvider = String(row?.provider || "").trim();
+          const rowModel = String(row?.model || "").trim();
+          const rowId = String(row?.id || "").trim();
+          if (rowProvider !== provider) return false;
+          return modelId
+            ? rowModel === modelId || rowId === modelId || rowId === entry.trim()
+            : true;
+        });
+      });
+      checks.push({
+        layer,
+        status: missing.length ? "invalid" : "valid",
+        ...(missing.length ? { unavailable_entries: missing } : {}),
+        ...(typeof catalog.catalog_digest === "string" ? { catalog_digest: catalog.catalog_digest } : {}),
+      });
+    }
+
+    const invalid = checks.some((check) => check.status === "invalid");
+    return {
+      agent_id: String(agent?.id || agentId),
+      status: invalid ? "invalid" : needsReview ? "partially_verified" : "valid",
+      checks,
+      source: "speko_router_model_catalog",
+    };
   }
 
   async listAgentTools(agentId, options = {}) {
@@ -947,18 +1030,60 @@ class SpekoVoiceAdapter {
         status: 400,
       });
     }
-    return this.requestAgentLifecycle(agentId, "draft", {
-      method: "PUT",
-      body: params,
-    });
+    const normalizedAgentId = String(agentId || "").trim();
+    try {
+      return await this.requestAgentLifecycle(normalizedAgentId, "draft", {
+        method: "PUT",
+        body: params,
+      });
+    } finally {
+      // A timeout can leave the remote draft outcome uncertain; never let a
+      // cached live-agent snapshot survive an attempted draft mutation.
+      this.invalidateAgentCache(normalizedAgentId);
+    }
   }
 
   async discardAgentDraft(agentId) {
-    return this.requestAgentLifecycle(agentId, "draft", { method: "DELETE" });
+    const normalizedAgentId = String(agentId || "").trim();
+    try {
+      return await this.requestAgentLifecycle(normalizedAgentId, "draft", { method: "DELETE" });
+    } finally {
+      this.invalidateAgentCache(normalizedAgentId);
+    }
   }
 
   async listAgentVersions(agentId) {
     return this.requestAgentLifecycle(agentId, "versions");
+  }
+
+  async resolveAgentVersion(agentId, versionNumber) {
+    const version = Number(versionNumber);
+    if (!Number.isInteger(version) || version < 1) {
+      throw new SpekoAdapterError("A valid Speko agent version is required", {
+        code: "speko_invalid_agent_version",
+        status: 400,
+      });
+    }
+    const result = await this.listAgentVersions(agentId);
+    const versions = Array.isArray(result)
+      ? result
+      : Array.isArray(result?.versions)
+        ? result.versions
+        : null;
+    if (!versions) {
+      throw new SpekoAdapterError("Speko returned an invalid agent version list", {
+        code: "speko_agent_versions_invalid_response",
+        status: 502,
+      });
+    }
+    const match = versions.find((entry) => Number(entry?.version_number) === version);
+    if (!match) {
+      throw new SpekoAdapterError("Speko agent version was not found", {
+        code: "speko_agent_version_not_found",
+        status: 404,
+      });
+    }
+    return match;
   }
 
   async deployAgentDraft(agentId) {

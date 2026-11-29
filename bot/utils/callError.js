@@ -24,6 +24,9 @@ function getCallFailureMessage(status, errorData = {}) {
   if (code === 'idempotency_conflict') {
     return 'This request key was already used for a different call request. Check call history before creating a new call.';
   }
+  if (code === 'idempotency_failed') {
+    return 'This request key has a recorded failure. No new call was submitted. Review call history, then use a new key only for an explicit new attempt.';
+  }
   if (code === 'idempotency_in_progress') {
     return 'A request with this call key is still processing. Wait and check call history before creating another call.';
   }
@@ -45,4 +48,25 @@ function getCallFailureMessage(status, errorData = {}) {
   return null;
 }
 
-module.exports = { isCallOutcomeUncertain, getCallFailureMessage };
+function getCallCancellationMessage({
+  submissionStarted = false,
+  callConfirmed = false,
+  callReference = null,
+  pendingAttemptPersisted = true,
+} = {}) {
+  if (!submissionStarted) return null;
+  if (callConfirmed) {
+    const reference = String(callReference || '').trim();
+    return `The API confirmed that the call was accepted${reference ? ` (call reference: ${reference})` : ''}. Cancelling setup did not cancel the provider-side call; check call history for its status.`;
+  }
+  const base = 'Call setup was cancelled after submission began. The API/provider may still have accepted the call. Do not retry or create another call; check call history and have an administrator reconcile the outcome.';
+  return pendingAttemptPersisted
+    ? base
+    : `${base} The bot could not durably save the pending-attempt block, so contact an administrator before starting another call.`;
+}
+
+module.exports = {
+  isCallOutcomeUncertain,
+  getCallFailureMessage,
+  getCallCancellationMessage,
+};

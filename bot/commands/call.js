@@ -1,8 +1,16 @@
+const { randomUUID } = require('crypto');
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
-const { isCallOutcomeUncertain, getCallFailureMessage } = require('../utils/callError');
+const {
+  isCallOutcomeUncertain,
+  getCallFailureMessage,
+  getCallCancellationMessage,
+} = require('../utils/callError');
 const { normalizeSpekoAgentCatalog, normalizeSpekoVoiceCatalog } = require('../utils/callProviderCatalogs');
+const { preflightWithSpekoAgentRecovery } = require('../utils/spekoAgentRecovery');
 const { buildOutboundCallPayload } = require('../utils/callPayload');
+const { buildOutboundCallHeaders, submitCallAfterAttemptGuard } = require('../utils/callAttemptGuard');
+const { formatSpekoModelCatalogStatus } = require('../utils/providerReadiness');
 const { sanitizeRecipientName, buildPersonalizedFirstMessage } = require('../utils/callGreeting');
 const { getPendingCallAttempt, savePendingCallAttempt, clearPendingCallAttempt, resolvePendingCallAttempt } = require('../db/db');
 const { getAccessProfile } = require('../utils/capabilities');
@@ -786,21 +794,27 @@ async function callFlow(conversation, ctx) {
   let outboundPayload = null;
   let outboundRequestStarted = false;
   let outboundCallConfirmed = false;
+  let outboundResponseCallId = null;
+  let outboundResponseRequestId = null;
+  let outboundSupportReference = null;
+  let outboundAttemptGuardPersisted = false;
   const persistUncertainAttempt = async (requestId) => {
     const attempt = {
       telegram_id: String(ctx.from?.id || ''),
       idempotency_key: String(outboundPayload?.idempotency_key || ''),
-      request_id: requestId,
+      request_id: requestId || outboundSupportReference || null,
       provider: providerSnapshot,
     };
     try {
       await savePendingCallAttempt(attempt);
+      return true;
     } catch (persistError) {
       console.error('Failed to persist uncertain call attempt:', {
         code: persistError?.code || 'pending_call_attempt_persist_failed',
         request_id: requestId,
       });
       if (ctx.session) ctx.session.pendingCallAttempt = attempt;
+      return false;
     }
   };
 
@@ -1191,7 +1205,12 @@ async function callFlow(conversation, ctx) {
           : `${toolData.tools.length} shared tools (${toolMode})`;
         if (Array.isArray(toolData.agent_tools)) {
           const configured = toolData.agent_tools.filter((tool) => tool.configured === true).length;
-          sharedToolSummary += `; ${configured}/${toolData.agent_tools.length} enabled on agent`;
+          sharedToolSummary += `; ${configured}/${toolData.agent_tools.length} configured on agent`;
+        }
+        if (activeProvider === 'speko' && toolData.tool_runtime) {
+          sharedToolSummary += toolData.tool_runtime.status === 'ready'
+            ? '; callback runtime ready'
+            : '; callback runtime not ready';
         }
       }
     } catch (error) {
@@ -1199,21 +1218,55 @@ async function callFlow(conversation, ctx) {
       console.warn('Could not load shared tool capability summary:', error?.code || error?.response?.status || 'unavailable');
     }
     if (activeProvider === 'speko') {
-      const query = new URLSearchParams({
-        agent_id: String(payload.speko_agent_id || '').trim(),
-        voice_id: String(payload.voice_model || '').trim(),
-        number: String(number || '').trim(),
-      });
+      let modelCatalogSummary = null;
       try {
-        const preflight = await httpClient.get(
-          ctx,
-          `${scriptsApiBase}/admin/speko/call-preflight?${query.toString()}`,
-          { timeout: 15000 },
-        );
+        const scriptForRecovery = configuration?.payloadUpdates?.script_id
+          ? {
+            speko_agent_id: configuration.payloadUpdates.speko_agent_id,
+            speko_agent_version: configuration.payloadUpdates.speko_agent_version,
+          }
+          : {};
+        const preflightResult = await preflightWithSpekoAgentRecovery({
+          payload,
+          script: scriptForRecovery,
+          runPreflight: async (currentPayload) => {
+            const query = new URLSearchParams({
+              agent_id: String(currentPayload.speko_agent_id || '').trim(),
+              voice_id: String(currentPayload.voice_model || '').trim(),
+              number: String(number || '').trim(),
+              catalog: '1',
+            });
+            if (currentPayload.speko_agent_version !== undefined && currentPayload.speko_agent_version !== null &&
+                currentPayload.speko_agent_version !== '') {
+              query.set('agent_version', String(currentPayload.speko_agent_version));
+            }
+            return httpClient.get(
+              ctx,
+              `${scriptsApiBase}/admin/speko/call-preflight?${query.toString()}`,
+              { timeout: 15000 },
+            );
+          },
+          selectAgent: async ({ script }) => selectSpekoAgentForCall(
+            conversation,
+            ctx,
+            script,
+            ensureActive,
+          ),
+        });
         ensureActive();
-        if (preflight?.data?.success !== true) {
-          const failedChecks = Array.isArray(preflight?.data?.checks)
-            ? preflight.data.checks.filter((check) => check?.ready === false)
+        const preflight = preflightResult.data;
+        if (preflightResult.recovered) {
+          sharedToolSummary = 'Not refreshed after agent reselection';
+        }
+        const catalogCheck = Array.isArray(preflight?.checks)
+          ? preflight.checks.find((check) => check?.key === 'model_catalog')
+          : null;
+        if (catalogCheck) {
+          modelCatalogSummary = formatSpekoModelCatalogStatus(catalogCheck.status);
+        }
+        if (preflight?.success !== true) {
+          const failedChecks = Array.isArray(preflight?.checks)
+            ? preflight.checks.filter((check) => check?.ready === false)
             : [];
           const summary = failedChecks.map((check) =>
             `• ${escapeMarkdown(String(check.key || 'setup'))}: ${escapeMarkdown(String(check.code || 'not_ready'))}`,
@@ -1222,6 +1275,7 @@ async function callFlow(conversation, ctx) {
           return;
         }
       } catch (error) {
+        if (error instanceof OperationCancelledError) throw error;
         ensureActive();
         const failedChecks = Array.isArray(error?.response?.data?.checks)
           ? error.response.data.checks.filter((check) => check?.ready === false)
@@ -1259,6 +1313,9 @@ async function callFlow(conversation, ctx) {
       payload.purpose ? buildLine('🎯', 'Purpose', escapeMarkdown(payload.purpose)) : null,
       buildLine('📡', 'Provider', escapeMarkdown(providerLabel)),
       buildLine('🧰', 'Shared tools', escapeMarkdown(sharedToolSummary)),
+      modelCatalogSummary
+        ? buildLine('🧪', 'Model compatibility', escapeMarkdown(modelCatalogSummary))
+        : null,
       buildLine('🗨️', 'Opening greeting', escapeMarkdown(payload.first_message)),
       buildLine('🔒', 'Profile lock', escapeMarkdown(formatCallProfileLockState(payload.conversation_profile_lock))),
       buildLine('🧩', 'Placeholder values', escapeMarkdown(placeholderSummary)),
@@ -1365,19 +1422,35 @@ async function callFlow(conversation, ctx) {
 
     const controller = new AbortController();
     const release = registerAbortController(ctx, controller);
+    outboundSupportReference = providerSnapshot === 'speko' ? randomUUID() : null;
     let data;
     try {
-      outboundRequestStarted = true;
-      const response = await httpClient.post(ctx, `${config.apiUrl}/outbound-call`, payload, {
-        headers: {
-          'Content-Type': 'application/json'
+      const response = await submitCallAfterAttemptGuard({
+        attempt: {
+          telegram_id: String(ctx.from?.id || ''),
+          idempotency_key: String(outboundPayload?.idempotency_key || ''),
+          request_id: outboundSupportReference,
+          provider: providerSnapshot,
         },
-        timeout: 30000,
-        signal: controller.signal,
-        retry: { retries: 0 }
+        persistAttempt: async (attempt) => {
+          await savePendingCallAttempt(attempt);
+          outboundAttemptGuardPersisted = true;
+        },
+        submit: (attempt) => {
+          ensureActive();
+          outboundRequestStarted = true;
+          return httpClient.post(ctx, `${config.apiUrl}/outbound-call`, payload, {
+            headers: buildOutboundCallHeaders(attempt.request_id),
+            timeout: 30000,
+            signal: controller.signal,
+            retry: { retries: 0 }
+          });
+        }
       });
       data = response?.data;
       outboundCallConfirmed = Boolean(data?.success && data?.call_sid);
+      outboundResponseCallId = data?.call_sid ? String(data.call_sid) : null;
+      outboundResponseRequestId = httpClient.getRequestId({ response }) || outboundSupportReference;
       ensureActive();
     } finally {
       release();
@@ -1385,25 +1458,39 @@ async function callFlow(conversation, ctx) {
     if (data?.success && data.call_sid) {
       await clearPendingCallAttempt(ctx.from?.id);
       if (ctx.session) delete ctx.session.pendingCallAttempt;
+      outboundAttemptGuardPersisted = false;
       flow.touch('completed');
-      await ctx.reply(`✅ Call accepted by ${toTitleCase(providerSnapshot)}. I’ll send status updates as they arrive.\nCall reference: ${escapeMarkdown(data.call_sid)}`);
+      const supportReference = outboundResponseRequestId || outboundSupportReference;
+      await ctx.reply(`✅ Call accepted by ${toTitleCase(providerSnapshot)}. I’ll send status updates as they arrive.\nCall reference: ${escapeMarkdown(data.call_sid)}${supportReference ? `\nSupport reference: ${escapeMarkdown(supportReference)}` : ''}`);
     } else {
-      const requestId = httpClient.getRequestId({ response: { data } });
+      const requestId = httpClient.getRequestId({ response: { data } }) || outboundResponseRequestId || outboundSupportReference;
       await persistUncertainAttempt(requestId);
       await notifyCallError(ctx, 'The API response did not confirm the call. Check call history before trying again; no second call can be started until this attempt is reconciled.', requestId);
     }
   } catch (error) {
     if (error instanceof OperationCancelledError || error?.name === 'AbortError' || error?.name === 'CanceledError') {
+      const requestId = httpClient.getRequestId(error) || outboundResponseRequestId || outboundSupportReference;
       if (outboundRequestStarted && !outboundCallConfirmed) {
-        await persistUncertainAttempt(httpClient.getRequestId(error));
+        const persisted = await persistUncertainAttempt(requestId);
+        await notifyCallError(ctx, getCallCancellationMessage({
+          submissionStarted: true,
+          pendingAttemptPersisted: outboundAttemptGuardPersisted || persisted,
+        }), requestId);
       } else if (outboundCallConfirmed) {
         await clearPendingCallAttempt(ctx.from?.id).catch(() => {});
+        if (ctx.session) delete ctx.session.pendingCallAttempt;
+        outboundAttemptGuardPersisted = false;
+        await notifyCallError(ctx, getCallCancellationMessage({
+          submissionStarted: true,
+          callConfirmed: true,
+          callReference: escapeMarkdown(outboundResponseCallId || ''),
+        }), requestId);
       }
       console.log('Call flow cancelled');
       return;
     }
 
-    const requestId = httpClient.getRequestId(error);
+    const requestId = httpClient.getRequestId(error) || outboundResponseRequestId || outboundSupportReference;
     const uncertainSubmission =
       isCallOutcomeUncertain(error.response?.data) ||
       (error.response?.status >= 500 && error.response?.data?.uncertain !== false) ||
@@ -1411,6 +1498,12 @@ async function callFlow(conversation, ctx) {
       error.response?.data?.code === 'idempotency_in_progress';
     if (uncertainSubmission) {
       await persistUncertainAttempt(requestId);
+    } else if (outboundRequestStarted) {
+      // A definite API rejection did not create a call; release the guard so
+      // a corrected, explicit user attempt can proceed.
+      await clearPendingCallAttempt(ctx.from?.id).catch(() => {});
+      if (ctx.session) delete ctx.session.pendingCallAttempt;
+      outboundAttemptGuardPersisted = false;
     }
     console.error('Call error:', {
       status: error.response?.status,

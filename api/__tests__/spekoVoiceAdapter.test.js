@@ -195,6 +195,35 @@ describe("Speko voice adapter", () => {
     assert.equal(submitted, false);
   });
 
+  it("refreshes cached agent metadata at dispatch and rejects an agent deleted after selection", async () => {
+    let agentReads = 0;
+    let submitted = false;
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: {
+          get: async (agentId) => {
+            agentReads += 1;
+            if (agentReads === 1) return { id: agentId, name: "Cached agent" };
+            throw Object.assign(new Error("Not found"), { status: 404 });
+          },
+        },
+      }),
+      fetch: async () => {
+        submitted = true;
+        return createResponse(201, { sessionId: "unexpected" });
+      },
+    });
+
+    await adapter.resolveAgent("agent_test");
+    await assert.rejects(
+      adapter.dial({ to: "+12015550123", idempotencyKey: "operation_deleted_after_selection" }),
+      { code: "speko_agent_not_found", status: 404 },
+    );
+    assert.equal(agentReads, 2);
+    assert.equal(submitted, false);
+  });
+
   it("passes through documented per-call settings and rejects unsupported fields", async () => {
     let requestBody;
     const adapter = new SpekoVoiceAdapter({
@@ -309,7 +338,10 @@ describe("Speko voice adapter", () => {
           },
         },
       }),
-      fetch: async (_url, options) => {
+      fetch: async (url, options) => {
+        if (url.endsWith("/versions")) {
+          return createResponse(200, [{ version_number: 3, status: "draft" }]);
+        }
         requestBody = JSON.parse(options.body);
         return createResponse(201, { sessionId: "session_override" });
       },
@@ -324,15 +356,15 @@ describe("Speko voice adapter", () => {
 
     assert.equal(requestBody.agentId, "agent_sales");
     assert.equal(requestBody.agentVersion, 3);
-    assert.equal(agentLookups, 1);
+    assert.equal(agentLookups, 1, "one fresh lookup validates the selected agent at dispatch");
 
     await adapter.dial({
-      callId: "voicednut_override_cached",
+      callId: "voicednut_override_refreshed",
       to: "+12015550123",
       idempotencyKey: "operation_override_cached",
       agentId: "agent_sales",
     });
-    assert.equal(agentLookups, 1);
+    assert.equal(agentLookups, 2, "every call dispatch refreshes agent state despite the metadata cache");
 
     await assert.rejects(
       adapter.dial({
@@ -567,13 +599,33 @@ describe("Speko voice adapter", () => {
       clientFactory: async () => ({
         agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
       }),
-      fetch: async (_url, options) => {
+      fetch: async (url, options) => {
+        if (url.endsWith("/versions")) {
+          return createResponse(200, [{ version_number: 4, status: "live" }]);
+        }
         sentBody = JSON.parse(options.body);
         return createResponse(201, { sessionId: "session_versioned" });
       },
     });
     await adapter.dial({ to: "+12015550123", idempotencyKey: "versioned-key" });
     assert.equal(sentBody.agentVersion, 4);
+
+    let sessionPosts = 0;
+    const staleVersionAdapter = new SpekoVoiceAdapter({
+      config: { ...validConfig, agentVersion: 99 },
+      clientFactory: async () => ({
+        agents: { get: async (agentId) => ({ id: agentId, name: "Default" }) },
+      }),
+      fetch: async (_url, options) => {
+        if (options.method === "POST") sessionPosts += 1;
+        return createResponse(200, options.method === "POST" ? { sessionId: "unexpected" } : []);
+      },
+    });
+    await assert.rejects(
+      staleVersionAdapter.dial({ to: "+12015550123", idempotencyKey: "stale-version-key" }),
+      { code: "speko_agent_version_not_found", status: 404 },
+    );
+    assert.equal(sessionPosts, 0);
 
     const rateLimited = new SpekoVoiceAdapter({
       config: validConfig,
@@ -740,6 +792,62 @@ describe("Speko voice adapter", () => {
       { code: "speko_invalid_model_catalog_filter", status: 400 },
     );
     assert.equal(requests.length, 3);
+  });
+
+  it("validates agent model pins against dynamic modality catalogs and flags phone S2S uncertainty", async () => {
+    const requests = [];
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: {
+          get: async (id) => ({
+            id,
+            stackPreferences: {
+              allowedProviders: {
+                stt: ["deepgram:nova-3"],
+                llm: ["openai"],
+                tts: ["cartesia:sonic-3.5"],
+                s2s: ["openai:gpt-live-1.1"],
+              },
+            },
+          }),
+        },
+      }),
+      fetch: async (url) => {
+        const parsed = new URL(url);
+        requests.push(parsed.searchParams.get("kind"));
+        const models = {
+          stt: [{ id: "deepgram:nova-3", provider: "deepgram", model: "nova-3" }],
+          llm: [{ id: "gpt-5", provider: "openai", model: "gpt-5" }],
+          tts: [{ id: "cartesia:sonic-3.5", provider: "cartesia", model: "sonic-3.5" }],
+          s2s: [{ id: "openai:gpt-live-1.1", provider: "openai", model: "gpt-live-1.1" }],
+        };
+        return createResponse(200, { models: models[parsed.searchParams.get("kind")] });
+      },
+    });
+
+    const validation = await adapter.validateAgentModelCatalog("agent_catalog", { phoneCall: true });
+    assert.equal(validation.status, "partially_verified");
+    assert.deepEqual(validation.checks.map(({ layer, status }) => [layer, status]), [
+      ["stt", "valid"], ["llm", "valid"], ["tts", "valid"], ["s2s", "not_verified"],
+    ]);
+    assert.deepEqual(requests, ["stt", "llm", "tts"]);
+  });
+
+  it("reports pinned models absent from the current catalog without inventing compatibility", async () => {
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: { get: async (id) => ({ id, stackPreferences: { allowedProviders: { llm: ["openai:retired-model"] } } }) },
+      }),
+      fetch: async () => createResponse(200, { models: [{ id: "openai:gpt-5", provider: "openai", model: "gpt-5" }] }),
+    });
+    const validation = await adapter.validateAgentModelCatalog("agent_retired");
+    assert.equal(validation.status, "invalid");
+    assert.deepEqual(
+      validation.checks.find((check) => check.layer === "llm").unavailable_entries,
+      ["openai:retired-model"],
+    );
   });
 
   it("supports explicit agent, tool, and human call-control SDK operations", async () => {
@@ -1181,6 +1289,217 @@ describe("Speko webhook verification and lifecycle mapping", () => {
     assert.equal(invalid.statusCode, 401);
   });
 
+  it("ignores stale out-of-order lifecycle events without applying their state", async () => {
+    let lastSequence = 8;
+    let statusWrites = 0;
+    let metricWrites = 0;
+    const handler = createSpekoWebhookHandler({
+      config: { speko: { webhookSecret: validConfig.webhookSecret } },
+      shouldProcessProviderEventAsync: async () => true,
+      claimSpekoCallSequence: async ({ sequence_number }) =>
+        sequence_number <= lastSequence
+          ? { claimed: false, stale: true }
+          : { claimed: true, stale: false },
+      finishSpekoCallSequence: async ({ sequence_number }) => {
+        lastSequence = sequence_number;
+        return { advanced: true };
+      },
+      recordCallStatus: async () => { statusWrites += 1; },
+      recordSpekoWebhookMetric: async () => { metricWrites += 1; },
+    });
+    const body = JSON.stringify({
+      type: "call.status",
+      data: {
+        session_id: "session_ordered",
+        sequence: 7,
+        status: "completed",
+        metadata: { voicednut_call_id: "speko_internal_ordered" },
+      },
+    });
+    const response = makeResponse();
+
+    await handler(
+      makeRequest(validConfig.webhookSecret, body, { webhookId: "evt_stale_sequence" }),
+      response,
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.body, { status: "ok", stale: true });
+    assert.equal(lastSequence, 8);
+    assert.equal(statusWrites, 0);
+    assert.equal(metricWrites, 0);
+  });
+
+  it("reconciles documented Speko session history when a lifecycle sequence gap is observed", async () => {
+    let gap = null;
+    const handler = createSpekoWebhookHandler({
+      config: { speko: { webhookSecret: validConfig.webhookSecret } },
+      shouldProcessProviderEventAsync: async () => true,
+      getSpekoCallSequence: async () => 4,
+      reconcileSpekoSequenceGap: async (value) => { gap = value; },
+      claimSpekoCallSequence: async () => ({ claimed: true }),
+      finishSpekoCallSequence: async () => ({ advanced: true }),
+      recordCallStatus: async () => {},
+    });
+    const body = JSON.stringify({
+      type: "call.status",
+      data: {
+        session_id: "session_gap",
+        sequence: 7,
+        status: "active",
+        metadata: { voicednut_call_id: "speko_internal_gap" },
+      },
+    });
+    const response = makeResponse();
+    await handler(makeRequest(validConfig.webhookSecret, body, { webhookId: "evt_sequence_gap" }), response);
+
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(gap, {
+      call_id: "speko_internal_gap",
+      session_id: "session_gap",
+      expected_sequence: 5,
+      received_sequence: 7,
+    });
+  });
+
+  it("rejects a concurrent claimed sequence and lets the owning delivery finish", async () => {
+    let sequenceIsClaimed = false;
+    let statusWriteStarted;
+    const statusStarted = new Promise((resolve) => { statusWriteStarted = resolve; });
+    let releaseStatusWrite;
+    const statusWriteGate = new Promise((resolve) => { releaseStatusWrite = resolve; });
+    const releasedClaims = [];
+    const finishedClaims = [];
+    const handler = createSpekoWebhookHandler({
+      config: { speko: { webhookSecret: validConfig.webhookSecret } },
+      shouldProcessProviderEventAsync: async () => true,
+      releaseProviderEventAsync: async () => {},
+      claimSpekoCallSequence: async (claim) => {
+        if (sequenceIsClaimed) return { claimed: false, stale: false };
+        sequenceIsClaimed = true;
+        return { claimed: true, stale: false };
+      },
+      finishSpekoCallSequence: async (claim) => {
+        finishedClaims.push(claim);
+        sequenceIsClaimed = false;
+        return { advanced: true };
+      },
+      releaseSpekoCallSequenceClaim: async (claim) => {
+        releasedClaims.push(claim);
+        return 1;
+      },
+      recordCallStatus: async () => {
+        statusWriteStarted();
+        await statusWriteGate;
+      },
+    });
+    const payload = {
+      type: "call.status",
+      data: {
+        session_id: "session_concurrent",
+        sequence: 3,
+        status: "active",
+        metadata: { voicednut_call_id: "speko_internal_concurrent" },
+      },
+    };
+    const firstResponse = makeResponse();
+    const firstDelivery = handler(
+      makeRequest(validConfig.webhookSecret, JSON.stringify(payload), { webhookId: "evt_claim_owner" }),
+      firstResponse,
+    );
+    await statusStarted;
+
+    const secondResponse = makeResponse();
+    await handler(
+      makeRequest(validConfig.webhookSecret, JSON.stringify(payload), { webhookId: "evt_claim_contender" }),
+      secondResponse,
+    );
+    assert.equal(secondResponse.statusCode, 503);
+    assert.deepEqual(secondResponse.body, { error: "speko_webhook_processing_failed" });
+    assert.equal(releasedClaims.length, 0, "the contender must not release the owner's claim");
+    assert.equal(finishedClaims.length, 0);
+
+    releaseStatusWrite();
+    await firstDelivery;
+    assert.equal(firstResponse.statusCode, 200);
+    assert.equal(finishedClaims.length, 1);
+    assert.equal(finishedClaims[0].event_key, "evt_claim_owner");
+    assert.equal(releasedClaims.length, 0);
+  });
+
+  it("queues lifecycle events before acknowledging and processes them from the durable inbox", async () => {
+    const order = [];
+    const handler = createSpekoWebhookHandler({
+      config: { speko: { webhookSecret: validConfig.webhookSecret } },
+      enqueueSpekoWebhookInbox: async (event) => { order.push(["persist", event.event_id, event.request_id]); return { inserted: true }; },
+      completeSpekoWebhookInboxEvent: async (eventId) => { order.push(["complete", eventId]); },
+      shouldProcessProviderEventAsync: async () => { order.push(["dedupe"]); return true; },
+      recordCallStatus: async () => { order.push(["state"]); },
+      recordSpekoWebhookMetric: async () => { order.push(["metric"]); },
+    });
+    const body = JSON.stringify({
+      type: "call.status",
+      data: {
+        session_id: "session_durable",
+        status: "active",
+        metadata: { voicednut_call_id: "speko_internal_durable", request_id: "support/ref?secret" },
+      },
+    });
+    const response = makeResponse();
+
+    await handler(
+      makeRequest(validConfig.webhookSecret, body, { webhookId: "evt_durable" }),
+      response,
+    );
+
+    assert.equal(response.statusCode, 202);
+    assert.deepEqual(order, [["persist", "evt_durable", "supportrefsecret"]]);
+    const processed = await handler.processInboxRecord({ event_id: "evt_durable", payload_json: body, payload: JSON.parse(body) });
+    assert.equal(processed.statusCode, 200);
+    assert.deepEqual(order.map((entry) => entry[0]), ["persist", "dedupe", "state", "metric", "complete"]);
+  });
+
+  it("rejects malformed envelopes and safely acknowledges unknown event types", async () => {
+    let statusWrites = 0;
+    let metricWrites = 0;
+    let sequenceAdvances = 0;
+    const handler = createSpekoWebhookHandler({
+      config: { speko: { webhookSecret: validConfig.webhookSecret } },
+      shouldProcessProviderEventAsync: async () => true,
+      recordCallStatus: async () => { statusWrites += 1; },
+      advanceSpekoCallSequence: async () => { sequenceAdvances += 1; },
+      recordSpekoWebhookMetric: async () => { metricWrites += 1; },
+    });
+
+    const missingTypeBody = JSON.stringify({ data: { session_id: "session_unknown" } });
+    const missingTypeResponse = makeResponse();
+    await handler(
+      makeRequest(validConfig.webhookSecret, missingTypeBody, { webhookId: "evt_missing_type" }),
+      missingTypeResponse,
+    );
+    assert.equal(missingTypeResponse.statusCode, 400);
+    assert.deepEqual(missingTypeResponse.body, { error: "invalid_speko_event" });
+
+    const unknownBody = JSON.stringify({
+      type: "call.future_lifecycle_event",
+      data: {
+        session_id: "session_unknown",
+        sequence: 4,
+        metadata: { voicednut_call_id: "speko_internal_unknown" },
+      },
+    });
+    const unknownResponse = makeResponse();
+    await handler(
+      makeRequest(validConfig.webhookSecret, unknownBody, { webhookId: "evt_unknown_type" }),
+      unknownResponse,
+    );
+    assert.equal(unknownResponse.statusCode, 200);
+    assert.deepEqual(unknownResponse.body, { status: "ok" });
+    assert.equal(statusWrites, 0);
+    assert.equal(sequenceAdvances, 1);
+    assert.equal(metricWrites, 1);
+  });
+
   it("releases an early lifecycle webhook until its correlated call record exists", async () => {
     let callRecordReady = false;
     let releases = 0;
@@ -1380,6 +1699,43 @@ describe("Speko webhook verification and lifecycle mapping", () => {
     assert.deepEqual(JSON.parse(requests[3].options.body), {});
     assert.deepEqual(JSON.parse(requests[4].options.body), { target_version_number: 1 });
     assert.equal(requests.some(({ url }) => /\/v1\/agents\/agent%2F1$/.test(url)), false);
+  });
+
+  it("invalidates cached agent metadata after draft mutations, including uncertain writes", async () => {
+    let agentReads = 0;
+    let failDraftWrite = false;
+    const methods = [];
+    const adapter = new SpekoVoiceAdapter({
+      config: validConfig,
+      clientFactory: async () => ({
+        agents: {
+          get: async (agentId) => ({ id: agentId, name: `Agent ${++agentReads}` }),
+        },
+      }),
+      fetch: async (_url, options) => {
+        methods.push(options.method);
+        if (failDraftWrite) throw new Error("network timeout");
+        return createResponse(200, {});
+      },
+    });
+
+    const initial = await adapter.resolveAgent("agent_cache");
+    assert.equal((await adapter.resolveAgent("agent_cache")).name, initial.name);
+    assert.equal(agentReads, 1);
+
+    await adapter.updateAgentDraft("agent_cache", { systemPrompt: "Updated prompt" });
+    assert.equal((await adapter.resolveAgent("agent_cache")).name, "Agent 2");
+
+    await adapter.discardAgentDraft("agent_cache");
+    assert.equal((await adapter.resolveAgent("agent_cache")).name, "Agent 3");
+
+    failDraftWrite = true;
+    await assert.rejects(
+      adapter.updateAgentDraft("agent_cache", { systemPrompt: "Possibly updated prompt" }),
+      { code: "speko_agent_request_failed", uncertain: true },
+    );
+    assert.equal((await adapter.resolveAgent("agent_cache")).name, "Agent 4");
+    assert.deepEqual(methods, ["PUT", "DELETE", "PUT"]);
   });
 
   it("rejects unsupported agent draft fields and invalid rollback versions locally", async () => {

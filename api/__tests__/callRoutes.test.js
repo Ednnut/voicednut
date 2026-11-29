@@ -126,6 +126,46 @@ describe("outbound call attempt lookup", () => {
   });
 });
 
+describe("outbound idempotency terminal failure response", () => {
+  it("returns an explicit safe 409 for a previously failed attempt", async () => {
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId, extra = {}) {
+        res.status(status).json({ error: code, message, request_id: requestId, ...extra });
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => {
+        const error = new Error("recorded failure");
+        error.code = "idempotency_failed";
+        error.status = 409;
+        error.uncertain = false;
+        throw error;
+      },
+      buildErrorDetails: (error) => ({ code: error.code }),
+      getCurrentProvider: () => "speko",
+    });
+    const res = response();
+
+    await handler({
+      body: {
+        number: "+12015550123",
+        prompt: "Help with the account.",
+        first_message: "Hello.",
+        idempotency_key: "already-failed-attempt",
+        preferred_provider: "speko",
+      },
+      headers: {},
+      requestId: "safe-request-ref",
+    }, res);
+
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.error, "idempotency_failed");
+    assert.equal(res.body.uncertain, false);
+    assert.equal(res.body.request_id, "safe-request-ref");
+    assert.match(res.body.message, /No new call was submitted.*use a new key only for an explicit new attempt/);
+  });
+});
+
 describe("call details Speko report metadata", () => {
   it("requires the assigned owner identity before returning call details", async () => {
     const handler = __testables.createGetCallDetailsHandler({
@@ -174,6 +214,47 @@ describe("call details Speko report metadata", () => {
     assert.equal(res.body.transcripts[0].message, "Hello there");
     assert.equal(JSON.stringify(res.body).includes("signed.example"), false);
     assert.equal(JSON.stringify(res.body).includes("unexpected"), false);
+  });
+
+  it("returns bounded separate recording and analysis lifecycle states without raw URLs or payloads", async () => {
+    const recordingUrl = "https://signed.example/private?token=secret";
+    const handler = __testables.createGetCallDetailsHandler({
+      isSafeId: () => true,
+      normalizeCallRecordForApi: (call) => ({ ...call }),
+      buildDigitSummary: () => ({ summary: "", count: 0 }),
+      db: {
+        db: { all: (_sql, _params, callback) => callback(null, []) },
+        getCall: async () => ({ call_sid: "call_features_1", provider: "speko" }),
+        getLatestCallState: async (_callSid, state) => {
+          if (state === "call_created") return { provider: "speko" };
+          if (state === "speko_call_recording") return {
+            provider: "speko", status: "processing", duration_ms: null,
+            recording_url_available: true, recording_url: recordingUrl,
+          };
+          if (state === "speko_call_analysis") return {
+            provider: "speko", analysis_status: "completed",
+            summary: "Called account 12345678 and confirmed delivery.",
+            outcome: "complete", structured_data: { private: "must not escape" },
+            custom_data: { recording_url: recordingUrl },
+          };
+          return null;
+        },
+        getCallDigits: async () => [],
+        getCallTranscripts: async () => [],
+      },
+    });
+    const res = response();
+
+    await handler({ params: { callSid: "call_features_1" }, headers: {} }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body.speko_features.recording, {
+      status: "processing", available: true, duration_ms: null,
+    });
+    assert.equal(res.body.speko_features.analysis.status, "completed");
+    assert.equal(res.body.speko_features.analysis.outcome, "complete");
+    assert.equal(res.body.speko_features.analysis.summary.includes("12345678"), false);
+    assert.doesNotMatch(JSON.stringify(res.body), /signed\.example|token=secret|must not escape|structured_data|custom_data/);
   });
 
   it("returns bounded stored QA findings and aggregate metrics only", async () => {

@@ -5,6 +5,7 @@ const config = require('../config');
 const { Vonage } = require('@vonage/server-sdk');
 const { resolveProviderExecutionOrder } = require('../adapters/providerFlowPolicy');
 const { runWithTimeout } = require('../utils/asyncControl');
+const { buildPublicHttpUrl } = require('../utils/publicUrls');
 
 const SUPPORTED_SMS_PROVIDERS = ['twilio', 'plivo', 'vonage'];
 const RETRYABLE_NETWORK_CODES = new Set([
@@ -1113,11 +1114,11 @@ class EnhancedSmsService extends EventEmitter {
                 from: fromNumber,
                 to: normalizedTo,
                 statusCallback:
-                    config.server.hostname
+                    (config.server.publicHttpBaseUrl || config.server.hostname)
                         ? currentProvider === 'twilio'
-                            ? `https://${config.server.hostname}/webhook/sms-status`
+                            ? buildPublicHttpUrl('/webhook/sms-status')
                             : currentProvider === 'vonage'
-                                ? `https://${config.server.hostname}/vd`
+                                ? buildPublicHttpUrl('/vd')
                                 : undefined
                         : undefined,
                 idempotencyKey: idempotencyKey || undefined,

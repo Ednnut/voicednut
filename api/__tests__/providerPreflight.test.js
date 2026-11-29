@@ -115,6 +115,19 @@ describe("PayPal provider preflight", () => {
     assert.equal(callbacks.reason, null);
   });
 
+  it("uses PUBLIC_HTTP_BASE_URL for generated provider callbacks", () => {
+    const callbacks = buildProviderCallbackUrls("paypal", "payment", {
+      ...createPaypalConfig(),
+      server: {
+        hostname: "",
+        publicHttpBaseUrl: "https://callbacks.example.test:9443",
+      },
+    });
+    assert.deepEqual(callbacks.urls, ["https://callbacks.example.test:9443/webhook/paypal"]);
+    assert.equal(callbacks.base_url, "https://callbacks.example.test:9443");
+    assert.equal(callbacks.host, "callbacks.example.test:9443");
+  });
+
   it("passes offline readiness when PayPal credentials, webhook auth, route, and read tools are configured", async () => {
     const report = await runProviderPreflight({
       provider: "paypal",

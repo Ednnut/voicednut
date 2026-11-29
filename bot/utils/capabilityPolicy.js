@@ -87,6 +87,7 @@ const ACTION_CAPABILITIES = [
   { match: (action) => action === 'ADMIN_PANEL', cap: 'admin_panel' },
   { match: (action) => action === 'PERSONA', cap: 'persona_manage' },
   { match: (action) => action === 'PROVIDER_STATUS', cap: 'provider_manage' },
+  { match: (action) => action === 'SPEKO_SUPPORT_LOOKUP', cap: 'provider_manage' },
   { match: (action) => action.startsWith('PROVIDER_SET:'), cap: 'provider_manage' },
   { match: (action) => action.startsWith('PROVIDER_CONFIRM:'), cap: 'provider_manage' },
   { match: (action) => action.startsWith('PROVIDER_APPLY:'), cap: 'provider_manage' },

@@ -34,6 +34,8 @@ A comprehensive Telegram bot system for making AI-powered voice calls using Twil
 
 ## 🔁 Provider Modes (Speko, Twilio, Plivo, Vonage)
 
+See [the Speko API and bot implementation phases](SPEKO_IMPLEMENTATION_PHASES.md) for the remaining reliability roadmap and staging/production gates.
+
 - `api/.env.example` and `npm run setup --prefix api` use Speko for voice calls by default. Add your Speko API key, agent ID, and webhook secret before placing calls.
 - SMS uses its own provider setting and remains on Twilio by default; Speko currently provides voice calls, not SMS.
 - Set `CALL_PROVIDER` to `twilio`, `plivo`, or `vonage` to use another supported voice provider. Configure that provider's credentials in `api/.env`.

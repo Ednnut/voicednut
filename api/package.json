@@ -12,6 +12,7 @@
     "smoke:paypal": "node scripts/paypal-smoke.js",
     "smoke:stripe": "node scripts/stripe-smoke.js",
     "preflight:provider": "node scripts/provider-preflight.js",
+    "preflight:speko-staging": "node scripts/speko-staging-preflight.js",
     "dev": "nodemon .",
     "start": "node .",
     "setup": "node setup-env.js"

@@ -15,6 +15,7 @@ const {
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
 const { formatCallQaLines } = require('../utils/callQa');
+const { formatSpekoFeatureLines } = require('../utils/callFeatureStatus');
 
 const CANCEL_KEYWORDS = new Set(['cancel', 'exit', 'quit']);
 
@@ -322,6 +323,7 @@ async function calllogDetailsFlow(conversation, ctx) {
             lines.push(`📝 ${escapeMarkdown(call.call_summary.slice(0, 300))}${call.call_summary.length > 300 ? '…' : ''}`);
         }
         const report = res.data?.speko_report;
+        const featureLines = formatSpekoFeatureLines(res.data?.speko_features);
         if (report) {
             if (report.summary && report.summary !== call.call_summary) {
                 lines.push(`🧾 ${escapeMarkdown(report.summary.slice(0, 300))}${report.summary.length > 300 ? '…' : ''}`);
@@ -329,13 +331,14 @@ async function calllogDetailsFlow(conversation, ctx) {
             if (report.outcome || report.contact) {
                 lines.push(buildLine('📋', 'Outcome', escapeMarkdown([report.outcome, report.contact].filter(Boolean).join(' · '))));
             }
-            if (report.recording_available || report.recording_status) {
+            if (!res.data?.speko_features?.recording && (report.recording_available || report.recording_status)) {
                 const recording = report.recording_available
                     ? `Available${report.recording_status ? ` (${report.recording_status})` : ''}`
                     : (report.recording_status || 'Not available');
                 lines.push(buildLine('🎙️', 'Recording', escapeMarkdown(recording)));
             }
         }
+        lines.push(...featureLines);
         lines.push(...formatCallQaLines(res.data?.qa));
         const transcripts = Array.isArray(res.data?.transcripts) ? res.data.transcripts : [];
         if (transcripts.length) {

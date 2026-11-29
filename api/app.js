@@ -25,6 +25,10 @@ const { registerCallRoutes } = require("./services/callRoutes");
 const { registerStatusRoutes } = require("./services/statusRoutes");
 const { registerWebhookRoutes } = require("./services/webhookRoutes");
 const { buildCallJobDlqDiagnostic } = require("./services/callJobDiagnostics");
+const { buildSpekoReleaseReadiness } = require("./services/spekoReleaseReadiness");
+const { buildSpekoInboundReadiness } = require("./services/spekoInboundReadiness");
+const { buildSpekoAgentToolRuntimeReadiness } = require("./services/spekoAgentToolReadiness");
+const { createSpekoSupportReferenceLookupHandler } = require("./services/spekoSupportReference");
 const Database = require("./db/db");
 const { webhookService } = require("./routes/status");
 const twilioSignature = require("./middleware/twilioSignature");
@@ -72,6 +76,7 @@ const {
   applyDomainFlowPolicyDecision,
 } = require("./functions/domainFlowPolicy");
 const config = require("./config");
+const { buildPublicHttpUrl, buildPublicWsUrl } = require("./utils/publicUrls");
 const {
   PROVIDER_CHANNELS,
   SUPPORTED_CALL_PROVIDERS,
@@ -314,6 +319,7 @@ let callCanaryState = {
   last_slo_result: null,
 };
 let backgroundWorkersStarted = false;
+let spekoWebhookInboxWorkerRunning = false;
 const outboundRateBuckets = new Map(); // namespace:key -> { count, windowStart }
 const callLifecycleCleanupTimers = new Map();
 const CALL_STATUS_DEDUPE_MS = 3000;
@@ -4581,7 +4587,7 @@ async function getDeepgramVoiceModelCatalog(options = {}) {
 
 function shouldUseTwilioPlay() {
   if (!config.deepgram?.apiKey) return false;
-  if (!config.server?.hostname) return false;
+  if (!config.server?.publicHttpBaseUrl && !config.server?.hostname) return false;
   if (config.twilio?.ttsPlayEnabled === false) return false;
   return true;
 }
@@ -4667,7 +4673,7 @@ async function getTwilioTtsAudioUrl(text, callConfig, options = {}) {
   const now = Date.now();
   const cached = twilioTtsCache.get(key);
   if (cached && cached.expiresAt > now) {
-    return `https://${config.server.hostname}/webhook/twilio-tts?key=${encodeURIComponent(key)}`;
+    return `${buildPublicHttpUrl("/webhook/twilio-tts")}?key=${encodeURIComponent(key)}`;
   }
   const pending = twilioTtsPending.get(key);
   if (pending) {
@@ -4677,7 +4683,7 @@ async function getTwilioTtsAudioUrl(text, callConfig, options = {}) {
     await pending;
     const refreshed = twilioTtsCache.get(key);
     if (refreshed && refreshed.expiresAt > Date.now()) {
-      return `https://${config.server.hostname}/webhook/twilio-tts?key=${encodeURIComponent(key)}`;
+      return `${buildPublicHttpUrl("/webhook/twilio-tts")}?key=${encodeURIComponent(key)}`;
     }
     return null;
   }
@@ -4723,7 +4729,7 @@ async function getTwilioTtsAudioUrl(text, callConfig, options = {}) {
   twilioTtsPending.delete(key);
   const refreshed = twilioTtsCache.get(key);
   if (refreshed && refreshed.expiresAt > Date.now()) {
-    return `https://${config.server.hostname}/webhook/twilio-tts?key=${encodeURIComponent(key)}`;
+    return `${buildPublicHttpUrl("/webhook/twilio-tts")}?key=${encodeURIComponent(key)}`;
   }
   return null;
 }
@@ -5589,7 +5595,7 @@ async function handleStreamStallNotice(callSid, message, stateKey, state) {
 }
 
 async function runStreamWatchdog() {
-  const host = config.server?.hostname;
+  const host = config.server?.hostname || config.server?.publicHttpBaseUrl;
   if (!host) return;
   const now = Date.now();
 
@@ -6711,7 +6717,7 @@ function getPlivoStreamAudioSpec() {
 
 function buildVonageAnswerWebhookUrl(req, callSid, extraParams = {}) {
   const host = resolveHost(req) || config.server?.hostname;
-  const defaultBase = host ? `https://${host}/va` : "";
+  const defaultBase = buildPublicHttpUrl("/va", { host });
   const baseUrl = config.vonage?.voice?.answerUrl || defaultBase;
   return appendQueryParamsToUrl(baseUrl, {
     callSid: callSid || undefined,
@@ -6722,7 +6728,7 @@ function buildVonageAnswerWebhookUrl(req, callSid, extraParams = {}) {
 
 function buildPlivoAnswerWebhookUrl(req, callSid, extraParams = {}) {
   const host = resolveHost(req) || config.server?.hostname;
-  const defaultBase = host ? `https://${host}/plivo/answer` : "";
+  const defaultBase = buildPublicHttpUrl("/plivo/answer", { host });
   const baseUrl = config.plivo?.voice?.answerUrl || defaultBase;
   return appendQueryParamsToUrl(baseUrl, {
     callSid: callSid || undefined,
@@ -6733,7 +6739,7 @@ function buildPlivoAnswerWebhookUrl(req, callSid, extraParams = {}) {
 
 function buildPlivoEventWebhookUrl(req, callSid, extraParams = {}) {
   const host = resolveHost(req) || config.server?.hostname;
-  const defaultBase = host ? `https://${host}/plivo/events` : "";
+  const defaultBase = buildPublicHttpUrl("/plivo/events", { host });
   const baseUrl = config.plivo?.voice?.eventUrl || defaultBase;
   return appendQueryParamsToUrl(baseUrl, {
     callSid: callSid || undefined,
@@ -6758,12 +6764,12 @@ function buildPlivoWebsocketUrl(req, callSid, extraParams = {}) {
       params.set("token", token);
     }
   }
-  return `wss://${host}/plivo/stream?${params.toString()}`;
+  return `${buildPublicWsUrl("/plivo/stream", { host })}?${params.toString()}`;
 }
 
 function buildVonageEventWebhookUrl(req, callSid, extraParams = {}) {
   const host = resolveHost(req) || config.server?.hostname;
-  const defaultBase = host ? `https://${host}/ve` : "";
+  const defaultBase = buildPublicHttpUrl("/ve", { host });
   const baseUrl = config.vonage?.voice?.eventUrl || defaultBase;
   return appendQueryParamsToUrl(baseUrl, {
     callSid: callSid || undefined,
@@ -6790,7 +6796,7 @@ function buildVonageWebsocketUrl(req, callSid, extraParams = {}) {
       params.set("token", token);
     }
   }
-  return `wss://${host}/vonage/stream?${params.toString()}`;
+  return `${buildPublicWsUrl("/vonage/stream", { host })}?${params.toString()}`;
 }
 
 function reqForHost(host) {
@@ -6823,7 +6829,7 @@ function buildTwilioStreamTwiml(hostname, options = {}) {
     }
   }
   const streamNode = connect.stream({
-    url: `wss://${host}/connection`,
+    url: buildPublicWsUrl("/connection", { host }),
     track: TWILIO_STREAM_TRACK,
   });
   for (const [name, value] of Object.entries(streamParameters)) {
@@ -6840,7 +6846,7 @@ function buildInboundHoldTwiml(hostname) {
   const host = hostname || config.server.hostname;
   const pauseSeconds = 10;
   response.pause({ length: pauseSeconds });
-  response.redirect({ method: "POST" }, `https://${host}/incoming?wait=1`);
+  response.redirect({ method: "POST" }, `${buildPublicHttpUrl("/incoming", { host })}?wait=1`);
   return response.toString();
 }
 
@@ -8399,11 +8405,15 @@ function resolveMiniAppPublicUrl(req) {
     req?.headers?.["x-forwarded-proto"] ||
     req?.protocol ||
     (isProduction ? "https" : "http");
-  const host =
+  const requestHost =
     req?.headers?.["x-forwarded-host"] ||
     req?.headers?.host ||
-    config.server?.hostname ||
-    `127.0.0.1:${PORT}`;
+    "";
+  if (requestHost) return `${protocol}://${requestHost}/miniapp`;
+  if (config.server?.publicHttpBaseUrl) {
+    return `${config.server.publicHttpBaseUrl}/miniapp`;
+  }
+  const host = config.server?.hostname || `127.0.0.1:${PORT}`;
   return `${protocol}://${host}/miniapp`;
 }
 
@@ -13769,7 +13779,7 @@ function getProviderReadiness() {
     config.plivo?.voice?.fromNumber
   );
   const plivoHasRouting = !!(
-    config.server?.hostname ||
+    config.server?.hostname || config.server?.publicHttpBaseUrl ||
     config.plivo?.voice?.answerUrl ||
     config.plivo?.voice?.eventUrl
   );
@@ -13787,7 +13797,7 @@ function getProviderReadiness() {
     config.vonage.voice?.fromNumber
   );
   const vonageHasRouting = !!(
-    config.server?.hostname ||
+    config.server?.hostname || config.server?.publicHttpBaseUrl ||
     config.vonage.voice?.answerUrl ||
     config.vonage.voice?.eventUrl
   );
@@ -13837,6 +13847,16 @@ function getProviderReadiness() {
     vonage: vonageHasCredentials && vonageHasRouting && vonageWebhookReady,
     speko: spekoReady,
   };
+}
+
+function getPublicTransportOrigin(value, allowedProtocols) {
+  try {
+    const url = new URL(String(value || ""));
+    if (!allowedProtocols.includes(url.protocol)) return null;
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return null;
+  }
 }
 
 function getSmsProviderReadiness() {
@@ -14429,6 +14449,45 @@ async function runCallSloGuardrailCycle(options = {}) {
 function startBackgroundWorkers() {
   if (backgroundWorkersStarted) return;
   backgroundWorkersStarted = true;
+
+  const processSpekoWebhookInbox = async () => {
+    if (spekoWebhookInboxWorkerRunning || !db?.leaseNextSpekoWebhookInboxEvent) return;
+    spekoWebhookInboxWorkerRunning = true;
+    try {
+      for (let index = 0; index < 10; index += 1) {
+        const event = await db.leaseNextSpekoWebhookInboxEvent(30);
+        if (!event) break;
+        try {
+          const handler = app.locals?.spekoWebhookHandler;
+          if (typeof handler?.processInboxRecord !== "function") {
+            await db.retrySpekoWebhookInboxEvent(event.event_id, "speko_inbox_processor_unavailable");
+            break;
+          }
+          const result = await handler.processInboxRecord(event);
+          if (Number(result?.statusCode) >= 500) {
+            await db.retrySpekoWebhookInboxEvent(event.event_id, result?.body?.error || "speko_webhook_processing_failed");
+          }
+        } catch (error) {
+          await db.retrySpekoWebhookInboxEvent(event.event_id, error?.code || "speko_webhook_worker_failed").catch(() => {});
+          console.error("Speko webhook inbox worker failed:", { code: error?.code || "speko_webhook_worker_failed" });
+        }
+      }
+    } finally {
+      spekoWebhookInboxWorkerRunning = false;
+    }
+  };
+  setInterval(() => {
+    processSpekoWebhookInbox().catch((error) => {
+      console.error("Speko webhook inbox worker error:", { code: error?.code || "speko_webhook_worker_failed" });
+    });
+  }, 1000);
+  processSpekoWebhookInbox().catch(() => {});
+  setInterval(() => {
+    db?.pruneSpekoWebhookInbox?.().catch((error) => {
+      console.error("Speko webhook inbox retention cleanup failed:", { code: error?.code || "speko_webhook_inbox_cleanup_failed" });
+    });
+  }, 24 * 60 * 60 * 1000);
+  db?.pruneSpekoWebhookInbox?.().catch(() => {});
 
   setInterval(() => {
     smsService.processScheduledMessages().catch((error) => {
@@ -18909,9 +18968,9 @@ async function handleTwilioIncoming(req, res) {
     }
     // Request both audio + DTMF events from Twilio Media Streams
     const streamNode = connect.stream({
-      url: `wss://${host}/connection`,
+      url: buildPublicWsUrl("/connection", { host }),
       track: TWILIO_STREAM_TRACK,
-      statusCallback: `https://${host}/webhook/twilio-stream`,
+      statusCallback: buildPublicHttpUrl("/webhook/twilio-stream", { host }),
       statusCallbackMethod: "POST",
       statusCallbackEvent: ["start", "end"],
     });
@@ -22366,6 +22425,28 @@ app.get("/admin/provider", requireAdminToken, async (req, res) => {
       : channel === PROVIDER_CHANNELS.SMS
         ? smsState
         : emailState;
+  const spekoReady = callState.readiness?.speko === true;
+  const spekoOperationalSummary = await db?.getSpekoReleaseReadinessCounts?.().catch(() => null) || null;
+  const spekoToolRuntimeReadiness = buildSpekoAgentToolRuntimeReadiness({
+    enabled: config.speko?.enabled === true && config.speko?.agentToolsEnabled === true,
+    secret: config.speko?.agentToolWebhookSecret,
+    callbackUrl: String(process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL || "").trim() ||
+      buildPublicHttpUrl("/webhook/speko/tools"),
+    runtimeAvailable: Boolean(db?.getSpekoCallBySessionId && db?.reserveProviderEventIdempotency),
+  });
+  const spekoReleaseReadiness = buildSpekoReleaseReadiness({
+    configured: spekoReady,
+    agentToolsEnabled: config.speko?.agentToolsEnabled === true,
+    agentToolRuntime: spekoToolRuntimeReadiness,
+    operations: spekoOperationalSummary,
+    reconciler: getSpekoCallReconcilerStatus(),
+  });
+  const spekoInboundReadiness = buildSpekoInboundReadiness({
+    providerEnabled: config.speko?.enabled === true,
+    inboundEnabled: config.speko?.inboundEnabled === true,
+    agentConfigured: Boolean(String(config.speko?.agentId || "").trim()),
+    numberConfigured: Boolean(String(config.speko?.inboundPhoneNumber || "").trim()),
+  });
 
   res.json({
     channel,
@@ -22375,7 +22456,18 @@ app.get("/admin/provider", requireAdminToken, async (req, res) => {
     twilio_ready: callState.twilio_ready,
     plivo_ready: callState.plivo_ready,
     vonage_ready: callState.vonage_ready,
-    speko_ready: callState.readiness?.speko === true,
+    speko_ready: spekoReady,
+    speko_readiness: {
+      status: spekoReady ? "configured" : "not_configured",
+      evidence: "configuration_only",
+      live_verified: false,
+      transports: {
+        http_origin: getPublicTransportOrigin(config.server?.publicHttpBaseUrl, ["http:", "https:"]),
+        websocket_origin: getPublicTransportOrigin(config.server?.publicWsBaseUrl, ["ws:", "wss:"]),
+      },
+    },
+    speko_release_readiness: spekoReleaseReadiness,
+    speko_inbound_readiness: spekoInboundReadiness,
     vonage_dtmf_ready: config.vonage?.dtmfWebhookEnabled === true,
     keypad_guard_enabled: config.keypadGuard?.enabled === true,
     keypad_override_count: keypadProviderOverrides.size,
@@ -23196,6 +23288,44 @@ app.post("/admin/speko/call-control/presence/status", requireAdminToken, async (
   }
 });
 
+app.get("/admin/speko/webhook-inbox", requireAdminToken, async (req, res) => {
+  try {
+    if (typeof db?.listSpekoWebhookInbox !== "function") {
+      return res.status(503).json({ success: false, error: "speko_webhook_inbox_unavailable" });
+    }
+    const rows = await db.listSpekoWebhookInbox({
+      status: req.query?.status,
+      limit: req.query?.limit,
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, rows });
+  } catch (error) {
+    console.error("Failed to list Speko webhook inbox:", { code: error?.code || "speko_webhook_inbox_unavailable" });
+    return res.status(503).json({ success: false, error: "speko_webhook_inbox_unavailable" });
+  }
+});
+
+app.get(
+  "/admin/speko/support-references/:requestId",
+  requireAdminToken,
+  createSpekoSupportReferenceLookupHandler({ getDb: () => db }),
+);
+
+app.post("/admin/speko/webhook-inbox/:eventId/replay", requireAdminToken, async (req, res) => {
+  const eventId = String(req.params?.eventId || "").trim();
+  if (!eventId || eventId.length > 512) {
+    return res.status(400).json({ success: false, error: "invalid_speko_event_id" });
+  }
+  try {
+    const replayed = await db?.replaySpekoWebhookInboxEvent?.(eventId);
+    if (!replayed) return res.status(404).json({ success: false, error: "speko_webhook_inbox_event_not_replayable" });
+    return res.status(202).json({ success: true, event_id: eventId, status: "pending" });
+  } catch (error) {
+    console.error("Failed to replay Speko webhook inbox event:", { code: error?.code || "speko_webhook_inbox_replay_failed" });
+    return res.status(503).json({ success: false, error: "speko_webhook_inbox_replay_failed" });
+  }
+});
+
 app.get("/admin/speko/agents", requireAdminToken, async (_req, res) => {
   try {
     const result = await getSpekoVoiceAdapter().listAgents();
@@ -23234,6 +23364,8 @@ app.get("/admin/speko/call-preflight", requireAdminToken, async (req, res) => {
   const agentId = String(req.query?.agent_id || config.speko?.agentId || "").trim();
   const voiceId = String(req.query?.voice_id || "").trim();
   const number = String(req.query?.number || "").trim();
+  const agentVersionRaw = String(req.query?.agent_version ?? config.speko?.agentVersion ?? "").trim();
+  const includeCatalog = req.query?.catalog === "1";
   const safeCode = (error) => /^[a-z0-9_.-]{1,80}$/i.test(String(error?.code || ""))
     ? String(error.code).toLowerCase()
     : "speko_preflight_failed";
@@ -23247,11 +23379,31 @@ app.get("/admin/speko/call-preflight", requireAdminToken, async (req, res) => {
     if (!agentId) {
       checks.push({ key: "agent", ready: false, code: "speko_missing_agent_id" });
     } else {
+      let resolvedAgent = false;
       try {
-        await adapter.resolveAgent(agentId);
+        await adapter.resolveAgent(agentId, { refresh: true });
+        resolvedAgent = true;
         checks.push({ key: "agent", ready: true, agent_id: agentId });
       } catch (error) {
         checks.push({ key: "agent", ready: false, code: safeCode(error) });
+      }
+      if (resolvedAgent && agentVersionRaw) {
+        const agentVersion = Number(agentVersionRaw);
+        if (!Number.isInteger(agentVersion) || agentVersion < 1) {
+          checks.push({ key: "agent_version", ready: false, code: "speko_invalid_agent_version" });
+        } else {
+          try {
+            const version = await adapter.resolveAgentVersion(agentId, agentVersion);
+            checks.push({
+              key: "agent_version",
+              ready: true,
+              version_number: agentVersion,
+              ...(typeof version?.status === "string" ? { status: version.status } : {}),
+            });
+          } catch (error) {
+            checks.push({ key: "agent_version", ready: false, code: safeCode(error) });
+          }
+        }
       }
     }
     if (voiceId) {
@@ -23271,6 +23423,35 @@ app.get("/admin/speko/call-preflight", requireAdminToken, async (req, res) => {
         ready: validNumber,
         ...(!validNumber ? { code: "invalid_phone_number" } : {}),
       });
+    }
+    if (includeCatalog && agentId) {
+      let catalogTimeout;
+      try {
+        const catalogValidation = adapter.validateAgentModelCatalog(agentId, { phoneCall: true });
+        const timeout = new Promise((_, reject) => {
+          catalogTimeout = setTimeout(() => {
+            const error = new Error("Speko model catalog preflight timed out");
+            error.code = "speko_catalog_preflight_timeout";
+            reject(error);
+          }, 2500);
+          catalogTimeout.unref?.();
+        });
+        const validation = await Promise.race([catalogValidation, timeout]);
+        checks.push({
+          key: "model_catalog",
+          ready: true,
+          status: validation?.status || "not_verified",
+        });
+      } catch (error) {
+        checks.push({
+          key: "model_catalog",
+          ready: true,
+          status: "unavailable",
+          code: safeCode(error),
+        });
+      } finally {
+        if (catalogTimeout) clearTimeout(catalogTimeout);
+      }
     }
   }
   const success = checks.every((check) => check.ready);
@@ -23304,11 +23485,22 @@ app.get("/admin/call-tools", requireAdminToken, async (req, res) => {
       return res.status(503).json({ success: false, error: "speko_agent_tools_unavailable" });
     }
   }
+  let toolRuntime = null;
+  if (provider === "speko") {
+    toolRuntime = buildSpekoAgentToolRuntimeReadiness({
+      enabled: config.speko?.enabled === true && config.speko?.agentToolsEnabled === true,
+      secret: config.speko?.agentToolWebhookSecret,
+      callbackUrl: String(process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL || "").trim() ||
+        buildPublicHttpUrl("/webhook/speko/tools"),
+      runtimeAvailable: Boolean(db?.getSpekoCallBySessionId && db?.reserveProviderEventIdempotency),
+    });
+  }
   res.set("Cache-Control", "no-store");
   return res.json({
     success: true,
     provider,
     mode,
+    ...(toolRuntime ? { tool_runtime: toolRuntime } : {}),
     ...(agentId ? { agent_id: agentId, agent_tools: agentTools } : {}),
     tools: tools.map((tool) => ({
       name: String(tool.function?.name || ""),
@@ -23419,6 +23611,28 @@ app.get("/admin/speko/agents/:agentId", requireAdminToken, async (req, res) => {
   }
 });
 
+app.get("/admin/speko/agents/:agentId/catalog-validation", requireAdminToken, async (req, res) => {
+  try {
+    const validation = await getSpekoVoiceAdapter().validateAgentModelCatalog(
+      req.params.agentId,
+      { phoneCall: req.query?.phone_call === "1" },
+    );
+    res.set("Cache-Control", "no-store");
+    return res.status(validation.status === "invalid" ? 409 : 200).json({
+      success: validation.status !== "invalid",
+      validation,
+    });
+  } catch (error) {
+    console.error("Failed to validate Speko agent model catalog:", {
+      code: error?.code || "speko_agent_catalog_validation_failed",
+    });
+    return res.status(error?.status || 502).json({
+      success: false,
+      error: error?.code || "speko_agent_catalog_validation_failed",
+    });
+  }
+});
+
 app.get(
   "/admin/speko/agents/:agentId/tools",
   requireAdminToken,
@@ -23456,10 +23670,9 @@ app.post("/admin/speko/agents/:agentId/tools/sync-knowledge", requireAdminToken,
     return res.status(409).json({ success: false, error: "speko_agent_tool_sync_in_progress" });
   }
   const configuredUrl = String(process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL || "").trim();
-  const publicHost = String(config.server?.hostname || "").trim();
   let webhookUrl;
   try {
-    webhookUrl = new URL(configuredUrl || `https://${publicHost}/webhook/speko/tools`);
+    webhookUrl = new URL(configuredUrl || buildPublicHttpUrl("/webhook/speko/tools"));
     if (webhookUrl.protocol !== "https:" || webhookUrl.username || webhookUrl.password ||
         webhookUrl.pathname.replace(/\/$/, "") !== "/webhook/speko/tools") {
       throw new Error("invalid_webhook_url");
@@ -26691,10 +26904,10 @@ function buildTwilioOutboundCallPayload(options = {}) {
     throw new Error("Twilio outbound payload requires source number");
   }
   const payload = {
-    url: `https://${host}/incoming`,
+    url: buildPublicHttpUrl("/incoming", { host }),
     to,
     from,
-    statusCallback: `https://${host}/webhook/call-status`,
+    statusCallback: buildPublicHttpUrl("/webhook/call-status", { host }),
     statusCallbackEvent: [
       "initiated",
       "ringing",
@@ -26724,32 +26937,16 @@ function normalizeOutboundIdempotencyKey(value = "") {
 }
 
 function buildOutboundCallIdempotencyRequestHash(payload = {}) {
-  const normalized = {
-    number: String(payload?.number || "").trim(),
-    script_id: normalizeScriptId(payload?.script_id),
-    script_version: Number.isFinite(Number(payload?.script_version))
-      ? Number(payload.script_version)
-      : null,
-    call_profile:
-      String(
-        payload?.conversation_profile || payload?.call_profile || payload?.purpose || "",
-      )
-        .trim()
-        .toLowerCase() || null,
-    user_chat_id: String(payload?.user_chat_id || "").trim() || null,
-    business_id: String(payload?.business_id || "").trim() || null,
-    prompt_hash: crypto
-      .createHash("sha256")
-      .update(String(payload?.prompt || "").trim())
-      .digest("hex"),
-    first_message_hash: crypto
-      .createHash("sha256")
-      .update(String(payload?.first_message || "").trim())
-      .digest("hex"),
-  };
+  const normalized = payload && typeof payload === "object" && !Array.isArray(payload)
+    ? { ...payload }
+    : {};
+  // Bind retries to every submitted call setting, including provider-specific
+  // agent/version/voice options. Only the key itself is excluded; hashing the
+  // canonical JSON body also protects future call-affecting fields by default.
+  delete normalized.idempotency_key;
   return crypto
     .createHash("sha256")
-    .update(stableStringify(normalized))
+    .update(`outbound-call-idempotency-v2:${stableStringify(normalized)}`)
     .digest("hex");
 }
 
@@ -26775,9 +26972,20 @@ async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = 
 
   const existing = await db.getOutboundCallIdempotency(idempotencyKey);
   if (existing) {
+    const existingProvider = normalizeProviderName(existing.provider);
+    if (existingProvider && existingProvider !== provider) {
+      const conflictError = new Error("Idempotency key reuse with different provider");
+      conflictError.code = "idempotency_conflict";
+      conflictError.status = 409;
+      throw conflictError;
+    }
     const existingHash = String(existing.request_hash || "").trim();
-    if (existingHash && existingHash !== requestHash) {
-      const conflictError = new Error("Idempotency key reuse with different payload");
+    if (existingHash !== requestHash) {
+      const conflictError = new Error(
+        existingHash
+          ? "Idempotency key reuse with different payload"
+          : "Idempotency key has no verifiable request hash",
+      );
       conflictError.code = "idempotency_conflict";
       conflictError.status = 409;
       throw conflictError;
@@ -26850,6 +27058,13 @@ async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = 
         retryWindowStartedAt: existing.updated_at || existing.created_at || null,
       };
     }
+    if (existingStatus === "failed") {
+      const failedError = new Error("The call attempt recorded a definite failure");
+      failedError.code = "idempotency_failed";
+      failedError.status = 409;
+      failedError.uncertain = false;
+      throw failedError;
+    }
   }
 
   const pendingError = new Error("Idempotency key is currently processing");
@@ -26875,7 +27090,7 @@ async function completeOutboundCallIdempotency(context = {}, status = "failed", 
   });
 }
 
-function buildSpekoPhoneSessionOptions(payload = {}) {
+function buildSpekoPhoneSessionOptions(payload = {}, requestId = null) {
   const options =
     payload.speko_options &&
     typeof payload.speko_options === "object" &&
@@ -26892,10 +27107,20 @@ function buildSpekoPhoneSessionOptions(payload = {}) {
   if (voiceId && voiceId.toLowerCase() !== "auto") {
     options.voice = voiceId;
   }
+  const supportReference = normalizeRequestId(requestId);
+  if (supportReference) {
+    options.metadata = {
+      ...(options.metadata && typeof options.metadata === "object" && !Array.isArray(options.metadata)
+        ? options.metadata
+        : {}),
+      request_id: supportReference,
+    };
+  }
   return options;
 }
 
-async function placeOutboundCall(payload, hostOverride = null) {
+async function placeOutboundCall(payload, hostOverride = null, requestId = null) {
+  const supportReference = normalizeRequestId(requestId);
   const {
     number,
     prompt: rawPrompt,
@@ -26951,7 +27176,7 @@ async function placeOutboundCall(payload, hostOverride = null) {
     );
   }
 
-  const host = hostOverride || config.server?.hostname;
+  const host = hostOverride || config.server?.hostname || config.server?.publicHttpBaseUrl;
   if (!host) {
     throw new Error("Server hostname not configured");
   }
@@ -27436,7 +27661,7 @@ async function placeOutboundCall(payload, hostOverride = null) {
           .update(normalizedOutboundIdempotencyKey)
           .digest("hex")
           .slice(0, 32)}`;
-        const spekoOptions = buildSpekoPhoneSessionOptions(payloadObject);
+        const spekoOptions = buildSpekoPhoneSessionOptions(payloadObject, supportReference);
         const response = await getSpekoVoiceAdapter().createOrRecoverCall({
           callId,
           to: number,
@@ -27448,6 +27673,8 @@ async function placeOutboundCall(payload, hostOverride = null) {
           reconcile: outboundIdempotencyContext?.retryPending === true,
           retryWindowStartedAt: outboundIdempotencyContext?.retryWindowStartedAt || null,
         });
+        const sessionSupportReference =
+          normalizeRequestId(response.raw?.metadata?.request_id) || supportReference;
         callStatus = toCanonicalCallStatus("speko", response.status) || "initiated";
         providerMetadata = {
           speko_session_id: response.sessionId,
@@ -27456,6 +27683,7 @@ async function placeOutboundCall(payload, hostOverride = null) {
           idempotency_key: normalizedOutboundIdempotencyKey,
           agent_version: response.raw?.agentVersion || config.speko.agentVersion || null,
           reconciled_after_uncertain_outcome: response.recovered === true,
+          ...(sessionSupportReference ? { request_id: sessionSupportReference } : {}),
         };
       } else {
         throw new Error(`Unsupported provider ${provider}`);
@@ -27832,6 +28060,7 @@ async function placeOutboundCall(payload, hostOverride = null) {
       provider: selectedProvider || currentProvider,
       provider_metadata: providerMetadata,
       outbound_idempotency_key: normalizedOutboundIdempotencyKey || null,
+      request_id: providerMetadata?.request_id || supportReference || null,
       from:
         (selectedProvider || currentProvider) === "twilio"
           ? config.twilio?.fromNumber
@@ -27924,6 +28153,7 @@ async function placeOutboundCall(payload, hostOverride = null) {
     provider: selectedProvider || currentProvider,
     idempotentReplay,
     warnings: callWarnings,
+    requestId: providerMetadata?.request_id || supportReference || null,
   };
 }
 
@@ -32567,6 +32797,14 @@ async function recordSpekoHealth(status, details = {}) {
       ? { event_type: String(details.event_type).slice(0, 64) }
       : {}),
     ...(details.code ? { code: String(details.code).slice(0, 80) } : {}),
+    ...(details.call_id ? { call_id: String(details.call_id).slice(0, 128) } : {}),
+    ...(details.session_id ? { session_id: String(details.session_id).slice(0, 128) } : {}),
+    ...(Number.isSafeInteger(Number(details.expected_sequence)) && Number(details.expected_sequence) > 0
+      ? { expected_sequence: Number(details.expected_sequence) }
+      : {}),
+    ...(Number.isSafeInteger(Number(details.received_sequence)) && Number(details.received_sequence) > 0
+      ? { received_sequence: Number(details.received_sequence) }
+      : {}),
   };
   try {
     await db.logServiceHealth("speko", String(status).slice(0, 80), safeDetails);
@@ -32613,6 +32851,9 @@ async function reconcileSpekoCall(callSid) {
   const sessionId = String(
     created?.provider_metadata?.speko_session_id || "",
   ).trim();
+  const supportReference = normalizeRequestId(
+    created?.request_id || created?.provider_metadata?.request_id,
+  );
   if (created?.provider !== "speko" || !sessionId) {
     const error = new Error("Call is not linked to a Speko session");
     error.code = "speko_session_not_linked";
@@ -32643,6 +32884,7 @@ async function reconcileSpekoCall(callSid) {
     await db.updateCallState(callSid, "speko_reconciliation", {
       provider: "speko",
       speko_session_id: sessionId,
+      request_id: supportReference,
       attempted_at: attemptedAt,
       outcome: "started",
     });
@@ -32737,6 +32979,7 @@ async function reconcileSpekoCall(callSid) {
         await db.updateCallState(callSid, "speko_reconciled_event", {
           provider: "speko",
           speko_session_id: sessionId,
+          request_id: supportReference,
           event_id: eventId || null,
           event_type: eventType,
           status: eventData.status || null,
@@ -32948,7 +33191,8 @@ async function handleSpekoCallRecording(callSid, sessionId, recordingEvent = {})
       ? Number(recordingEvent.sequence)
       : null,
     status: String(recording.status || "").slice(0, 40) || null,
-    duration_ms: Number.isFinite(Number(recording.duration_ms))
+    duration_ms: recording.duration_ms !== null && recording.duration_ms !== undefined &&
+      recording.duration_ms !== "" && Number.isFinite(Number(recording.duration_ms))
       ? Number(recording.duration_ms)
       : null,
     recording_url_available: Boolean(recordingEvent.recording_url),
@@ -32990,7 +33234,40 @@ registerWebhookRoutes(app, {
   shouldProcessProviderEvent,
   shouldProcessProviderEventAsync,
   releaseProviderEventAsync,
+  enqueueSpekoWebhookInbox: (payload) => db.enqueueSpekoWebhookInbox(payload),
+  claimSpekoWebhookInboxEvent: (eventId, leaseSeconds) =>
+    db.claimSpekoWebhookInboxEvent(eventId, leaseSeconds),
+  leaseNextSpekoWebhookInboxEvent: (leaseSeconds) =>
+    db.leaseNextSpekoWebhookInboxEvent(leaseSeconds),
+  completeSpekoWebhookInboxEvent: (eventId) =>
+    db.completeSpekoWebhookInboxEvent(eventId),
+  retrySpekoWebhookInboxEvent: (eventId, code) =>
+    db.retrySpekoWebhookInboxEvent(eventId, code),
   claimSpekoCallSequence: (payload) => db.claimSpekoCallSequence(payload),
+  getSpekoCallSequence: (payload) => db.getSpekoCallSequence(payload),
+  reconcileSpekoSequenceGap: async (gap) => {
+    const callId = String(gap.call_id || "").slice(0, 128);
+    await recordSpekoHealth("webhook_sequence_gap", {
+      call_id: callId,
+      session_id: String(gap.session_id || "").slice(0, 128),
+      expected_sequence: Number(gap.expected_sequence) || null,
+      received_sequence: Number(gap.received_sequence) || null,
+    });
+    try {
+      const result = await reconcileSpekoCall(callId);
+      await recordSpekoHealth("webhook_sequence_gap_reconciled", {
+        call_id: callId,
+        session_id: String(gap.session_id || "").slice(0, 128),
+        latest_sequence: Number(result?.latest_sequence) || null,
+      });
+    } catch (error) {
+      await recordSpekoHealth("webhook_sequence_gap_reconciliation_failed", {
+        call_id: callId,
+        session_id: String(gap.session_id || "").slice(0, 128),
+        code: error?.code || "speko_reconciliation_failed",
+      });
+    }
+  },
   finishSpekoCallSequence: (payload) => db.finishSpekoCallSequence(payload),
   releaseSpekoCallSequenceClaim: (payload) =>
     db.releaseSpekoCallSequenceClaim(payload),
@@ -33004,6 +33281,7 @@ registerWebhookRoutes(app, {
     recordSpekoCallMetric(callSid, "speko_webhook_event", 1, {
       session_id: sessionId,
       event_type: eventType,
+      request_id: normalizeRequestId(eventData?.metadata?.request_id) || null,
       status: eventData.status,
       sequence: eventData.sequence,
     }),
@@ -33421,8 +33699,11 @@ module.exports = {
     setSpekoCallControlServiceForTests,
     syncRuntimeProviderMirrors,
     placeOutboundCall,
+    reserveOutboundCallIdempotency,
     buildSpekoPhoneSessionOptions,
     handleSpekoPreCall,
+    handleSpekoCallAnalysis,
+    handleSpekoCallRecording,
     reconcileSpekoCall,
     verifyHmacSignature,
     resolveApiHmacReplayValidationMode,

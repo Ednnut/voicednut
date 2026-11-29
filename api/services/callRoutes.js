@@ -107,7 +107,7 @@ function createOutboundCallHandler(ctx = {}) {
       };
 
       const host = resolveHost(req) || config.server?.hostname;
-      const result = await placeOutboundCall(payload, host);
+      const result = await placeOutboundCall(payload, host, req.requestId || null);
 
       return res.json({
         success: true,
@@ -121,6 +121,7 @@ function createOutboundCallHandler(ctx = {}) {
           (typeof getCurrentProvider === "function"
             ? getCurrentProvider()
             : "twilio"),
+        request_id: result.requestId || req.requestId || null,
         business_context: result.functionSystem.context,
         generated_functions: result.functionSystem.functions.length,
         function_types: result.functionSystem.functions.map(
@@ -138,6 +139,7 @@ function createOutboundCallHandler(ctx = {}) {
       const outboundPersistenceFailed =
         error?.code === "outbound_persistence_failed";
       const idempotencyConflict = error?.code === "idempotency_conflict";
+      const idempotencyFailed = error?.code === "idempotency_failed";
       const idempotencyInProgress = [
         "idempotency_in_progress",
         "idempotency_key_in_progress",
@@ -168,12 +170,14 @@ function createOutboundCallHandler(ctx = {}) {
         message.includes("Missing required fields") ||
         message.includes("Invalid phone number format");
       const knownPreflightFailure =
+        idempotencyFailed ||
         spekoPreflightError ||
         spekoIdempotencyRequired ||
         isValidation;
       let status = 500;
       if (
         idempotencyConflict ||
+        idempotencyFailed ||
         idempotencyInProgress ||
         spekoErrorCode === "speko_exclusive_mode_enabled"
       ) {
@@ -207,6 +211,8 @@ function createOutboundCallHandler(ctx = {}) {
         code = "payment_validation_error";
       } else if (idempotencyConflict) {
         code = "idempotency_conflict";
+      } else if (idempotencyFailed) {
+        code = "idempotency_failed";
       } else if (idempotencyInProgress) {
         code = "idempotency_in_progress";
       } else if (spekoOutcomeUnknown) {
@@ -240,6 +246,8 @@ function createOutboundCallHandler(ctx = {}) {
               ? message || "Invalid payment configuration."
           : outboundPersistenceFailed
             ? "Call provider accepted the request but persistence failed; retry with the same idempotency key."
+            : idempotencyFailed
+              ? "This request key has a recorded definite failure. No new call was submitted; review call history, then use a new key only for an explicit new attempt."
               : outboundOutcomeUnknown
               ? spekoOutcomeUnknown
                 ? "Speko may have created the call. Retry the identical request with the same idempotency key; do not submit a new call."
@@ -552,6 +560,52 @@ function createGetCallDetailsHandler(ctx = {}) {
         callState = null;
       }
       let spekoReport = null;
+      let spekoFeatures = null;
+      const isSpekoCall = String(call?.provider || callState?.provider || "").toLowerCase() === "speko";
+      if (isSpekoCall) {
+        try {
+          const [recordingState, analysisState] = await Promise.all([
+            db.getLatestCallState(callSid, "speko_call_recording"),
+            db.getLatestCallState(callSid, "speko_call_analysis"),
+          ]);
+          const allowedStatus = (value, allowed) => {
+            const status = String(value || "").trim().toLowerCase();
+            return allowed.includes(status) ? status : "unknown";
+          };
+          if (recordingState && String(recordingState.provider || "").toLowerCase() === "speko") {
+            const duration = recordingState.duration_ms;
+            const durationMs = duration !== null && duration !== undefined && duration !== "" &&
+              Number.isFinite(Number(duration)) && Number(duration) >= 0 && Number(duration) <= 14400000
+              ? Number(duration)
+              : null;
+            spekoFeatures = spekoFeatures || {};
+            spekoFeatures.recording = {
+              status: allowedStatus(recordingState.status, ["pending", "processing", "ready", "failed"]),
+              available: recordingState.recording_url_available === true,
+              duration_ms: durationMs,
+            };
+          }
+          if (analysisState && String(analysisState.provider || "").toLowerCase() === "speko") {
+            const digitService = typeof ctx.getDigitService === "function"
+              ? ctx.getDigitService()
+              : ctx.digitService;
+            spekoFeatures = spekoFeatures || {};
+            spekoFeatures.analysis = {
+              status: allowedStatus(analysisState.analysis_status, ["pending", "processing", "completed", "failed"]),
+              summary: maskSensitiveExternalText(String(analysisState.summary || "").slice(0, 4000), digitService)
+                .slice(0, 300) || null,
+              outcome: maskSensitiveExternalText(String(analysisState.outcome || "").slice(0, 500), digitService)
+                .slice(0, 120) || null,
+            };
+          }
+        } catch (error) {
+          console.error("Speko feature state lookup failed:", {
+            call_sid: callSid,
+            code: error?.code || "speko_feature_state_lookup_failed",
+          });
+          spekoFeatures = null;
+        }
+      }
       try {
         const report = await db.getLatestCallState(callSid, "speko_call_report");
         if (report && String(report.provider || "").toLowerCase() === "speko") {
@@ -662,6 +716,7 @@ function createGetCallDetailsHandler(ctx = {}) {
         transcripts: responseTranscripts,
         transcript_count: responseTranscripts.length,
         speko_report: spekoReport,
+        speko_features: spekoFeatures,
         qa: qaReport,
         adaptation_analytics: adaptationData,
         business_context: normalizedCall.business_context,

@@ -30,7 +30,7 @@ Twilio Media Streams is still supported, and the selectable alternate provider i
 - `PLIVO_AUTH_ID` and `PLIVO_AUTH_TOKEN`
 - `PLIVO_VOICE_FROM_NUMBER` for outbound calls
 - `PLIVO_SMS_FROM_NUMBER` for outbound SMS
-- `SERVER` or explicit `PLIVO_ANSWER_URL` / `PLIVO_EVENT_URL`
+- `SERVER` / `PUBLIC_HTTP_BASE_URL` or explicit `PLIVO_ANSWER_URL` / `PLIVO_EVENT_URL`
 - `PLIVO_WEBHOOK_VALIDATION` and one of:
   - API HMAC headers (`x-api-timestamp`, `x-api-signature`)
   - or `PLIVO_WEBHOOK_SECRET` sent as `x-plivo-webhook-secret`
@@ -56,7 +56,7 @@ Local Plivo smoke command:
 npm run smoke:plivo --prefix api
 ```
 
-By default this validates local configuration and optional API preflight only. To place a real Plivo call and send a real SMS, configure a public HTTPS `SERVER` or explicit Plivo URLs, set real Plivo credentials and test target numbers, then run:
+By default this validates local configuration and optional API preflight only. To place a real Plivo call and send a real SMS, configure a public HTTPS `PUBLIC_HTTP_BASE_URL` (or legacy `SERVER`) or explicit Plivo URLs, set real Plivo credentials and test target numbers, then run:
 
 ```bash
 PLIVO_SMOKE_LIVE=1 \
@@ -78,7 +78,9 @@ The API creates an agent-backed phone session at `POST /v1/sessions/phone`, pres
 
 The authenticated `GET /ready` response includes call-job, notification-queue, notification-worker, and Speko-reconciliation status. Speko reconciliation runs once at startup and then on its configured interval. Telegram notifications are deduplicated by Speko event ID and claimed with a database lease; a worker crash after a send may leave delivery uncertain, so an expired in-flight notification is quarantined for review rather than sent again automatically. The bot does not automatically retry outbound-call POST requests, sends an idempotency key, and tells operators not to retry an uncertain call outcome; use the API request ID shown in the bot alert when escalating.
 
-Outbound-call error responses include a stable `code` and `request_id` when available. `uncertain: true` means the provider may have accepted the call; `uncertain: false` is returned for recognized preflight/validation failures that occur before submission. If `uncertain` is omitted, clients must treat the result conservatively. The Telegram bot persists an unresolved attempt key per user and blocks further calls until an administrator checks call history, records a 10–500 character reconciliation note, and clears the block. The bot does not automatically replay the request. `GET /admin/speko/agents` returns an agent array and includes `default_agent_id` only when the configured default is present in that catalog. `GET /admin/speko/tts/voices` retains the SDK shape `{ voices: [...], providers: [...] }` inside its `voices` response field.
+Outbound-call error responses include a stable `code` and `request_id` when available. `uncertain: true` means the provider may have accepted the call; `uncertain: false` is returned for recognized preflight/validation failures that occur before submission. If `uncertain` is omitted, clients must treat the result conservatively. The Telegram bot persists an unresolved attempt key and generated support reference per user before a Speko POST, sends that reference as `x-request-id`, and blocks further calls until an administrator checks call history, records a 10–500 character reconciliation note, and clears the block. The API carries that validated reference into Speko session metadata, call state, and webhook inbox records; the bot can therefore show the reference even if the HTTP response is lost. The bot does not automatically replay the request. `GET /admin/speko/agents` returns an agent array and includes `default_agent_id` only when the configured default is present in that catalog. `GET /admin/speko/tts/voices` retains the SDK shape `{ voices: [...], providers: [...] }` inside its `voices` response field.
+
+Administrators can trace a support reference with `GET /admin/speko/support-references/:requestId` (header `x-admin-token`). It is a local, read-only lookup across call state, linked idempotency status, Speko session metadata, reconciliation state, and webhook inbox records; it does not query Speko, dial, replay, or mutate calls. The response is capped at five calls and ten events and only includes allowlisted internal IDs and status/timestamp fields. It omits idempotency keys, phone numbers, prompts/transcripts, and raw provider payloads, and returns `not_found`, `partial`, or `complete` based on locally observed call and event records. The existing Telegram provider status menu exposes the same lookup to administrators without adding a slash command.
 
 To opt into inbound calls, set `SPEKO_INBOUND_ENABLED=true`, set `SPEKO_INBOUND_PHONE_NUMBER` to the E.164 Speko number, and add that number to the existing `INBOUND_NUMBER_ROUTES` map. Manually assign that number to the configured Speko agent in the Speko workspace and subscribe `/webhook/speko` to `call.pre_call` as well as the lifecycle events above. Voicednut only accepts pre-call events for that configured number and an existing inbound route; disabled, unassigned, or mismatched calls are rejected before the agent starts. The verified pre-call request creates an idempotent Voicednut inbound record and returns its internal call ID as session metadata for later event correlation. This does not buy, import, or route phone numbers in Speko.
 
@@ -110,9 +112,15 @@ Speko supports simulated agent evaluations through its official CLI. Install/use
 
 The shared function execution service is the source of the provider-neutral tool manifest, JSON Schema validation, result-size limits, and per-call execution budget. Twilio, Vonage, and Plivo voice streams use the native Voicednut runtime bridge; Speko uses its signed agent-tool webhook bridge. The provider capability registry reports these modes, and `/admin/call-tools?provider=<provider>` returns the safe manifest for bot setup and operator review. The native runtime receives the tools assembled for the call after profile and policy filtering.
 
-The Speko callback remains opt-in: set `SPEKO_AGENT_TOOLS_ENABLED=true` and configure `SPEKO_AGENT_TOOL_WEBHOOK_SECRET`. Set `SPEKO_AGENT_TOOL_WEBHOOK_URL` to the public HTTPS URL `https://<public-host>/webhook/speko/tools`; when omitted, Voicednut derives that URL from `SERVER`. In `/scripts`, explicitly confirm knowledge-tool setup for an agent. The API then registers the shared read-only `kb_search`, `runbook_lookup`, `policy_lookup`, and `product_doc_lookup` tools with a signed webhook source. Repeating setup is safe: existing matching tools are skipped, conflicting tools are reported, and partial/uncertain provider responses tell the operator to refresh the agent tool list before retrying. This setup mutates the selected Speko agent only after confirmation.
+The Speko callback remains opt-in: set `SPEKO_AGENT_TOOLS_ENABLED=true` and configure `SPEKO_AGENT_TOOL_WEBHOOK_SECRET`. Set `SPEKO_AGENT_TOOL_WEBHOOK_URL` to the public HTTPS URL `https://<public-host>/webhook/speko/tools`; when omitted, Voicednut derives that URL from `PUBLIC_HTTP_BASE_URL` or legacy `SERVER`. In `/scripts`, explicitly confirm knowledge-tool setup for an agent. The API then registers the shared read-only `kb_search`, `runbook_lookup`, `policy_lookup`, and `product_doc_lookup` tools with a signed webhook source. Repeating setup is safe: existing matching tools are skipped, conflicting tools are reported, and partial/uncertain provider responses tell the operator to refresh the agent tool list before retrying. This setup mutates the selected Speko agent only after confirmation.
 
 The callback verifies the original raw body, signature and timestamp, checks `webhook-id` against Speko's `<session_id>:<tool_call_id>` idempotency key, resolves the session to an existing non-terminal Voicednut Speko call, validates arguments using the same shared schema validator as the execution service, and persists delivery idempotency for 24 hours. Read-only tool execution is capped at 3.5 seconds and results at 8 KB. Unknown tools, extra argument properties, unlinked sessions, replayed delivery IDs, and expired signatures are rejected or safely deduplicated. Side-effecting CRM, messaging, payment, scheduling, and call-control tools remain unavailable through the Speko bridge until they have provider-specific consent and replay-safe policies.
+
+For Phase F setup, `npm run preflight:speko-staging --prefix api` is a **zero-network configuration check**. It prints only status, redacted reasons, and sanitized transport origins; it does not verify credentials with Speko, test API reachability, or start calls. `read_only_config_prerequisites_met` only means the non-production/staging label and required credentials are configured. Set `SPEKO_WORKSPACE_ENV=staging` only after selecting a non-production workspace. A test destination in `SPEKO_STAGING_TEST_NUMBER` is only reported as configured; it does not authorize or initiate a PSTN call.
+
+After staging credentials and the `SPEKO_STAGING_API_BASE_URL` of the staging Voicednut API are installed through the secret store, an operator may explicitly run `npm run preflight:speko-staging --prefix api -- --read-only-network`. That opt-in performs only GET requests to the existing agent list/detail/version, model/voice catalog, call-preflight, and tool-runtime routes. It requires `NODE_ENV` not to be `production` and `SPEKO_WORKSPACE_ENV=staging`, uses only the validated staging origin from the environment (never a per-call host override), refuses redirects, caps each response at 256 KiB, and reports at most 50 bounded check summaries per endpoint. Invalid response shapes, a missing selected agent, or a not-ready tool runtime fail acceptance. Reachability and provider contract results are still not equivalent to call/session verification; the command never places calls or changes agents/numbers.
+
+Evaluation remains gated. The [dashboard testing guide](https://docs.speko.ai/agents/testing) describes selecting Draft or Live in the UI, but the [CLI eval guide](https://docs.speko.ai/cli/evals) does not document a draft selector. The current [tool-calling guide](https://docs.speko.ai/guides/tool-calling) says side-effecting tools are mocked in simulated test runs by default, while the installed `@spekoai/sdk` 0.5.7 type comments distinguish automated reliability runs (mocked) from user-started evals/test calls (live by default). Until this discrepancy and CLI version targeting are verified in staging, do not run evaluations; explicitly configure side-effecting tools for mock mode before any approved test run.
 
 Speko's official [tool calling guide](https://docs.speko.ai/guides/tool-calling) documents tool sources, callback signatures, and per-tool secrets. Provider SDK requests are mocked in tests; do not run agent-tool synchronization against a live workspace unless you intend to change that agent.
 
@@ -225,6 +233,7 @@ Provider activation is fail-closed for `twilio`, `plivo`, and `vonage` on `call`
 - `POST /admin/provider` now runs provider preflight before activation.
 - On preflight failure, activation is blocked and the currently active provider remains in place.
 - `GET /admin/provider/preflight` runs read-only preflight checks and returns a detailed report.
+- `GET /admin/provider` includes `speko_release_readiness`, a report-only aggregate of configuration, pending Speko idempotency attempts, webhook inbox backlog/dead letters, reconciler state, 24-hour webhook sequence-gap observations/reconciliation failures, and tool callback runtime configuration checks. Selected-agent tool availability, simulation mode, and live-provider/tool-mode evidence remain unknown. It also includes `speko_inbound_readiness`, which reports local inbound configuration checks while keeping provider number-to-agent assignment unknown. Neither report promotes local counts or configuration to live verification; the Telegram provider status flow displays the bounded evidence summary.
 
 Preflight checks include:
 
@@ -365,7 +374,7 @@ Manual API controls:
 - `GET /api/calls/:callSid/qa`
 - `POST /api/calls/:callSid/qa/evaluate?force=1`
 
-The existing authorized call-details response (`GET /api/calls/:callSid`) also includes a bounded `qa` summary when a report exists: score/status, profile/version, evaluator finding and recommendation codes, and allowlisted aggregate metrics. It does not include transcript evidence or arbitrary report fields. Telegram's existing Call Details view renders this summary for authorized call-log users.
+The existing authorized call-details response (`GET /api/calls/:callSid`) also includes bounded Speko recording and post-call analysis lifecycle status separately from the provider report. It never returns persisted recording URLs or arbitrary analysis payloads; Telegram's existing Call Details view presents pending, failed, and completed states distinctly. When a QA report exists, the response includes only score/status, profile/version, evaluator finding and recommendation codes, and allowlisted aggregate metrics; it does not include transcript evidence or arbitrary report fields.
 
 ## Adaptive Persona and Mood Profiles
 
@@ -401,6 +410,9 @@ If you need runtime tuning, copy specific overrides from `.env.advanced.example`
 # Your ngrok or server URL
 # E.g. 123.ngrok.io or myserver.fly.dev (exlude https://)
 SERVER="yourserverdomain.com"
+# Optional overrides (accept a bare hostname or a matching secure origin)
+PUBLIC_HTTP_BASE_URL="api.yourdomain.com"
+PUBLIC_WS_BASE_URL="media.yourdomain.com"
 
 # Service API Keys
 OPENROUTER_API_KEY="YOUR-OPENROUTER-API-KEY"
@@ -413,6 +425,8 @@ TWILIO_ACCOUNT_SID="YOUR-ACCOUNT-SID"
 TWILIO_AUTH_TOKEN="YOUR-AUTH-TOKEN"
 FROM_NUMBER='+12223334444'
 ```
+
+Generated provider HTTP callbacks use `PUBLIC_HTTP_BASE_URL` (HTTPS), while media streams use `PUBLIC_WS_BASE_URL` (WSS). Either may be a bare hostname; Voicednut infers the secure scheme. If unset, both transports fall back to `SERVER` for backward compatibility. These settings accept an origin only (host and optional port), not a URL path.
 
 ### 3. Install Dependencies with NPM
 Install the necessary packages:

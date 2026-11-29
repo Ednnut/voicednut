@@ -2873,6 +2873,8 @@ function registerWebhookRoutes(app, ctx = {}) {
     ctx.handleSquareWebhook || createSquareWebhookHandler(ctx);
   const handleSpekoWebhook =
     ctx.handleSpekoWebhook || createSpekoWebhookHandler(ctx);
+  app.locals = app.locals || {};
+  app.locals.spekoWebhookHandler = handleSpekoWebhook;
   const handleSpekoAgentTool =
     ctx.handleSpekoAgentTool || createSpekoAgentToolHandler(ctx);
 
@@ -2971,7 +2973,7 @@ function normalizeSpekoCallStatus(data = {}) {
 }
 
 function createSpekoWebhookHandler(ctx = {}) {
-  return async function handleSpekoWebhook(req, res) {
+  const handleSpekoWebhook = async function handleSpekoWebhook(req, res) {
     const secret = String(ctx.config?.speko?.webhookSecret || "");
     const rawBody =
       typeof req.rawBody === "string"
@@ -3042,6 +3044,38 @@ function createSpekoWebhookHandler(ctx = {}) {
     }
     if (!eventId) return res.status(400).json({ error: "invalid_speko_event" });
 
+    let inboxEventId = req.spekoInboxReplay ? eventId : null;
+    if (!req.spekoInboxReplay && typeof ctx.enqueueSpekoWebhookInbox === "function") {
+      try {
+        const sessionId = String(data.session_id || payload.session_id || data.call_id || payload.call_id || "").trim();
+        const metadata = data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata)
+          ? data.metadata
+          : {};
+        const requestId = String(metadata.request_id || payload.request_id || "")
+          .replace(/[^a-zA-Z0-9._:-]/g, "")
+          .slice(0, 80);
+        const enqueued = await ctx.enqueueSpekoWebhookInbox({
+          event_id: eventId,
+          event_type: eventType,
+          session_id: sessionId,
+          request_id: requestId,
+          sequence_number: data.sequence,
+          payload_json: rawBody,
+        });
+        res.set?.("Retry-After", "1");
+        return res.status(202).json({ status: "accepted", duplicate: enqueued?.inserted === false });
+      } catch (error) {
+        console.error("Speko webhook inbox persistence failed:", {
+          code: error?.code || "speko_webhook_inbox_unavailable",
+        });
+        return res.status(503).json({ error: "speko_webhook_inbox_unavailable" });
+      }
+    }
+    const acknowledge = async (body) => {
+      if (inboxEventId) await ctx.completeSpekoWebhookInboxEvent?.(inboxEventId);
+      return res.status(200).json(body);
+    };
+
     const humanEventTypes = new Set([
       "call.initiated", "call.ringing", "call.answered", "call.bridged", "call.hold",
       "call.unhold", "call.mute", "call.unmute", "call.dtmf.received", "call.dtmf.sent",
@@ -3064,7 +3098,7 @@ function createSpekoWebhookHandler(ctx = {}) {
           return res.status(503).json({ error: "speko_webhook_dedupe_unavailable" });
         }
         const shouldProcess = await ctx.shouldProcessProviderEventAsync("speko_human_call_control", dedupe);
-        if (shouldProcess === false) return res.status(200).json({ status: "ok", duplicate: true });
+        if (shouldProcess === false) return acknowledge({ status: "ok", duplicate: true });
         const payloadDetails = data.payload && typeof data.payload === "object" ? data.payload : {};
         const details = {};
         for (const key of ["status", "mode", "transfer_id", "failure_cause", "reason"]) {
@@ -3076,8 +3110,9 @@ function createSpekoWebhookHandler(ctx = {}) {
           occurred_at: data.occurred_at || data.occurredAt || payload.occurred_at || null,
           source: "webhook", details,
         });
-        return res.status(200).json({ status: "ok" });
+        return acknowledge({ status: "ok" });
       } catch (error) {
+        if (inboxEventId) await ctx.retrySpekoWebhookInboxEvent?.(inboxEventId, error?.code).catch(() => {});
         await ctx.releaseProviderEventAsync?.("speko_human_call_control", dedupe).catch(() => {});
         console.error("Speko human call-control event processing failed:", { code: error?.code || "speko_human_event_failed" });
         return res.status(503).json({ error: "speko_human_event_processing_failed" });
@@ -3095,7 +3130,7 @@ function createSpekoWebhookHandler(ctx = {}) {
         dedupePayload,
       );
       if (shouldProcess === false) {
-        return res.status(200).json({ status: "ok", duplicate: true });
+        return acknowledge({ status: "ok", duplicate: true });
       }
 
       const sessionId = String(
@@ -3112,7 +3147,7 @@ function createSpekoWebhookHandler(ctx = {}) {
         await Promise.resolve(
           ctx.recordSpekoWebhookFailure?.(eventType, "speko_webhook_correlation_missing"),
         ).catch(() => {});
-        return res.status(200).json({ status: "ok", ignored: true });
+        return acknowledge({ status: "ok", ignored: true });
       }
 
       const lifecycleEvent = eventType === "call.status" || [
@@ -3132,6 +3167,17 @@ function createSpekoWebhookHandler(ctx = {}) {
 
       const sequence = Number(data.sequence);
       const hasSequence = Number.isSafeInteger(sequence) && sequence > 0;
+      if (hasSequence && typeof ctx.getSpekoCallSequence === "function") {
+        const lastSequence = Number(await ctx.getSpekoCallSequence({ call_sid: sessionId })) || 0;
+        if (lastSequence > 0 && sequence > lastSequence + 1 && typeof ctx.reconcileSpekoSequenceGap === "function") {
+          await ctx.reconcileSpekoSequenceGap({
+            call_id: callId,
+            session_id: sessionId,
+            expected_sequence: lastSequence + 1,
+            received_sequence: sequence,
+          });
+        }
+      }
       if (
         hasSequence &&
         typeof ctx.claimSpekoCallSequence === "function" &&
@@ -3145,9 +3191,10 @@ function createSpekoWebhookHandler(ctx = {}) {
         const claimResult = await ctx.claimSpekoCallSequence(sequenceClaim);
         if (claimResult?.stale) {
           sequenceClaim = null;
-          return res.status(200).json({ status: "ok", stale: true });
+          return acknowledge({ status: "ok", stale: true });
         }
         if (!claimResult?.claimed) {
+          sequenceClaim = null;
           const busyError = new Error("Speko event sequence is being processed");
           busyError.code = "speko_sequence_busy";
           throw busyError;
@@ -3178,6 +3225,7 @@ function createSpekoWebhookHandler(ctx = {}) {
             notificationTypes[status],
             {
               provider: "speko",
+              request_id: String(metadata.request_id || "").replace(/[^a-zA-Z0-9._:-]/g, "").slice(0, 80) || null,
               provider_status: data.status || null,
               speko_session_id: sessionId,
               speko_event_type: data.event_type || null,
@@ -3230,7 +3278,7 @@ function createSpekoWebhookHandler(ctx = {}) {
         await ctx.recordSpekoWebhookMetric(callId, sessionId, eventType, data);
       }
 
-      return res.status(200).json({ status: "ok" });
+      return acknowledge({ status: "ok" });
     } catch (error) {
       if (sequenceClaim && typeof ctx.releaseSpekoCallSequenceClaim === "function") {
         await ctx.releaseSpekoCallSequenceClaim(sequenceClaim).catch(() => {});
@@ -3238,6 +3286,7 @@ function createSpekoWebhookHandler(ctx = {}) {
       await ctx
         .releaseProviderEventAsync?.("speko", dedupePayload)
         .catch(() => {});
+      if (inboxEventId) await ctx.retrySpekoWebhookInboxEvent?.(inboxEventId, error?.code).catch(() => {});
       console.error("Speko webhook processing failed:", {
         code: error?.code || "speko_webhook_processing_failed",
       });
@@ -3250,6 +3299,35 @@ function createSpekoWebhookHandler(ctx = {}) {
       return res.status(503).json({ error: "speko_webhook_processing_failed" });
     }
   };
+  handleSpekoWebhook.processInboxRecord = async (record) => {
+    const rawBody = String(record?.payload_json || "");
+    const eventId = String(record?.event_id || "");
+    const secret = String(ctx.config?.speko?.webhookSecret || "");
+    const encodedSecret = secret.startsWith("whsec_") ? secret.slice(6) : "";
+    const secretBytes = Buffer.from(encodedSecret, "base64");
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = crypto.createHmac("sha256", secretBytes)
+      .update(`${eventId}.${timestamp}.${rawBody}`, "utf8")
+      .digest("base64");
+    const response = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; return this; },
+      set() { return this; },
+    };
+    await handleSpekoWebhook({
+      headers: {
+        "webhook-id": eventId,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": `v1,${signature}`,
+      },
+      rawBody,
+      body: record?.payload || JSON.parse(rawBody),
+      spekoInboxReplay: true,
+    }, response);
+    return response;
+  };
+  return handleSpekoWebhook;
 }
 
 module.exports = {

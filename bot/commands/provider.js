@@ -4,7 +4,14 @@ const { InlineKeyboard } = require('grammy');
 const { buildLine, section, escapeMarkdown, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
-const { buildCallReadinessMap, getProviderReadiness } = require('../utils/providerReadiness');
+const { startOperation, ensureOperationActive } = require('../utils/sessionState');
+const { normalizeSupportReference, formatSpekoSupportReference } = require('../utils/spekoSupportReference');
+const {
+    buildCallReadinessMap,
+    getProviderReadiness,
+    formatSpekoReadiness,
+    formatSpekoInboundReadiness,
+} = require('../utils/providerReadiness');
 
 const ADMIN_HEADER_NAME = 'x-admin-token';
 const SUPPORTED_PROVIDERS = ['twilio', 'plivo', 'vonage', 'speko'];
@@ -72,6 +79,10 @@ function formatProviderStatus(status) {
         buildLine('•', `Email Provider`, emailProvider),
         buildLine('•', `Supported Backbones`, supportedValues.join(', ').toUpperCase())
     ];
+    const spekoEvidence = formatSpekoReadiness(status);
+    if (spekoEvidence) details.push(buildLine('•', 'Speko evidence', spekoEvidence));
+    const spekoInboundEvidence = formatSpekoInboundReadiness(status.speko_inbound_readiness);
+    if (spekoInboundEvidence) details.push(buildLine('•', 'Speko inbound route', spekoInboundEvidence));
     return [
         section('⚙️ Call Provider Settings', details),
         formatReadinessMatrix(status)
@@ -93,8 +104,59 @@ function buildProviderKeyboard(ctx, activeProvider = '', supportedProviders = []
         }
     });
     keyboard.row().text('🔄 Refresh', buildCallbackData(ctx, 'PROVIDER_STATUS'));
+    keyboard.row().text('🔎 Lookup support reference', buildCallbackData(ctx, 'SPEKO_SUPPORT_LOOKUP'));
     keyboard.row().text('⬅️ Main Menu', buildCallbackData(ctx, 'MENU'));
     return keyboard;
+}
+
+async function spekoSupportReferenceFlow(conversation, ctx) {
+    const opId = startOperation(ctx, 'speko-support-reference');
+    const ensureActive = () => ensureOperationActive(ctx, opId);
+    try {
+        const access = await getAccessProfile(ctx);
+        ensureActive();
+        if (!access?.isAuthorized || !access?.isAdmin) {
+            await ctx.reply('❌ Access denied. Support reference lookup is available to administrators only.');
+            return;
+        }
+
+        await ctx.reply('Enter the Speko support reference (request ID), or type cancel.');
+        const update = await conversation.wait();
+        ensureActive();
+        const input = update?.message?.text?.trim();
+        if (['cancel', 'exit', 'quit'].includes(String(input || '').toLowerCase())) {
+            await ctx.reply('Lookup cancelled.');
+            return;
+        }
+        const reference = normalizeSupportReference(input);
+        if (!reference) {
+            await ctx.reply('❌ Invalid reference. Use 1–80 letters, numbers, dots, underscores, colons, or hyphens.');
+            return;
+        }
+
+        const response = await httpClient.get(
+            null,
+            `${config.apiUrl}/admin/speko/support-references/${encodeURIComponent(reference)}`,
+            {
+                timeout: 10000,
+                headers: {
+                    [ADMIN_HEADER_NAME]: config.admin.apiToken,
+                    'Content-Type': 'application/json',
+                },
+            },
+        );
+        ensureActive();
+        await ctx.reply(formatSpekoSupportReference(response.data, reference));
+    } catch (error) {
+        if (error?.name === 'OperationCancelledError' || error?.name === 'AbortError') return;
+        if (error.response?.status === 401 || error.response?.status === 403) {
+            await ctx.reply('❌ Access denied.');
+        } else if (error.response?.status === 400) {
+            await ctx.reply('❌ Invalid support reference.');
+        } else {
+            await ctx.reply('⚠️ Support lookup is temporarily unavailable. Please try again later.');
+        }
+    }
 }
 
 function buildProviderConfirmKeyboard(ctx, provider, canApply) {
@@ -324,6 +386,7 @@ module.exports.handleProviderSwitch = handleProviderSwitch;
 module.exports.renderProviderMenu = renderProviderMenu;
 module.exports.renderProviderConfirm = renderProviderConfirm;
 module.exports.buildProviderKeyboard = buildProviderKeyboard;
+module.exports.spekoSupportReferenceFlow = spekoSupportReferenceFlow;
 module.exports.buildCallReadinessMap = buildCallReadinessMap;
 module.exports.getProviderReadiness = getProviderReadiness;
 module.exports.buildProviderConfirmKeyboard = buildProviderConfirmKeyboard;

@@ -418,6 +418,7 @@ const {
   handleProviderSwitch,
   renderProviderMenu,
   renderProviderConfirm,
+  spekoSupportReferenceFlow,
 } = require("./commands/provider");
 const {
   addUserFlow,
@@ -472,6 +473,7 @@ bot.use(wrapConversation(calllogRecentFlow, "calllog-recent-conversation"));
 bot.use(wrapConversation(calllogSearchFlow, "calllog-search-conversation"));
 bot.use(wrapConversation(calllogDetailsFlow, "calllog-details-conversation"));
 bot.use(wrapConversation(calllogEventsFlow, "calllog-events-conversation"));
+bot.use(wrapConversation(spekoSupportReferenceFlow, "speko-support-reference-conversation"));
 bot.use(wrapConversation(scriptsFlow, "scripts-conversation"));
 bot.use(wrapConversation(personaFlow, "persona-conversation"));
 bot.use(wrapConversation(callerFlagAllowFlow, "callerflag-allow-conversation"));
@@ -1018,6 +1020,7 @@ bot.on("callback_query:data", async (ctx) => {
       CALLLOG_SEARCH: "calllog-search-conversation",
       CALLLOG_DETAILS: "calllog-details-conversation",
       CALLLOG_EVENTS: "calllog-events-conversation",
+      SPEKO_SUPPORT_LOOKUP: "speko-support-reference-conversation",
       SCRIPTS: "scripts-conversation",
       PERSONA: "persona-conversation",
       CALLER_FLAGS_ALLOW: "callerflag-allow-conversation",

@@ -36,7 +36,7 @@ function outboundPayload(idempotencyKey) {
 }
 
 function fakeAdapter({ uncertainFirst = false } = {}) {
-  const state = { dialCount: 0, recoveryCount: 0, session: null, threw: false };
+  const state = { dialCount: 0, recoveryCount: 0, session: null, threw: false, spekoOptions: null };
   return {
     state,
     async createOrRecoverCall(options) {
@@ -45,10 +45,11 @@ function fakeAdapter({ uncertainFirst = false } = {}) {
         return state.session;
       }
       state.dialCount += 1;
+      state.spekoOptions = options.spekoOptions;
       state.session = {
         sessionId: `session_${options.callId}`,
         status: "dialing",
-        raw: { callControlId: "control_test" },
+        raw: { callControlId: "control_test", metadata: options.spekoOptions?.metadata || {} },
       };
       if (uncertainFirst && !state.threw) {
         state.threw = true;
@@ -99,16 +100,169 @@ describe("Speko outbound call recovery", () => {
     });
   });
 
+  it("stores, retries, dead-letters, and safely replays lifecycle inbox events", async () => {
+    const payload = { type: "call.status", data: { session_id: "session_inbox", sequence: 5 } };
+    const raw = JSON.stringify(payload);
+    const inserted = await db.enqueueSpekoWebhookInbox({
+      event_id: "evt_inbox_replay",
+      event_type: payload.type,
+      session_id: "session_inbox",
+      sequence_number: 5,
+      payload_json: raw,
+    });
+    assert.equal(inserted.inserted, true);
+    assert.equal((await db.enqueueSpekoWebhookInbox({ event_id: "evt_inbox_replay", event_type: payload.type, payload_json: raw })).inserted, false);
+    const claim = await db.claimSpekoWebhookInboxEvent("evt_inbox_replay", 30);
+    assert.equal(claim.status, "processing");
+    assert.deepEqual(claim.payload, payload);
+    assert.deepEqual(await db.retrySpekoWebhookInboxEvent("evt_inbox_replay", "safe_error", 1), {
+      status: "dead_letter", attempts: 1, next_attempt_seconds: null,
+    });
+    const deadLetter = await db.listSpekoWebhookInbox({ status: "dead_letter" });
+    assert.equal(deadLetter.length, 1);
+    assert.equal(deadLetter[0].last_error_code, "safe_error");
+    assert.equal(deadLetter[0].payload_json, undefined);
+    assert.equal(await db.replaySpekoWebhookInboxEvent("evt_inbox_replay"), 1);
+    const replayClaim = await db.claimSpekoWebhookInboxEvent("evt_inbox_replay", 30);
+    assert.equal(replayClaim.status, "processing");
+    assert.equal(await db.completeSpekoWebhookInboxEvent("evt_inbox_replay"), 1);
+    assert.equal((await db.listSpekoWebhookInbox({ status: "processed" })).length, 1);
+  });
+
+  it("looks up a bounded internal support timeline without returning call secrets", async () => {
+    const requestId = "support_request_123";
+    const callSid = "speko_support_call_123";
+    const privateKey = "private_idempotency_key";
+    await db.createCall({
+      call_sid: callSid,
+      phone_number: "+12015550123",
+      prompt: "private call prompt",
+      first_message: "private greeting",
+      user_chat_id: "test-user",
+      direction: "outbound",
+    });
+    await db.updateCallState(callSid, "call_created", {
+      provider: "speko",
+      request_id: requestId,
+      provider_metadata: { speko_session_id: "speko_support_session_123", request_id: requestId },
+    });
+    await db.reserveOutboundCallIdempotency({ idempotency_key: privateKey, provider: "speko" });
+    await db.completeOutboundCallIdempotency({
+      idempotency_key: privateKey,
+      provider: "speko",
+      call_sid: callSid,
+      status: "completed",
+    });
+    await db.updateCallState(callSid, "speko_reconciliation", {
+      outcome: "complete",
+      attempted_at: "2026-01-01T00:00:00Z",
+      reconciled_at: "2026-01-01T00:00:01Z",
+    });
+    await db.enqueueSpekoWebhookInbox({
+      event_id: "speko_support_event_123",
+      event_type: "call.status",
+      session_id: "speko_support_session_123",
+      request_id: requestId,
+      payload: { private_provider_payload: "must not be returned" },
+    });
+
+    const result = await db.getSpekoSupportReference(requestId);
+    assert.equal(result.call_count, 1);
+    assert.equal(result.calls[0].call_id, callSid);
+    assert.equal(result.calls[0].session_id, "speko_support_session_123");
+    assert.equal(result.calls[0].attempt_status, "completed");
+    assert.equal(result.calls[0].reconciliation_status, "complete");
+    assert.equal(result.webhook_event_count, 1);
+    assert.equal(result.webhook_events[0].event_id, "speko_support_event_123");
+    assert.doesNotMatch(JSON.stringify(result), /12015550123|private call prompt|private greeting|private_idempotency_key|must not be returned/);
+
+    const missing = await db.getSpekoSupportReference("support_request_missing");
+    assert.equal(missing.call_count, 0);
+    assert.equal(missing.webhook_event_count, 0);
+  });
+
+  it("summarizes Speko release blockers without returning call or webhook identifiers", async () => {
+    await db.reserveOutboundCallIdempotency({
+      idempotency_key: "release-pending-private-key",
+      provider: "speko",
+    });
+    await db.enqueueSpekoWebhookInbox({
+      event_id: "release-private-event-id",
+      event_type: "call.status",
+      session_id: "release-private-session-id",
+      payload_json: JSON.stringify({ type: "call.status", data: { session_id: "release-private-session-id" } }),
+    });
+
+    const summary = await db.getSpekoReleaseReadinessCounts();
+    assert.equal(summary.outbound_attempts.pending, 1);
+    assert.equal(summary.webhook_inbox.pending, 1);
+    assert.doesNotMatch(JSON.stringify(summary), /release-pending-private-key|release-private-event-id|release-private-session-id/);
+  });
+
+  it("summarizes recent sequence-gap health events without exposing call identifiers", async () => {
+    await db.logServiceHealth("speko", "webhook_sequence_gap", {
+      call_id: "private-call-id",
+      session_id: "private-session-id",
+      expected_sequence: 3,
+      received_sequence: 5,
+    });
+    await db.logServiceHealth("speko", "webhook_sequence_gap_reconciliation_failed", {
+      call_id: "private-call-id",
+      code: "private-provider-error",
+    });
+    await db.logServiceHealth("other", "webhook_sequence_gap", { call_id: "other-call" });
+
+    const summary = await db.getSpekoReleaseReadinessCounts();
+    assert.equal(summary.sequence_gaps.period_hours, 24);
+    assert.equal(summary.sequence_gaps.observed, 1);
+    assert.equal(summary.sequence_gaps.reconciliation_failures, 1);
+    assert.ok(summary.sequence_gaps.last_observed_at);
+    assert.doesNotMatch(JSON.stringify(summary), /private-call-id|private-session-id|private-provider-error|other-call/);
+  });
+
+  it("persists recording lifecycle states without storing signed recording URLs", async () => {
+    const callSid = "speko_recording_lifecycle_test";
+    const signedUrl = "https://recording.example.test/private?signature=secret";
+    await db.createCall({
+      call_sid: callSid,
+      phone_number: "+12015550123",
+      prompt: "test prompt",
+      first_message: "hello",
+      user_chat_id: "test-user",
+      direction: "outbound",
+    });
+    const cases = [
+      ["pending", { status: "pending", duration_ms: null }],
+      ["ready", { status: "ready", duration_ms: 12500 }],
+      ["failed", { status: "failed", duration_ms: null }],
+    ];
+
+    for (const [sequence, [expectedStatus, recording]] of cases.entries()) {
+      await __testables.handleSpekoCallRecording(callSid, "speko_session_recording", {
+        sequence: sequence + 1,
+        recording,
+        recording_url: signedUrl,
+        occurred_at: "2026-11-24T00:00:00.000Z",
+      });
+      const state = await db.getLatestCallState(callSid, "speko_call_recording");
+      assert.equal(state.status, expectedStatus);
+      assert.equal(state.sequence, sequence + 1);
+      assert.equal(state.recording_url_available, true);
+      assert.equal(state.duration_ms, recording.duration_ms);
+      assert.doesNotMatch(JSON.stringify(state), /recording\.example\.test|signature=secret/);
+    }
+  });
+
   it("recovers an accepted call after a timeout without placing another call", async () => {
     const adapter = fakeAdapter({ uncertainFirst: true });
     __testables.setSpekoVoiceAdapterForTests(adapter);
     const payload = outboundPayload("recover-after-timeout");
 
     await assert.rejects(
-      __testables.placeOutboundCall(payload, "api.example.test"),
+      __testables.placeOutboundCall(payload, "api.example.test", "original-support-ref"),
       { uncertain: true, code: "speko_dial_timeout" },
     );
-    const recovered = await __testables.placeOutboundCall(payload, "api.example.test");
+    const recovered = await __testables.placeOutboundCall(payload, "api.example.test", "retry-support-ref");
     const replay = await __testables.placeOutboundCall(payload, "api.example.test");
 
     assert.equal(recovered.provider, "speko");
@@ -116,6 +270,189 @@ describe("Speko outbound call recovery", () => {
     assert.equal(replay.idempotentReplay, true);
     assert.equal(adapter.state.dialCount, 1);
     assert.equal(adapter.state.recoveryCount, 1);
+    assert.equal(recovered.requestId, "original-support-ref");
+    const createdState = await db.getLatestCallState(recovered.callId, "call_created");
+    assert.equal(createdState.request_id, "original-support-ref");
+  });
+
+  it("rejects a changed payload under an uncertain attempt key before reconciliation or redial", async () => {
+    const adapter = fakeAdapter({ uncertainFirst: true });
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const originalPayload = {
+      ...outboundPayload("uncertain-payload-bound-attempt"),
+      speko_agent_id: "agent_original",
+      speko_agent_version: 4,
+      voice_model: "voice_original",
+      speko_options: { locale: "en-US", metadata: { campaign: "support" } },
+    };
+
+    await assert.rejects(
+      __testables.placeOutboundCall(originalPayload, "api.example.test"),
+      { uncertain: true, code: "speko_dial_timeout" },
+    );
+    const changedPayloads = [
+      { ...originalPayload, number: "+12015550999" },
+      { ...originalPayload, speko_agent_id: "agent_different" },
+      { ...originalPayload, speko_agent_version: 5 },
+      { ...originalPayload, voice_model: "voice_different" },
+      { ...originalPayload, speko_options: { locale: "en-US", metadata: { campaign: "sales" } } },
+    ];
+    for (const changedPayload of changedPayloads) {
+      await assert.rejects(
+        __testables.placeOutboundCall(changedPayload, "api.example.test"),
+        { code: "idempotency_conflict", status: 409 },
+      );
+    }
+
+    assert.equal(adapter.state.dialCount, 1);
+    assert.equal(adapter.state.recoveryCount, 0);
+    const reorderedPayload = {
+      preferred_provider: originalPayload.preferred_provider,
+      first_message: originalPayload.first_message,
+      idempotency_key: originalPayload.idempotency_key,
+      number: originalPayload.number,
+      prompt: originalPayload.prompt,
+      speko_options: { metadata: { campaign: "support" }, locale: "en-US" },
+      speko_agent_version: originalPayload.speko_agent_version,
+      speko_agent_id: originalPayload.speko_agent_id,
+      voice_model: originalPayload.voice_model,
+    };
+    const recovered = await __testables.placeOutboundCall(reorderedPayload, "api.example.test");
+    assert.equal(recovered.provider, "speko");
+    assert.equal(adapter.state.dialCount, 1);
+    assert.equal(adapter.state.recoveryCount, 1);
+  });
+
+  it("does not retry existing attempts without a verifiable v2 request hash", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const attempts = [
+      { key: "legacy-missing-hash-attempt", requestHash: null },
+      { key: "legacy-v1-hash-attempt", requestHash: "a".repeat(64) },
+    ];
+    for (const attempt of attempts) {
+      const payload = outboundPayload(attempt.key);
+      await db.reserveOutboundCallIdempotency({
+        idempotency_key: payload.idempotency_key,
+        provider: "speko",
+        request_hash: attempt.requestHash,
+      });
+      await assert.rejects(
+        __testables.placeOutboundCall(payload, "api.example.test"),
+        { code: "idempotency_conflict", status: 409 },
+      );
+    }
+    assert.equal(adapter.state.dialCount, 0);
+    assert.equal(adapter.state.recoveryCount, 0);
+  });
+
+  it("reports a terminal failed attempt instead of mislabeling it in progress", async () => {
+    const state = { dialCount: 0, recoveryCount: 0 };
+    __testables.setSpekoVoiceAdapterForTests({
+      async createOrRecoverCall(options) {
+        if (options.reconcile) state.recoveryCount += 1;
+        else state.dialCount += 1;
+        const error = new Error("provider rate limit");
+        error.code = "rate_limited";
+        error.status = 429;
+        error.retryable = true;
+        throw error;
+      },
+    });
+    const payload = outboundPayload("terminal-failure-retry-blocked");
+
+    await assert.rejects(
+      __testables.placeOutboundCall(payload, "api.example.test"),
+      { code: "rate_limited", status: 429 },
+    );
+    assert.equal((await db.getOutboundCallIdempotency(payload.idempotency_key)).status, "failed");
+    await assert.rejects(
+      __testables.placeOutboundCall(payload, "api.example.test"),
+      { code: "idempotency_failed", status: 409, uncertain: false },
+    );
+
+    assert.equal(state.dialCount, 1);
+    assert.equal(state.recoveryCount, 0);
+  });
+
+  it("allows only one concurrent submission for the same Speko idempotency key", async () => {
+    const adapter = fakeAdapter();
+    let signalStarted;
+    let releaseDial;
+    const started = new Promise((resolve) => { signalStarted = resolve; });
+    const dialGate = new Promise((resolve) => { releaseDial = resolve; });
+    const createOrRecoverCall = adapter.createOrRecoverCall.bind(adapter);
+    adapter.createOrRecoverCall = async (options) => {
+      if (options.reconcile) return createOrRecoverCall(options);
+      signalStarted();
+      await dialGate;
+      return createOrRecoverCall(options);
+    };
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const payload = outboundPayload("concurrent-speko-attempt");
+    const firstAttempt = __testables.placeOutboundCall(payload, "api.example.test");
+    await started;
+
+    await assert.rejects(
+      __testables.placeOutboundCall(payload, "api.example.test"),
+      { code: "idempotency_in_progress", status: 409 },
+    );
+    releaseDial();
+    await firstAttempt;
+    assert.equal(adapter.state.dialCount, 1);
+  });
+
+  it("reconciles when idempotency-result persistence fails after provider acceptance", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const complete = db.completeOutboundCallIdempotency.bind(db);
+    let failCompletionOnce = true;
+    db.completeOutboundCallIdempotency = async (details) => {
+      if (details.status === "completed" && failCompletionOnce) {
+        failCompletionOnce = false;
+        throw new Error("simulated idempotency persistence failure");
+      }
+      return complete(details);
+    };
+    const payload = outboundPayload("recover-after-result-persistence-failure");
+
+    await assert.rejects(
+      __testables.placeOutboundCall(payload, "api.example.test"),
+      { code: "speko_outcome_unknown", uncertain: true },
+    );
+    const recovered = await __testables.placeOutboundCall(payload, "api.example.test");
+
+    assert.equal(recovered.provider, "speko");
+    assert.equal(adapter.state.dialCount, 1);
+    assert.equal(adapter.state.recoveryCount, 1);
+    assert.equal((await db.getOutboundCallIdempotency("recover-after-result-persistence-failure")).status, "completed");
+  });
+
+  it("persists a sanitized request correlation in Speko session metadata and call state", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const result = await __testables.placeOutboundCall(
+      outboundPayload("correlated-success"),
+      "api.example.test",
+      "safe-support-ref",
+    );
+    const createdState = await db.getLatestCallState(result.callId, "call_created");
+    assert.equal(adapter.state.spekoOptions.metadata.request_id, "safe-support-ref");
+    assert.equal(createdState.request_id, "safe-support-ref");
+    assert.equal(createdState.provider_metadata.request_id, "safe-support-ref");
+  });
+
+  it("rejects reuse of a durable call idempotency key under a different provider", async () => {
+    const payload = outboundPayload("provider-bound-attempt");
+    await __testables.reserveOutboundCallIdempotency(payload, "speko");
+
+    await assert.rejects(
+      __testables.reserveOutboundCallIdempotency(
+        payload,
+        "twilio",
+      ),
+      { code: "idempotency_conflict", status: 409 },
+    );
   });
 
   it("reconciles provider acceptance when local call persistence fails", async () => {

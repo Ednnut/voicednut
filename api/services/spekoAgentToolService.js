@@ -83,6 +83,7 @@ function isTerminalCall(call) {
 }
 
 function createSpekoAgentToolHandler(ctx = {}) {
+  const executionService = ctx.executionService || functionExecutionService;
   return async function handleSpekoAgentTool(req, res) {
     const spekoConfig = ctx.config?.speko || {};
     const secret = String(spekoConfig.agentToolWebhookSecret || "");
@@ -145,7 +146,7 @@ function createSpekoAgentToolHandler(ctx = {}) {
 
     try {
       if (typeof ctx.executeTool !== "function") throw fail("speko_tool_runtime_unavailable", 503);
-      const result = await functionExecutionService.execute({
+      const result = await executionService.execute({
         name: envelope.toolName,
         args: payload.args,
         callSid: call.call_sid,

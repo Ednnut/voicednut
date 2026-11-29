@@ -48,6 +48,31 @@ function normalizeHostname(value) {
   return trimmed.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
 
+function normalizePublicBaseUrl(value, protocol, variableName) {
+  if (!value) return "";
+  const trimmed = String(value).trim();
+  if (!trimmed) return "";
+  const candidate = trimmed.includes("://") ? trimmed : `${protocol}://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`${variableName} must be a valid public origin or hostname.`);
+  }
+  if (
+    parsed.protocol !== `${protocol}:` ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(`${variableName} must use ${protocol.toUpperCase()} and contain only an origin.`);
+  }
+  return parsed.origin;
+}
+
 function parseList(rawValue) {
   if (!rawValue) return [];
   return String(rawValue)
@@ -971,6 +996,16 @@ const vonagePrivateKey = loadPrivateKey(readEnv("VONAGE_PRIVATE_KEY"));
 const vonageVoiceWebsocketContentType =
   readEnv("VONAGE_WEBSOCKET_CONTENT_TYPE") || "audio/l16;rate=16000";
 const serverHostname = normalizeHostname(ensure("SERVER", ""));
+const publicHttpBaseUrl = normalizePublicBaseUrl(
+  readEnv("PUBLIC_HTTP_BASE_URL") || serverHostname,
+  "https",
+  "PUBLIC_HTTP_BASE_URL",
+);
+const publicWsBaseUrl = normalizePublicBaseUrl(
+  readEnv("PUBLIC_WS_BASE_URL") || serverHostname,
+  "wss",
+  "PUBLIC_WS_BASE_URL",
+);
 const liveConsoleAudioTickMs = Number(
   readEnv("LIVE_CONSOLE_AUDIO_TICK_MS") || "160",
 );
@@ -1125,7 +1160,7 @@ const outboundHandlerTimeoutMs = Number(
 );
 const emailUnsubscribeUrl =
   readEnv("EMAIL_UNSUBSCRIBE_URL") ||
-  (serverHostname ? `https://${serverHostname}/webhook/email-unsubscribe` : "");
+  (publicHttpBaseUrl ? `${publicHttpBaseUrl}/webhook/email-unsubscribe` : "");
 const emailWarmupMaxPerDay = Number(readEnv("EMAIL_WARMUP_MAX_PER_DAY") || "0");
 const emailDkimEnabled =
   String(readEnv("EMAIL_DKIM_ENABLED") || "true").toLowerCase() === "true";
@@ -1524,6 +1559,8 @@ module.exports = {
   server: {
     port: Number(ensure("PORT", "3000")),
     hostname: serverHostname,
+    publicHttpBaseUrl,
+    publicWsBaseUrl,
     corsOrigins,
     requestTimeoutMs: Number(readEnv("SERVER_REQUEST_TIMEOUT_MS") || "120000"),
     headersTimeoutMs: Number(readEnv("SERVER_HEADERS_TIMEOUT_MS") || "65000"),

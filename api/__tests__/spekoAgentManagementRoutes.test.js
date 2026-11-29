@@ -10,10 +10,13 @@ describe("Speko agent management routes", () => {
     callControlEnabled: config.speko.callControlEnabled,
     brokerId: config.speko.brokerId,
     agentId: config.speko.agentId,
+    agentVersion: config.speko.agentVersion,
     agentToolsEnabled: config.speko.agentToolsEnabled,
     agentToolWebhookSecret: config.speko.agentToolWebhookSecret,
   };
   const priorOperators = config.telegram.operatorUserIds;
+  const priorPublicHttpBaseUrl = config.server.publicHttpBaseUrl;
+  const priorPublicWsBaseUrl = config.server.publicWsBaseUrl;
   const adminToken = "speko-agent-management-test-token";
   let adapter;
 
@@ -45,9 +48,12 @@ describe("Speko agent management routes", () => {
     config.speko.callControlEnabled = priorSpekoConfig.callControlEnabled;
     config.speko.brokerId = priorSpekoConfig.brokerId;
     config.speko.agentId = priorSpekoConfig.agentId;
+    config.speko.agentVersion = priorSpekoConfig.agentVersion;
     config.speko.agentToolsEnabled = priorSpekoConfig.agentToolsEnabled;
     config.speko.agentToolWebhookSecret = priorSpekoConfig.agentToolWebhookSecret;
     config.telegram.operatorUserIds = priorOperators;
+    config.server.publicHttpBaseUrl = priorPublicHttpBaseUrl;
+    config.server.publicWsBaseUrl = priorPublicWsBaseUrl;
   });
 
   it("normalizes script-level Speko agent settings into version snapshots", () => {
@@ -101,22 +107,108 @@ describe("Speko agent management routes", () => {
     assert.equal(response.body.default_agent_id, "agent_1");
   });
 
-  it("preflights the selected agent, voice, and destination before a call", async () => {
+  it("serves read-only model catalog validation for an agent to admins", async () => {
+    const calls = [];
+    adapter.validateAgentModelCatalog = async (agentId, options) => {
+      calls.push([agentId, options]);
+      return {
+        agent_id: agentId,
+        status: "partially_verified",
+        source: "speko_router_model_catalog",
+        checks: [{ layer: "s2s", status: "not_verified" }],
+      };
+    };
+    const denied = await request(app).get("/admin/speko/agents/agent_1/catalog-validation");
+    assert.equal(denied.status, 403);
+    const response = await request(app)
+      .get("/admin/speko/agents/agent_1/catalog-validation?phone_call=1")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.success, true);
+    assert.equal(response.body.validation.status, "partially_verified");
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.deepEqual(calls, [["agent_1", { phoneCall: true }]]);
+  });
+
+  it("preflights a pinned agent version, voice, and destination before a call", async () => {
     const resolved = [];
     adapter.validateConfig = (options) => assert.deepEqual(options, { requireAgent: false });
     adapter.resolveAgent = async (agentId) => { resolved.push(["agent", agentId]); return { id: agentId }; };
+    adapter.resolveAgentVersion = async (agentId, versionNumber) => {
+      resolved.push(["versions", agentId, versionNumber]);
+      return { version_number: 3, status: "draft" };
+    };
     adapter.resolveVoice = async (voiceId) => { resolved.push(["voice", voiceId]); return voiceId; };
     const response = await request(app)
       .get("/admin/speko/call-preflight")
-      .query({ agent_id: "agent_1", voice_id: "voice_1", number: "+12015550123" })
+      .query({ agent_id: "agent_1", agent_version: "3", voice_id: "voice_1", number: "+12015550123" })
       .set("x-admin-token", adminToken);
     assert.equal(response.status, 200);
     assert.equal(response.body.success, true);
     assert.deepEqual(response.body.checks.map((check) => [check.key, check.ready]), [
-      ["provider", true], ["agent", true], ["voice", true], ["destination", true],
+      ["provider", true], ["agent", true], ["agent_version", true], ["voice", true], ["destination", true],
     ]);
-    assert.deepEqual(resolved, [["agent", "agent_1"], ["voice", "voice_1"]]);
+    assert.deepEqual(resolved, [["agent", "agent_1"], ["versions", "agent_1", 3], ["voice", "voice_1"]]);
     assert.equal(response.headers["cache-control"], "no-store");
+  });
+
+  it("blocks a call preflight when its pinned agent version is no longer available", async () => {
+    adapter.validateConfig = () => true;
+    adapter.resolveAgent = async (agentId) => ({ id: agentId });
+    adapter.resolveAgentVersion = async () => {
+      throw Object.assign(new Error("not found"), { code: "speko_agent_version_not_found", status: 404 });
+    };
+
+    const response = await request(app)
+      .get("/admin/speko/call-preflight")
+      .query({ agent_id: "agent_1", agent_version: "3", number: "+12015550123" })
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 409);
+    assert.deepEqual(response.body.checks.find((check) => check.key === "agent_version"), {
+      key: "agent_version", ready: false, code: "speko_agent_version_not_found",
+    });
+  });
+
+  it("reports catalog compatibility as advisory during call preflight", async () => {
+    adapter.validateConfig = () => true;
+    adapter.resolveAgent = async (agentId) => ({ id: agentId });
+    adapter.resolveVoice = async (voiceId) => voiceId;
+    const catalogCalls = [];
+    adapter.validateAgentModelCatalog = async (agentId, options) => {
+      catalogCalls.push([agentId, options]);
+      return { agent_id: agentId, status: "partially_verified", checks: [] };
+    };
+
+    const response = await request(app)
+      .get("/admin/speko/call-preflight")
+      .query({ agent_id: "agent_1", voice_id: "voice_1", number: "+12015550123", catalog: "1" })
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.success, true);
+    assert.deepEqual(response.body.checks.at(-1), {
+      key: "model_catalog", ready: true, status: "partially_verified",
+    });
+    assert.deepEqual(catalogCalls, [["agent_1", { phoneCall: true }]]);
+  });
+
+  it("keeps a call preflight ready when optional catalog validation is unavailable", async () => {
+    adapter.validateConfig = () => true;
+    adapter.resolveAgent = async (agentId) => ({ id: agentId });
+    adapter.resolveVoice = async (voiceId) => voiceId;
+    adapter.validateAgentModelCatalog = async () => {
+      throw Object.assign(new Error("private provider detail"), { code: "speko_catalog_unavailable" });
+    };
+
+    const response = await request(app)
+      .get("/admin/speko/call-preflight")
+      .query({ agent_id: "agent_1", voice_id: "voice_1", number: "+12015550123", catalog: "1" })
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.success, true);
+    assert.deepEqual(response.body.checks.at(-1), {
+      key: "model_catalog", ready: true, status: "unavailable", code: "speko_catalog_unavailable",
+    });
+    assert.doesNotMatch(JSON.stringify(response.body), /private provider detail/);
   });
 
   it("reports unavailable agent and voice resources without exposing provider details", async () => {
@@ -153,6 +245,57 @@ describe("Speko agent management routes", () => {
     assert.equal(twilio.status, 200);
     assert.equal(twilio.body.mode, "native_runtime");
     assert(twilio.body.tools.length > speko.body.tools.length);
+  });
+
+  it("reports bounded Speko callback readiness without exposing secrets or URLs", async () => {
+    const previousUrl = process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL;
+    process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL = "https://user:password@tools.example.test/private?token=hidden";
+    config.speko.enabled = true;
+    config.speko.agentToolsEnabled = true;
+    config.speko.agentToolWebhookSecret = "test-agent-tool-secret";
+    try {
+      const response = await request(app)
+        .get("/admin/call-tools?provider=speko")
+        .set("x-admin-token", adminToken);
+      assert.equal(response.status, 200);
+      assert.equal(response.body.tool_runtime.status, "not_ready");
+      assert.deepEqual(response.body.tool_runtime.checks.map(({ key, ready, status }) => [key, ready, status]), [
+        ["enabled", true, "ready"],
+        ["signature_secret", true, "ready"],
+        ["callback_url", false, "invalid_or_unconfigured"],
+        ["runtime", false, "unavailable"],
+      ]);
+      assert.doesNotMatch(JSON.stringify(response.body), /password|hidden|tools\.example\.test|test-agent-tool-secret/);
+    } finally {
+      if (previousUrl === undefined) delete process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL;
+      else process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL = previousUrl;
+    }
+  });
+
+  it("shows transport origins and marks readiness evidence as configuration-only", async () => {
+    config.server.publicHttpBaseUrl = "https://user:secret@api.example.test:8443/private/path?token=hidden";
+    config.server.publicWsBaseUrl = "wss://socket.example.test:9443/private/path?token=hidden";
+    const response = await request(app)
+      .get("/admin/provider")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.speko_readiness.evidence, "configuration_only");
+    assert.equal(response.body.speko_readiness.live_verified, false);
+    assert.equal(response.body.speko_readiness.checked_at, undefined);
+    assert.equal(response.body.speko_readiness.evidence_age_seconds, undefined);
+    assert.equal(response.body.speko_release_readiness.provider_evidence, "unknown");
+    assert.equal(response.body.speko_release_readiness.live_verified, false);
+    assert.equal(response.body.speko_release_readiness.status, "blocked");
+    assert.equal(response.body.speko_release_readiness.agent_tool_runtime.evidence, "configuration_only");
+    assert.equal(response.body.speko_release_readiness.agent_tool_runtime.selected_agent_tool_availability, "unknown");
+    assert.equal(response.body.speko_release_readiness.agent_tool_runtime.simulation_mode, "unknown");
+    assert.equal(response.body.speko_inbound_readiness.evidence, "configuration_only");
+    assert.equal(response.body.speko_inbound_readiness.live_verified, false);
+    assert.equal(response.body.speko_inbound_readiness.provider_route_assignment, "unknown");
+    assert.doesNotMatch(JSON.stringify(response.body.speko_inbound_readiness), /\+\d{7,}/);
+    assert.equal(response.body.speko_readiness.transports.http_origin, "https://api.example.test:8443");
+    assert.equal(response.body.speko_readiness.transports.websocket_origin, "wss://socket.example.test:9443");
+    assert.doesNotMatch(JSON.stringify(response.body.speko_readiness), /secret|private|token=|user/);
   });
 
   it("installs only explicitly confirmed shared knowledge tools and is safe to repeat", async () => {

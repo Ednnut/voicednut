@@ -117,6 +117,15 @@ function mapErrorToUserMessage(error) {
   if (['outbound_call_outcome_unknown', 'speko_outcome_unknown', 'outbound_persistence_failed'].includes(apiCode)) {
     return 'The call may have been placed, but confirmation is uncertain. Do not retry or create another call until an administrator reconciles the outcome.';
   }
+  if (apiCode === 'idempotency_conflict') {
+    return 'This call key is already bound to a different request. Check call history before creating a new call.';
+  }
+  if (apiCode === 'idempotency_failed') {
+    return 'This call key has a recorded failure. No new call was submitted. Review call history, then use a new key only for an explicit new attempt.';
+  }
+  if (apiCode === 'idempotency_in_progress') {
+    return 'This call request is still processing. Wait and check call history before creating another call.';
+  }
   const status = error?.response?.status;
   if (status === 401 || status === 403) {
     return 'Not authorized. Check the ADMIN token / API secret.';

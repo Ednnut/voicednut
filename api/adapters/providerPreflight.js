@@ -16,6 +16,7 @@ const {
   createSquarePaymentService,
 } = require("../services/squarePaymentService");
 const { runWithTimeout } = require("../utils/asyncControl");
+const { getPublicBaseUrl } = require("../utils/publicUrls");
 const { SpekoVoiceAdapter } = require("./spekoVoiceAdapter");
 const { isSpekoWebhookSecret } = require("./spekoWebhookSecurity");
 const { listSupportedProviders } = require("./providerFlowPolicy");
@@ -386,15 +387,18 @@ function collectRegisteredRoutes(app, routes = new Set(), layers = null) {
 }
 
 function buildTwilioCallbackUrls(channel, config, options = {}) {
-  const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-  if (!host) {
+  const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+  const baseUrl = getPublicBaseUrl("http", {
+    config,
+    host: options.hostOverride || config?.server?.hostname,
+  });
+  if (!baseUrl) {
     return {
       host: "",
       urls: [],
-      reason: "SERVER is not configured",
+      reason: "SERVER and PUBLIC_HTTP_BASE_URL are not configured",
     };
   }
-  const baseUrl = `https://${host}`;
   if (normalizeChannel(channel) === "call") {
     return {
       host,
@@ -418,8 +422,11 @@ function buildTwilioCallbackUrls(channel, config, options = {}) {
 }
 
 function buildVonageCallbackUrls(channel, config, options = {}) {
-  const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-  const baseUrl = host ? `https://${host}` : "";
+  const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+  const baseUrl = getPublicBaseUrl("http", {
+    config,
+    host: options.hostOverride || config?.server?.hostname,
+  });
   if (normalizeChannel(channel) === "call") {
     const answerUrl = String(config?.vonage?.voice?.answerUrl || "").trim();
     const eventUrl = String(config?.vonage?.voice?.eventUrl || "").trim();
@@ -431,7 +438,7 @@ function buildVonageCallbackUrls(channel, config, options = {}) {
         eventUrl || (baseUrl ? `${baseUrl}/event` : ""),
       ].filter(Boolean),
       reason: !answerUrl && !eventUrl && !baseUrl
-        ? "Neither SERVER nor explicit VONAGE_ANSWER_URL/VONAGE_EVENT_URL is configured"
+        ? "Neither SERVER/PUBLIC_HTTP_BASE_URL nor explicit VONAGE_ANSWER_URL/VONAGE_EVENT_URL is configured"
         : null,
     };
   }
@@ -440,13 +447,16 @@ function buildVonageCallbackUrls(channel, config, options = {}) {
     host,
     base_url: baseUrl,
     urls: baseUrl ? [`${baseUrl}/vs`, `${baseUrl}/vd`] : [],
-    reason: baseUrl ? null : "SERVER is not configured for Vonage SMS callbacks",
+    reason: baseUrl ? null : "SERVER/PUBLIC_HTTP_BASE_URL is not configured for Vonage SMS callbacks",
   };
 }
 
 function buildPlivoCallbackUrls(channel, config, options = {}) {
-  const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-  const baseUrl = host ? `https://${host}` : "";
+  const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+  const baseUrl = getPublicBaseUrl("http", {
+    config,
+    host: options.hostOverride || config?.server?.hostname,
+  });
   if (normalizeChannel(channel) === "call") {
     const answerUrl = String(config?.plivo?.voice?.answerUrl || "").trim();
     const eventUrl = String(config?.plivo?.voice?.eventUrl || "").trim();
@@ -458,7 +468,7 @@ function buildPlivoCallbackUrls(channel, config, options = {}) {
         eventUrl || (baseUrl ? `${baseUrl}/plivo/events` : ""),
       ].filter(Boolean),
       reason: !answerUrl && !eventUrl && !baseUrl
-        ? "Neither SERVER nor explicit PLIVO_ANSWER_URL/PLIVO_EVENT_URL is configured"
+        ? "Neither SERVER/PUBLIC_HTTP_BASE_URL nor explicit PLIVO_ANSWER_URL/PLIVO_EVENT_URL is configured"
         : null,
     };
   }
@@ -471,16 +481,19 @@ function buildPlivoCallbackUrls(channel, config, options = {}) {
 }
 
 function buildPaypalCallbackUrls(channel, config, options = {}) {
-  const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-  if (!host) {
+  const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+  const baseUrl = getPublicBaseUrl("http", {
+    config,
+    host: options.hostOverride || config?.server?.hostname,
+  });
+  if (!baseUrl) {
     return {
       host: "",
       base_url: "",
       urls: [],
-      reason: "SERVER is not configured for PayPal webhook callbacks",
+      reason: "SERVER/PUBLIC_HTTP_BASE_URL is not configured for PayPal webhook callbacks",
     };
   }
-  const baseUrl = `https://${host}`;
   return {
     host,
     base_url: baseUrl,
@@ -490,16 +503,19 @@ function buildPaypalCallbackUrls(channel, config, options = {}) {
 }
 
 function buildStripeCallbackUrls(channel, config, options = {}) {
-  const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-  if (!host) {
+  const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+  const baseUrl = getPublicBaseUrl("http", {
+    config,
+    host: options.hostOverride || config?.server?.hostname,
+  });
+  if (!baseUrl) {
     return {
       host: "",
       base_url: "",
       urls: [],
-      reason: "SERVER is not configured for Stripe webhook callbacks",
+      reason: "SERVER/PUBLIC_HTTP_BASE_URL is not configured for Stripe webhook callbacks",
     };
   }
-  const baseUrl = `https://${host}`;
   return {
     host,
     base_url: baseUrl,
@@ -519,16 +535,19 @@ function buildSquareCallbackUrls(channel, config, options = {}) {
     };
   }
 
-  const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-  if (!host) {
+  const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+  const baseUrl = getPublicBaseUrl("http", {
+    config,
+    host: options.hostOverride || config?.server?.hostname,
+  });
+  if (!baseUrl) {
     return {
       host: "",
       base_url: "",
       urls: [],
-      reason: "Neither SQUARE_WEBHOOK_URL nor SERVER is configured for Square webhook callbacks",
+      reason: "Neither SQUARE_WEBHOOK_URL nor SERVER/PUBLIC_HTTP_BASE_URL is configured for Square webhook callbacks",
     };
   }
-  const baseUrl = `https://${host}`;
   return {
     host,
     base_url: baseUrl,
@@ -549,16 +568,19 @@ function buildProviderCallbackUrls(provider, channel, config, options = {}) {
     return buildVonageCallbackUrls(channel, config, options);
   }
   if (normalizedProvider === "speko") {
-    const host = normalizeHost(options.hostOverride || config?.server?.hostname);
-    if (!host) {
+    const host = normalizeHost(options.hostOverride || config?.server?.hostname || config?.server?.publicHttpBaseUrl);
+    const baseUrl = getPublicBaseUrl("http", {
+      config,
+      host: options.hostOverride || config?.server?.hostname,
+    });
+    if (!baseUrl) {
       return {
         host: "",
         base_url: "",
         urls: [],
-        reason: "SERVER is required to receive Speko workspace webhooks",
+        reason: "SERVER or PUBLIC_HTTP_BASE_URL is required to receive Speko workspace webhooks",
       };
     }
-    const baseUrl = `https://${host}`;
     return {
       host,
       base_url: baseUrl,
@@ -1237,7 +1259,7 @@ async function runCallbackUrlCheck(provider, channel, config, options = {}) {
       status: CHECK_STATUS.FAIL,
       reason: callbacks.reason,
       suggestedFix:
-        "Set SERVER or provider-specific callback URL environment variables.",
+        "Set SERVER/PUBLIC_HTTP_BASE_URL or provider-specific callback URL environment variables.",
     };
   }
 
@@ -1269,7 +1291,7 @@ async function runCallbackUrlCheck(provider, channel, config, options = {}) {
       status: CHECK_STATUS.FAIL,
       reason: `Callback base reachability probe failed for ${target}: ${probe.reason || "unreachable"}`,
       suggestedFix:
-        "Ensure SERVER points to a reachable HTTPS host and ingress routes requests to this service.",
+        "Ensure PUBLIC_HTTP_BASE_URL or SERVER points to a reachable HTTPS origin and ingress routes requests to this service.",
       details: {
         target,
         status_code: probe.statusCode,

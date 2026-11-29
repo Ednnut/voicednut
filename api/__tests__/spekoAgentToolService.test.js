@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const { connectorPackTools } = require("../functions/connectorPacks");
+const { FunctionExecutionService } = require("../functions/FunctionExecutionService");
 const { createSpekoAgentToolHandler, validateToolEnvelope } = require("../services/spekoAgentToolService");
 
 function makeSignedRequest(payload, secret, overrides = {}) {
@@ -58,11 +60,13 @@ describe("Speko agent tool callbacks", () => {
           enabled: true,
           agentToolsEnabled: true,
           agentToolWebhookSecret: secret,
+          ...(options.spekoConfig || {}),
         },
       },
+      executionService: options.executionService,
       resolveSessionCall: async () => {
         calls.resolve += 1;
-        return { call_sid: "speko_internal_1", provider: "speko", status: "in-progress" };
+        return options.call || { call_sid: "speko_internal_1", provider: "speko", status: "in-progress" };
       },
       shouldProcessToolCall: async () => {
         calls.reserve += 1;
@@ -114,6 +118,31 @@ describe("Speko agent tool callbacks", () => {
     assert.equal(calls.execute, 0);
   });
 
+  it("fails closed when disabled, unsigned, or attached to a non-Speko or terminal call", async () => {
+    const disabled = createHandler({ spekoConfig: { agentToolsEnabled: false } });
+    const disabledResponse = makeResponse();
+    await disabled.handler(makeSignedRequest(payload(), secret), disabledResponse);
+    assert.equal(disabledResponse.statusCode, 404);
+    assert.equal(disabled.calls.execute, 0);
+
+    const missingSecret = createHandler({ spekoConfig: { agentToolWebhookSecret: "" } });
+    const missingSecretResponse = makeResponse();
+    await missingSecret.handler(makeSignedRequest(payload(), secret), missingSecretResponse);
+    assert.equal(missingSecretResponse.statusCode, 401);
+    assert.equal(missingSecret.calls.execute, 0);
+
+    for (const call of [
+      { call_sid: "twilio_call_1", provider: "twilio", status: "in-progress" },
+      { call_sid: "speko_call_2", provider: "speko", status: "completed" },
+    ]) {
+      const unauthorized = createHandler({ call });
+      const response = makeResponse();
+      await unauthorized.handler(makeSignedRequest(payload(), secret), response);
+      assert.equal(response.statusCode, 403);
+      assert.equal(unauthorized.calls.execute, 0);
+    }
+  });
+
   it("deduplicates Speko's stable idempotency key and releases failed work for retry", async () => {
     const duplicate = createHandler({ reserved: false });
     const duplicateResponse = makeResponse();
@@ -127,6 +156,55 @@ describe("Speko agent tool callbacks", () => {
     await failed.handler(makeSignedRequest(payload(), secret), failedResponse);
     assert.equal(failedResponse.statusCode, 503);
     assert.equal(failed.calls.release, 1);
+  });
+
+  it("rejects oversized callback bodies before call lookup or tool dispatch", async () => {
+    const { handler, calls } = createHandler();
+    const request = makeSignedRequest(payload(), secret);
+    request.rawBody = "x".repeat((32 * 1024) + 1);
+    const response = makeResponse();
+
+    await handler(request, response);
+
+    assert.equal(response.statusCode, 413);
+    assert.deepEqual(response.body, { error: "speko_tool_payload_too_large" });
+    assert.deepEqual(calls, { resolve: 0, reserve: 0, execute: 0, release: 0 });
+  });
+
+  it("bounds tool output and returns only a stable error code", async () => {
+    const { handler, calls } = createHandler({
+      executeTool: async () => ({ result: "private-result-".repeat(1000) }),
+    });
+    const response = makeResponse();
+
+    await handler(makeSignedRequest(payload(), secret), response);
+
+    assert.equal(response.statusCode, 502);
+    assert.deepEqual(response.body, { error: "speko_tool_result_too_large" });
+    assert.equal(calls.execute, 1);
+    assert.equal(calls.release, 1);
+    assert.doesNotMatch(JSON.stringify(response.body), /private-result/);
+  });
+
+  it("times out a stalled read tool and releases its idempotency reservation", async () => {
+    const { handler, calls } = createHandler({
+      executionService: new FunctionExecutionService({
+        provider: "speko",
+        tools: connectorPackTools,
+        maxDurationMs: 150,
+        maxResultBytes: 8 * 1024,
+        maxExecutions: 8,
+      }),
+      executeTool: () => new Promise(() => {}),
+    });
+    const response = makeResponse();
+
+    await handler(makeSignedRequest(payload(), secret), response);
+
+    assert.equal(response.statusCode, 503);
+    assert.deepEqual(response.body, { error: "speko_tool_timeout" });
+    assert.equal(calls.execute, 1);
+    assert.equal(calls.release, 1);
   });
 
   it("enforces the documented session/call idempotency contract", () => {

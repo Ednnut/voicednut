@@ -662,6 +662,27 @@ class EnhancedDatabase {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
 
+            `CREATE TABLE IF NOT EXISTS speko_webhook_inbox (
+                event_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                session_id TEXT,
+                request_id TEXT,
+                sequence_number INTEGER,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                lease_until DATETIME,
+                last_error_code TEXT,
+                received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processed_at DATETIME,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_pending
+                ON speko_webhook_inbox(status, next_attempt_at, received_at)`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_session_sequence
+                ON speko_webhook_inbox(session_id, sequence_number)`,
+
             `CREATE TABLE IF NOT EXISTS speko_call_sequences (
                 call_sid TEXT PRIMARY KEY,
                 sequence_number INTEGER NOT NULL,
@@ -3762,6 +3783,262 @@ class EnhancedDatabase {
             }
         }
         return { inserted };
+    }
+
+    async enqueueSpekoWebhookInbox(payload = {}) {
+        const eventId = String(payload.event_id || '').trim();
+        const eventType = String(payload.event_type || '').trim().toLowerCase();
+        const payloadJson = typeof payload.payload_json === 'string'
+            ? payload.payload_json
+            : JSON.stringify(payload.payload || {});
+        if (!eventId || eventId.length > 512 || !eventType || Buffer.byteLength(payloadJson || '', 'utf8') > 262144) {
+            throw new Error('speko_webhook_inbox_payload_invalid');
+        }
+        const sequence = Number(payload.sequence_number);
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT OR IGNORE INTO speko_webhook_inbox (
+                    event_id,event_type,session_id,request_id,sequence_number,payload_json
+                ) VALUES (?,?,?,?,?,?)`,
+                [eventId, eventType, String(payload.session_id || '').slice(0, 256) || null,
+                    String(payload.request_id || '').slice(0, 80) || null,
+                    Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null, payloadJson],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve({ inserted: (this.changes || 0) > 0 });
+                },
+            );
+        });
+    }
+
+    async claimSpekoWebhookInboxEvent(eventId, leaseSeconds = 30) {
+        const key = String(eventId || '').trim();
+        if (!key) return null;
+        const lease = Math.max(5, Math.min(Math.floor(Number(leaseSeconds) || 30), 300));
+        const database = this.db;
+        return new Promise((resolve, reject) => {
+            database.run(
+                `UPDATE speko_webhook_inbox
+                 SET status='processing', attempts=attempts+1,
+                     lease_until=datetime('now', ?), updated_at=CURRENT_TIMESTAMP
+                 WHERE event_id=? AND (
+                    (status IN ('pending','retry') AND next_attempt_at<=CURRENT_TIMESTAMP) OR
+                    (status='processing' AND lease_until<=CURRENT_TIMESTAMP)
+                 )`,
+                [`+${lease} seconds`, key],
+                function(err) {
+                    if (err) return reject(err);
+                    if (!(this.changes || 0)) return resolve(null);
+                    database.get('SELECT * FROM speko_webhook_inbox WHERE event_id=?', [key], (selectError, row) => {
+                        if (selectError) return reject(selectError);
+                        if (!row || row.status !== 'processing') return resolve(null);
+                        try { row.payload = JSON.parse(row.payload_json); } catch { row.payload = null; }
+                        resolve(row);
+                    });
+                },
+            );
+        });
+    }
+
+    async leaseNextSpekoWebhookInboxEvent(leaseSeconds = 30) {
+        const candidate = await new Promise((resolve, reject) => this.db.get(
+            `SELECT event_id FROM speko_webhook_inbox
+             WHERE ((status IN ('pending','retry') AND next_attempt_at<=CURRENT_TIMESTAMP) OR
+                    (status='processing' AND lease_until<=CURRENT_TIMESTAMP))
+             ORDER BY COALESCE(sequence_number, 0), received_at LIMIT 1`,
+            (err, row) => err ? reject(err) : resolve(row || null),
+        ));
+        return candidate ? this.claimSpekoWebhookInboxEvent(candidate.event_id, leaseSeconds) : null;
+    }
+
+    async completeSpekoWebhookInboxEvent(eventId) {
+        const key = String(eventId || '').trim();
+        if (!key) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status='processed', processed_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='processing'`,
+            [key], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async retrySpekoWebhookInboxEvent(eventId, errorCode, maxAttempts = 8) {
+        const key = String(eventId || '').trim();
+        if (!key) return null;
+        const row = await new Promise((resolve, reject) => this.db.get(
+            'SELECT attempts FROM speko_webhook_inbox WHERE event_id=?', [key],
+            (err, value) => err ? reject(err) : resolve(value || null),
+        ));
+        if (!row) return null;
+        const deadLetter = Number(row.attempts) >= Math.max(1, Number(maxAttempts) || 8);
+        const delay = Math.min(300, 2 ** Math.min(Number(row.attempts) || 1, 8));
+        await new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status=?, next_attempt_at=datetime('now', ?),
+             lease_until=NULL,last_error_code=?,updated_at=CURRENT_TIMESTAMP WHERE event_id=?`,
+            [deadLetter ? 'dead_letter' : 'retry', `+${delay} seconds`, String(errorCode || 'speko_webhook_processing_failed').slice(0, 80), key],
+            (err) => err ? reject(err) : resolve(),
+        ));
+        return { status: deadLetter ? 'dead_letter' : 'retry', attempts: Number(row.attempts), next_attempt_seconds: deadLetter ? null : delay };
+    }
+
+    async listSpekoWebhookInbox(payload = {}) {
+        const status = String(payload.status || '').trim();
+        const limit = Math.max(1, Math.min(Number(payload.limit) || 50, 200));
+        const params = [];
+        let where = '';
+        if (['pending','processing','retry','processed','dead_letter'].includes(status)) {
+            where = 'WHERE status=?';
+            params.push(status);
+        }
+        params.push(limit);
+        return new Promise((resolve, reject) => this.db.all(
+            `SELECT event_id,event_type,session_id,request_id,sequence_number,status,attempts,next_attempt_at,
+             last_error_code,received_at,processed_at,updated_at FROM speko_webhook_inbox
+             ${where} ORDER BY received_at DESC LIMIT ?`,
+            params, (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+    }
+
+    async getSpekoReleaseReadinessCounts() {
+        const [attemptRows, inboxRows, sequenceRows] = await Promise.all([
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT status, COUNT(*) AS count FROM outbound_call_idempotency
+                 WHERE provider='speko' GROUP BY status`,
+                (err, rows) => err ? reject(err) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT status, COUNT(*) AS count FROM speko_webhook_inbox GROUP BY status`,
+                (err, rows) => err ? reject(err) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.get(
+                `SELECT
+                    SUM(CASE WHEN status='webhook_sequence_gap' THEN 1 ELSE 0 END) AS observed_24h,
+                    SUM(CASE WHEN status='webhook_sequence_gap_reconciliation_failed' THEN 1 ELSE 0 END) AS reconciliation_failures_24h,
+                    MAX(CASE WHEN status='webhook_sequence_gap' THEN timestamp ELSE NULL END) AS last_observed_at
+                 FROM service_health_logs
+                 WHERE service_name='speko'
+                   AND status IN ('webhook_sequence_gap','webhook_sequence_gap_reconciliation_failed')
+                   AND timestamp >= datetime('now','-24 hours')`,
+                (err, row) => err ? reject(err) : resolve(row || {}),
+            )),
+        ]);
+        const attempts = { pending: 0, completed: 0, failed: 0 };
+        const webhookInbox = { pending: 0, processing: 0, retry: 0, processed: 0, dead_letter: 0 };
+        for (const row of attemptRows) {
+            if (Object.prototype.hasOwnProperty.call(attempts, row.status)) {
+                attempts[row.status] = Number(row.count) || 0;
+            }
+        }
+        for (const row of inboxRows) {
+            if (Object.prototype.hasOwnProperty.call(webhookInbox, row.status)) {
+                webhookInbox[row.status] = Number(row.count) || 0;
+            }
+        }
+        return {
+            outbound_attempts: attempts,
+            webhook_inbox: webhookInbox,
+            sequence_gaps: {
+                period_hours: 24,
+                observed: Number(sequenceRows?.observed_24h) || 0,
+                reconciliation_failures: Number(sequenceRows?.reconciliation_failures_24h) || 0,
+                last_observed_at: typeof sequenceRows?.last_observed_at === 'string'
+                    ? sequenceRows.last_observed_at
+                    : null,
+            },
+        };
+    }
+
+    async getSpekoSupportReference(requestId) {
+        const reference = String(requestId || '').trim();
+        if (!/^[A-Za-z0-9._:-]{1,80}$/.test(reference)) {
+            throw new Error('speko_support_reference_invalid');
+        }
+        const [callRows, callCountRow, webhookRows, webhookCountRow] = await Promise.all([
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT c.call_sid AS call_id, c.status AS call_status, created.timestamp AS created_at,
+                    json_extract(created.data, '$.provider_metadata.speko_session_id') AS session_id,
+                    attempt.status AS attempt_status, attempt.updated_at AS attempt_updated_at,
+                    (SELECT json_extract(reconciliation.data, '$.outcome')
+                     FROM call_states reconciliation
+                     WHERE reconciliation.call_sid=c.call_sid AND reconciliation.state='speko_reconciliation'
+                       AND json_valid(reconciliation.data)
+                     ORDER BY reconciliation.sequence_number DESC LIMIT 1) AS reconciliation_status,
+                    (SELECT json_extract(reconciliation.data, '$.attempted_at')
+                     FROM call_states reconciliation
+                     WHERE reconciliation.call_sid=c.call_sid AND reconciliation.state='speko_reconciliation'
+                       AND json_valid(reconciliation.data)
+                     ORDER BY reconciliation.sequence_number DESC LIMIT 1) AS reconciliation_attempted_at,
+                    (SELECT json_extract(reconciliation.data, '$.reconciled_at')
+                     FROM call_states reconciliation
+                     WHERE reconciliation.call_sid=c.call_sid AND reconciliation.state='speko_reconciliation'
+                       AND json_valid(reconciliation.data)
+                     ORDER BY reconciliation.sequence_number DESC LIMIT 1) AS reconciled_at
+                 FROM calls c
+                 JOIN call_states created ON created.call_sid=c.call_sid AND created.state='call_created'
+                 LEFT JOIN outbound_call_idempotency attempt
+                   ON attempt.call_sid=c.call_sid AND attempt.provider='speko'
+                 WHERE json_valid(created.data)
+                   AND json_extract(created.data, '$.provider')='speko'
+                   AND (json_extract(created.data, '$.request_id')=?
+                     OR json_extract(created.data, '$.provider_metadata.request_id')=?)
+                 ORDER BY created.sequence_number DESC
+                 LIMIT 6`,
+                [reference, reference],
+                (error, rows) => error ? reject(error) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.get(
+                `SELECT COUNT(DISTINCT c.call_sid) AS count
+                 FROM calls c
+                 JOIN call_states created ON created.call_sid=c.call_sid AND created.state='call_created'
+                 WHERE json_valid(created.data)
+                   AND json_extract(created.data, '$.provider')='speko'
+                   AND (json_extract(created.data, '$.request_id')=?
+                     OR json_extract(created.data, '$.provider_metadata.request_id')=?)`,
+                [reference, reference],
+                (error, row) => error ? reject(error) : resolve(row || {}),
+            )),
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT event_id, event_type, session_id, status, attempts,
+                    received_at, processed_at, updated_at
+                 FROM speko_webhook_inbox
+                 WHERE request_id=?
+                 ORDER BY received_at DESC
+                 LIMIT 11`,
+                [reference],
+                (error, rows) => error ? reject(error) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.get(
+                `SELECT COUNT(*) AS count FROM speko_webhook_inbox WHERE request_id=?`,
+                [reference],
+                (error, row) => error ? reject(error) : resolve(row || {}),
+            )),
+        ]);
+        return {
+            calls: callRows,
+            call_count: Number(callCountRow.count) || 0,
+            webhook_events: webhookRows,
+            webhook_event_count: Number(webhookCountRow.count) || 0,
+        };
+    }
+
+    async replaySpekoWebhookInboxEvent(eventId) {
+        const key = String(eventId || '').trim();
+        if (!key) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status='pending',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,last_error_code=NULL,processed_at=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='dead_letter'`,
+            [key], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async pruneSpekoWebhookInbox() {
+        return new Promise((resolve, reject) => this.db.run(
+            `DELETE FROM speko_webhook_inbox
+             WHERE (status='processed' AND processed_at < datetime('now','-7 days'))
+                OR (status='dead_letter' AND received_at < datetime('now','-30 days'))`,
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
     }
 
     async advanceSpekoCallSequence(payload = {}) {

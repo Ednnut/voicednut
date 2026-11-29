@@ -117,8 +117,15 @@ function verifySpekoAgentToolWebhook(options = {}) {
   });
 }
 
+function isSpekoAgentToolWebhookSecret(value) {
+  const secret = String(value || "").trim();
+  const decoded = decodeSecret(secret);
+  return Boolean(decoded?.length || Buffer.byteLength(secret, "utf8") >= 16);
+}
+
 module.exports = {
   isSpekoWebhookSecret,
+  isSpekoAgentToolWebhookSecret,
   verifySpekoWebhook,
   verifySpekoAgentToolWebhook,
 };

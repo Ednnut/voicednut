@@ -21,7 +21,9 @@ const SECTIONS = [
     fields: [
       { key: 'API_SECRET', prompt: 'API Secret (press Enter to generate securely)' },
       { key: 'PORT', prompt: 'API Port', defaultValue: '3000' },
-      { key: 'SERVER', prompt: 'Public API hostname (optional)' },
+      { key: 'SERVER', prompt: 'Legacy public API hostname (optional)' },
+      { key: 'PUBLIC_HTTP_BASE_URL', prompt: 'Public HTTPS callback origin or hostname (optional)' },
+      { key: 'PUBLIC_WS_BASE_URL', prompt: 'Public WSS media-stream origin or hostname (optional)' },
       { key: 'CORS_ORIGINS', prompt: 'Allowed web origins, comma-separated (optional)' },
     ],
   },
