@@ -143,6 +143,32 @@ describe("Speko agent tool callbacks", () => {
     }
   });
 
+  it("denies tool execution for customer-owned calls before reserving or dispatching", async () => {
+    for (const call of [
+      {
+        call_sid: "speko_customer_call_1",
+        provider: "speko",
+        status: "in-progress",
+        organization_id: "org_customer_1",
+      },
+      {
+        call_sid: "speko_customer_call_2",
+        provider: "speko",
+        status: "in-progress",
+        customer_agent_id: "agent_customer_1",
+      },
+    ]) {
+      const unauthorized = createHandler({ call });
+      const response = makeResponse();
+
+      await unauthorized.handler(makeSignedRequest(payload(), secret), response);
+
+      assert.equal(response.statusCode, 403);
+      assert.deepEqual(response.body, { error: "speko_tool_session_not_authorized" });
+      assert.deepEqual(unauthorized.calls, { resolve: 1, reserve: 0, execute: 0, release: 0 });
+    }
+  });
+
   it("deduplicates Speko's stable idempotency key and releases failed work for retry", async () => {
     const duplicate = createHandler({ reserved: false });
     const duplicateResponse = makeResponse();

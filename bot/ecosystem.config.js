@@ -15,9 +15,9 @@ module.exports = {
       max_restarts: 5,
       min_uptime: '10s',
 
-      log_file: '/home/ubuntu/voxly/logs/bot/combined.log',
-      out_file: '/home/ubuntu/voxly/logs/bot/out.log',
-      error_file: '/home/ubuntu/voxly/logs/bot/error.log',
+      log_file: '/home/ubuntu/voicednut/logs/bot/combined.log',
+      out_file: '/home/ubuntu/voicednut/logs/bot/out.log',
+      error_file: '/home/ubuntu/voicednut/logs/bot/error.log',
       log_type: 'json',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
 

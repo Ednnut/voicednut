@@ -101,6 +101,9 @@ class FunctionExecutionService {
     this.maxResultBytes = Math.max(256, Math.min(64 * 1024, Number(options.maxResultBytes) || DEFAULT_RESULT_BYTES));
     this.executionCounts = new Map();
     this.maxExecutions = Math.max(1, Math.min(32, Number(options.maxExecutions) || 8));
+    this.authorizeExecution = typeof options.authorizeExecution === "function"
+      ? options.authorizeExecution
+      : null;
   }
 
   getTool(name) {
@@ -117,6 +120,9 @@ class FunctionExecutionService {
 
   async execute({ name, args, callSid, handler }) {
     const tool = this.validate(name, args);
+    if (this.authorizeExecution) {
+      await this.authorizeExecution({ callSid, name, tool });
+    }
     const count = this.executionCounts.get(String(callSid || "")) || 0;
     if (count >= this.maxExecutions) throw createToolError("tool_budget_exceeded", 429);
     if (!this.executionCounts.has(String(callSid || "")) && this.executionCounts.size >= 4096) {

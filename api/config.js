@@ -1,6 +1,7 @@
 require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
+const { isSpekoWebhookSecret } = require("./adapters/spekoWebhookSecurity");
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -592,6 +593,43 @@ const streamAuthMaxSkewMs = Number(
 const miniAppUrl = readEnv("MINI_APP_URL") || "";
 const miniAppSessionSecret =
   readEnv("MINI_APP_SESSION_SECRET") || apiHmacSecret || adminApiToken || "";
+const customerSessionSecret = readEnv("CUSTOMER_SESSION_SECRET") || "";
+const customerRegistrationEnabled = readBooleanEnv("CUSTOMER_REGISTRATION_ENABLED", false);
+const customerSessionTtlSeconds = Number(readEnv("CUSTOMER_SESSION_TTL_SECONDS") || "3600");
+const customerAuthRateLimitWindowMs = Number(
+  readEnv("CUSTOMER_AUTH_RATE_LIMIT_WINDOW_MS") || "900000",
+);
+const customerAuthRateLimitMax = Number(readEnv("CUSTOMER_AUTH_RATE_LIMIT_MAX") || "10");
+const customerStagingCallNumbersRaw = readEnv("CUSTOMER_STAGING_CALL_ALLOWED_NUMBERS") || "";
+const customerStagingCallNumbers = parseList(customerStagingCallNumbersRaw);
+const customerStagingCallNumbersValid =
+  customerStagingCallNumbers.length > 0 &&
+  customerStagingCallNumbers.every((number) => /^\+[1-9]\d{1,14}$/.test(number));
+const customerStagingCallDailyLimitRaw = Number(
+  readEnv("CUSTOMER_STAGING_CALL_DAILY_LIMIT") || "0",
+);
+const customerStagingCallDailyLimit =
+  Number.isInteger(customerStagingCallDailyLimitRaw) &&
+  customerStagingCallDailyLimitRaw >= 1 &&
+  customerStagingCallDailyLimitRaw <= 20
+    ? customerStagingCallDailyLimitRaw
+    : 0;
+const customerStagingCallsEnabled =
+  process.env.NODE_ENV === "staging" &&
+  readBooleanEnv("CUSTOMER_STAGING_CALLS_ENABLED", false) &&
+  customerStagingCallNumbersValid &&
+  customerStagingCallDailyLimit > 0 &&
+  callProvider === "speko" &&
+  spekoEnabled &&
+  Boolean(readEnv("SPEKO_API_KEY")) &&
+  Boolean(readEnv("SPEKO_AGENT_ID")) &&
+  isSpekoWebhookSecret(readEnv("SPEKO_WEBHOOK_SECRET")) &&
+  spekoBudgetConfigValid &&
+  Number.isFinite(spekoMonthlySpendLimitUsdRaw) &&
+  spekoMonthlySpendLimitUsdRaw > 0 &&
+  Number.isFinite(spekoMaxDurationSeconds) &&
+  spekoMaxDurationSeconds >= 30 &&
+  spekoMaxDurationSeconds <= 300;
 const miniAppAllowUnknownUsers = readBooleanEnv("MINI_APP_ALLOW_UNKNOWN_USERS", false);
 const miniAppSessionTtlSeconds = Number(
   readEnv("MINI_APP_SESSION_TTL_SECONDS") || "900",
@@ -1555,6 +1593,28 @@ module.exports = {
         failClosedOnBreach: voiceAgentDefaults.autoCanary.failClosedOnBreach,
       },
     },
+  },
+  customerAccounts: {
+    sessionSecret: customerSessionSecret,
+    publicUrl: readEnv("CUSTOMER_PUBLIC_URL") || "",
+    registrationEnabled: customerRegistrationEnabled,
+    stagingCalls: {
+      enabled: customerStagingCallsEnabled,
+      allowedNumbers: customerStagingCallNumbersValid
+        ? customerStagingCallNumbers
+        : [],
+      dailyLimit: customerStagingCallDailyLimit,
+      maxDurationSeconds: spekoMaxDurationSeconds,
+    },
+    sessionTtlSeconds: Number.isFinite(customerSessionTtlSeconds)
+      ? Math.max(60, Math.floor(customerSessionTtlSeconds))
+      : 3600,
+    authRateLimitWindowMs: Number.isFinite(customerAuthRateLimitWindowMs)
+      ? Math.max(1000, Math.floor(customerAuthRateLimitWindowMs))
+      : 900000,
+    authRateLimitMax: Number.isFinite(customerAuthRateLimitMax)
+      ? Math.max(1, Math.floor(customerAuthRateLimitMax))
+      : 10,
   },
   server: {
     port: Number(ensure("PORT", "3000")),

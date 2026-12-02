@@ -36,7 +36,7 @@ function outboundPayload(idempotencyKey) {
 }
 
 function fakeAdapter({ uncertainFirst = false } = {}) {
-  const state = { dialCount: 0, recoveryCount: 0, session: null, threw: false, spekoOptions: null };
+  const state = { dialCount: 0, recoveryCount: 0, session: null, threw: false, spekoOptions: null, callOptions: null };
   return {
     state,
     async createOrRecoverCall(options) {
@@ -46,6 +46,7 @@ function fakeAdapter({ uncertainFirst = false } = {}) {
       }
       state.dialCount += 1;
       state.spekoOptions = options.spekoOptions;
+      state.callOptions = options;
       state.session = {
         sessionId: `session_${options.callId}`,
         status: "dialing",
@@ -616,6 +617,33 @@ describe("Speko outbound call recovery", () => {
     });
     assert.equal(detailReads, 1);
     assert.equal(eventReads, 1);
+  });
+
+  it("persists trusted customer ownership before Speko submission and gives customer calls no tools", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const ownership = {
+      organization_id: "customer-org-test",
+      customer_agent_id: "customer-agent-test",
+      customer_user_id: "customer-user-test",
+    };
+    const payload = outboundPayload("customer-outbound-runtime-1");
+    const result = await __testables.placeOutboundCall(
+      payload,
+      "api.example.test",
+      "customer-request-reference",
+      ownership,
+    );
+
+    assert.equal(result.provider, "speko");
+    assert.deepEqual(result.functionSystem.functions, []);
+    assert.deepEqual(result.functionSystem.tools, []);
+    assert.equal(adapter.state.callOptions.systemPrompt, payload.prompt);
+    assert.equal(adapter.state.callOptions.firstMessage, payload.first_message);
+    const call = await db.getCall(result.callId);
+    assert.equal(call.organization_id, ownership.organization_id);
+    assert.equal(call.customer_agent_id, ownership.customer_agent_id);
+    assert.deepEqual(JSON.parse(call.generated_functions), []);
   });
 });
 

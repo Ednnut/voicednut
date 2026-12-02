@@ -6,6 +6,7 @@ const {
   validateFunctionArguments,
 } = require("../functions/FunctionExecutionService");
 const { verifySpekoAgentToolWebhook } = require("../adapters/spekoWebhookSecurity");
+const { isCustomerOwnedCall } = require("../functions/callToolAuthorization");
 
 const TOOL_TIMEOUT_MS = 3500;
 const MAX_REQUEST_BYTES = 32 * 1024;
@@ -130,7 +131,12 @@ function createSpekoAgentToolHandler(ctx = {}) {
     } catch (_error) {
       return res.status(503).json({ error: "speko_tool_call_lookup_failed" });
     }
-    if (!call || String(call.provider || "").toLowerCase() !== "speko" || isTerminalCall(call)) {
+    if (
+      !call ||
+      String(call.provider || "").toLowerCase() !== "speko" ||
+      isTerminalCall(call) ||
+      isCustomerOwnedCall(call)
+    ) {
       return res.status(403).json({ error: "speko_tool_session_not_authorized" });
     }
 

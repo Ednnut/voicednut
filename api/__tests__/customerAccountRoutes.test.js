@@ -1,0 +1,732 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const express = require("express");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const sqlite3 = require("sqlite3").verbose();
+const request = require("supertest");
+const Database = require("../db/db");
+const { createMiniAppSessionToken, verifyMiniAppSessionToken } = require("../services/miniappAuth");
+const { createCustomerAccountRouter } = require("../services/customerAccountRoutes");
+
+const CUSTOMER_SECRET = "customer-test-session-secret-which-is-not-an-admin-key";
+
+describe("customer account and tenant routes", function () {
+  this.timeout(15000);
+  let database;
+  let app;
+  let stagingCalls;
+  let customerProviderToolsAllowed;
+  let customerCallInitiator;
+  let sentCustomerEmails;
+
+  async function run(sql, values = []) {
+    return new Promise((resolve, reject) => {
+      database.db.run(sql, values, function onRun(error) {
+        if (error) reject(error);
+        else resolve({ changes: this.changes || 0, lastID: this.lastID || null });
+      });
+    });
+  }
+
+  async function register(email, organizationName = "Workspace") {
+    const { response, token } = await registerPending(email, organizationName);
+    const verified = await request(app).post("/api/customer/email/verify").send({ token });
+    assert.equal(verified.status, 200);
+    return verified.body;
+  }
+
+  async function registerPending(email, organizationName = "Workspace") {
+    const response = await request(app).post("/api/customer/register").send({
+      email,
+      display_name: email.split("@")[0],
+      organization_name: organizationName,
+      password: "correct horse battery staple 42",
+    });
+    assert.equal(response.status, 202);
+    const sent = [...sentCustomerEmails].reverse().find((entry) => entry.payload.to === email);
+    assert(sent, `expected a verification email for ${email}`);
+    assert.match(sent.payload.text, /\/#\/customer\/verify-email\?token=/);
+    const token = sent.payload.text.match(/[?&]token=([A-Za-z0-9_-]+)/)?.[1];
+    assert(token, "expected a verification token in the mocked email");
+    return { response, token };
+  }
+
+  function auth(token) {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  async function createAgent(token, name = "Staging agent") {
+    const response = await request(app).post("/api/customer/agents").set(auth(token)).send({
+      name,
+      system_prompt: "Answer the caller's question briefly and clearly.",
+      first_message: "Hello, this is a staging voice test.",
+    });
+    assert.equal(response.status, 201);
+    return response.body.agent;
+  }
+
+  function enableStagingCalls({ dailyLimit = 2, destinations = ["+15550001111"], toolsAllowed = true } = {}) {
+    stagingCalls.enabled = true;
+    stagingCalls.allowedNumbers = destinations;
+    stagingCalls.dailyLimit = dailyLimit;
+    stagingCalls.maxDurationSeconds = 90;
+    customerProviderToolsAllowed = toolsAllowed;
+  }
+
+  function acceptCustomerCall() {
+    customerCallInitiator = async ({ payload, ownership }) => {
+      const callId = `speko_${crypto.createHash("sha256").update(payload.idempotency_key).digest("hex").slice(0, 32)}`;
+      await database.createCall({
+        call_sid: callId,
+        phone_number: payload.number,
+        prompt: payload.prompt,
+        first_message: payload.first_message,
+        user_chat_id: null,
+        direction: "outbound",
+        status: "queued",
+        organization_id: ownership.organization_id,
+        customer_agent_id: ownership.customer_agent_id,
+      });
+      return { callId, callStatus: "initiated", provider: "speko", idempotentReplay: false };
+    };
+  }
+
+  beforeEach(async () => {
+    database = new Database();
+    database.dbPath = ":memory:";
+    await database.initialize();
+    stagingCalls = { enabled: false, allowedNumbers: [], dailyLimit: 0, maxDurationSeconds: 0 };
+    customerProviderToolsAllowed = false;
+    customerCallInitiator = async () => { throw new Error("test call initiator not configured"); };
+    sentCustomerEmails = [];
+    app = express();
+    app.use(express.json());
+    app.use("/api/customer", createCustomerAccountRouter({
+      getDb: () => database,
+      sessionSecret: CUSTOMER_SECRET,
+      publicUrl: "https://customer.example.test",
+      sendCustomerEmail: async (payload, options) => {
+        sentCustomerEmails.push({ payload, options });
+        return { message_id: `mock-email-${sentCustomerEmails.length}` };
+      },
+      registrationEnabled: true,
+      sessionTtlSeconds: 3600,
+      stagingCalls,
+      validateCustomerProviderToolset: async () => customerProviderToolsAllowed,
+      initiateCustomerCall: (...args) => customerCallInitiator(...args),
+    }));
+  });
+
+  afterEach(async () => {
+    await database?.close();
+    database = null;
+  });
+
+  it("requires email verification before issuing a customer session", async () => {
+    const pending = await registerPending("owner@example.test", "North Star");
+    assert.equal(pending.response.body.verification_required, true);
+    assert.equal("token" in pending.response.body, false);
+    const unverifiedLogin = await request(app).post("/api/customer/login").send({
+      email: "owner@example.test", password: "correct horse battery staple 42",
+    });
+    assert.equal(unverifiedLogin.status, 403);
+    assert.equal(unverifiedLogin.body.error, "customer_email_unverified");
+    const unverifiedIdentity = await new Promise((resolve, reject) => {
+      database.db.get(`SELECT u.id AS user_id, o.id AS organization_id
+        FROM customer_users u JOIN organizations o ON o.owner_user_id = u.id WHERE u.email = ?`,
+      ["owner@example.test"], (error, row) => error ? reject(error) : resolve(row));
+    });
+    const legacySession = createMiniAppSessionToken({
+      typ: "customer_session",
+      customer_user_id: unverifiedIdentity.user_id,
+      organization_id: unverifiedIdentity.organization_id,
+      session_version: 0,
+      jti: "legacy-unverified-session",
+    }, CUSTOMER_SECRET, { ttlSeconds: 3600 });
+    const unverifiedWorkspace = await request(app).get("/api/customer/me").set(auth(legacySession));
+    assert.equal(unverifiedWorkspace.status, 403);
+    assert.equal(unverifiedWorkspace.body.error, "customer_email_unverified");
+    const tokenHash = crypto.createHash("sha256").update(pending.token).digest("hex");
+    const storedToken = await new Promise((resolve, reject) => {
+      database.db.get("SELECT token_hash, purpose FROM customer_auth_tokens WHERE user_id = (SELECT id FROM customer_users WHERE email = ?)", ["owner@example.test"], (error, row) => error ? reject(error) : resolve(row));
+    });
+    assert.equal(storedToken.token_hash, tokenHash);
+    assert.equal(storedToken.purpose, "email_verification");
+
+    const verification = await request(app).post("/api/customer/email/verify").send({ token: pending.token });
+    assert.equal(verification.status, 200);
+    const result = verification.body;
+    assert.equal(verifyMiniAppSessionToken(result.token, CUSTOMER_SECRET).session_version, 1);
+    const oldSessionAfterVerify = await request(app).get("/api/customer/me").set(auth(legacySession));
+    assert.equal(oldSessionAfterVerify.status, 401);
+    assert.equal(result.user.email, "owner@example.test");
+    assert.equal(result.organization.role, "owner");
+    assert.equal(typeof result.organization.id, "string");
+    const stored = await new Promise((resolve, reject) => {
+      database.db.get("SELECT password_hash, password_salt FROM customer_users WHERE id = ?", [result.user.id], (error, row) => error ? reject(error) : resolve(row));
+    });
+    assert.notEqual(stored.password_hash, "correct horse battery staple 42");
+    assert.equal(stored.password_hash.length, 128);
+    assert.equal(stored.password_salt.length, 32);
+    const me = await request(app).get("/api/customer/me").set(auth(result.token));
+    assert.equal(me.status, 200);
+    assert.equal(me.body.organization.id, result.organization.id);
+    const replay = await request(app).post("/api/customer/email/verify").send({ token: pending.token });
+    assert.equal(replay.status, 400);
+  });
+
+  it("replaces pending verification tokens on resend and expires them safely", async () => {
+    const pending = await registerPending("resend@example.test");
+    const resend = await request(app).post("/api/customer/email/verification/resend").send({ email: "resend@example.test" });
+    assert.equal(resend.status, 202);
+    const next = [...sentCustomerEmails].reverse().find((entry) => entry.payload.to === "resend@example.test");
+    const nextToken = next.payload.text.match(/[?&]token=([A-Za-z0-9_-]+)/)?.[1];
+    assert(nextToken && nextToken !== pending.token);
+    const superseded = await request(app).post("/api/customer/email/verify").send({ token: pending.token });
+    assert.equal(superseded.status, 400);
+
+    await run("UPDATE customer_auth_tokens SET expires_at = 1 WHERE token_hash = ?", [crypto.createHash("sha256").update(nextToken).digest("hex")]);
+    const expired = await request(app).post("/api/customer/email/verify").send({ token: nextToken });
+    assert.equal(expired.status, 400);
+  });
+
+  it("sends generic reset responses, changes the password, and revokes existing sessions", async () => {
+    const account = await register("recovery@example.test");
+    const oldSession = account.token;
+    const unknown = await request(app).post("/api/customer/password/forgot").send({ email: "nobody@example.test" });
+    const known = await request(app).post("/api/customer/password/forgot").send({ email: "recovery@example.test" });
+    assert.equal(unknown.status, 202);
+    assert.equal(known.status, 202);
+    assert.equal(unknown.body.message, known.body.message);
+    const resetEmail = [...sentCustomerEmails].reverse().find((entry) => entry.payload.to === "recovery@example.test" && entry.payload.subject.includes("Reset"));
+    assert(resetEmail);
+    assert.match(resetEmail.payload.text, /\/#\/customer\/reset-password\?token=/);
+    const resetToken = resetEmail.payload.text.match(/[?&]token=([A-Za-z0-9_-]+)/)?.[1];
+    assert(resetToken);
+    const reset = await request(app).post("/api/customer/password/reset").send({
+      token: resetToken, password: "a different secure password 84",
+    });
+    assert.equal(reset.status, 200);
+    const revoked = await request(app).get("/api/customer/me").set(auth(oldSession));
+    assert.equal(revoked.status, 401);
+    const oldPassword = await request(app).post("/api/customer/login").send({
+      email: "recovery@example.test", password: "correct horse battery staple 42",
+    });
+    assert.equal(oldPassword.status, 401);
+    const newPassword = await request(app).post("/api/customer/login").send({
+      email: "recovery@example.test", password: "a different secure password 84",
+    });
+    assert.equal(newPassword.status, 200);
+  });
+
+  it("serializes concurrent registrations on the shared SQLite connection", async () => {
+    const [left, right] = await Promise.all([
+      register("parallel-a@example.test", "Parallel A"),
+      register("parallel-b@example.test", "Parallel B"),
+    ]);
+    assert.notEqual(left.organization.id, right.organization.id);
+    const count = await new Promise((resolve, reject) => {
+      database.db.get("SELECT COUNT(*) AS count FROM organization_memberships WHERE role = 'owner'", (error, row) => error ? reject(error) : resolve(row.count));
+    });
+    assert.equal(count, 2);
+  });
+
+  it("rejects invalid registration and credentials, and rate-independent duplicate email", async () => {
+    const invalid = await request(app).post("/api/customer/register").send({
+      email: "bad", display_name: "A", organization_name: "X", password: "short",
+    });
+    assert.equal(invalid.status, 400);
+    await register("duplicate@example.test");
+    const duplicate = await request(app).post("/api/customer/register").send({
+      email: "duplicate@example.test", display_name: "Again", organization_name: "Other",
+      password: "correct horse battery staple 42",
+    });
+    assert.equal(duplicate.status, 202);
+    const wrongPassword = await request(app).post("/api/customer/login").send({
+      email: "duplicate@example.test", password: "incorrect password",
+    });
+    assert.equal(wrongPassword.status, 401);
+    const missing = await request(app).get("/api/customer/me");
+    assert.equal(missing.status, 401);
+  });
+
+  it("runs the configured authentication rate limiter before login", async () => {
+    let attempts = 0;
+    const limitedApp = express();
+    limitedApp.use(express.json());
+    limitedApp.use("/api/customer", createCustomerAccountRouter({
+      getDb: () => database,
+      sessionSecret: CUSTOMER_SECRET,
+      registrationEnabled: true,
+      authLimiter: (_req, res, next) => {
+        attempts += 1;
+        if (attempts > 1) return res.status(429).json({ success: false, error: "rate_limited" });
+        return next();
+      },
+    }));
+    const invalidLogin = await request(limitedApp).post("/api/customer/login").send({
+      email: "limited@example.test", password: "incorrect password",
+    });
+    const limitedLogin = await request(limitedApp).post("/api/customer/login").send({
+      email: "limited@example.test", password: "incorrect password",
+    });
+    assert.equal(invalidLogin.status, 401);
+    assert.equal(limitedLogin.status, 429);
+  });
+
+  it("fails closed before creating an account when email delivery is not configured", async () => {
+    const unavailableApp = express();
+    unavailableApp.use(express.json());
+    unavailableApp.use("/api/customer", createCustomerAccountRouter({
+      getDb: () => database,
+      sessionSecret: CUSTOMER_SECRET,
+      registrationEnabled: true,
+    }));
+    const response = await request(unavailableApp).post("/api/customer/register").send({
+      email: "delivery-unavailable@example.test",
+      display_name: "No Mail",
+      organization_name: "No Mail Workspace",
+      password: "correct horse battery staple 42",
+    });
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error, "customer_email_unavailable");
+    const count = await new Promise((resolve, reject) => {
+      database.db.get("SELECT COUNT(*) AS count FROM customer_users WHERE email = ?", ["delivery-unavailable@example.test"], (error, row) => error ? reject(error) : resolve(row.count));
+    });
+    assert.equal(count, 0);
+  });
+
+  it("preserves legacy calls as unassigned during the additive schema migration", async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "voicednut-customer-migration-"));
+    const filePath = path.join(tempDirectory, "legacy.db");
+    const legacy = new sqlite3.Database(filePath);
+    await new Promise((resolve, reject) => legacy.serialize(() => {
+      legacy.run(`CREATE TABLE calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        call_sid TEXT UNIQUE NOT NULL,
+        phone_number TEXT NOT NULL,
+        prompt TEXT,
+        first_message TEXT,
+        user_chat_id TEXT,
+        status TEXT DEFAULT 'initiated',
+        twilio_status TEXT,
+        direction TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        started_at DATETIME,
+        ended_at DATETIME,
+        duration INTEGER,
+        call_summary TEXT,
+        ai_analysis TEXT,
+        business_context TEXT,
+        generated_functions TEXT,
+        answered_by TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        ring_duration INTEGER,
+        answer_delay INTEGER
+      )`, (createError) => {
+        if (createError) return reject(createError);
+        legacy.run("INSERT INTO calls (call_sid, phone_number, user_chat_id) VALUES (?, ?, ?)", ["legacy-call", "+15550000009", "telegram-operator"], (insertError) => insertError ? reject(insertError) : resolve());
+      });
+    }));
+    await new Promise((resolve, reject) => legacy.run(`CREATE TABLE customer_users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`, (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => legacy.run(`INSERT INTO customer_users
+      (id, email, display_name, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)`,
+    ["legacy-customer", "legacy@example.test", "Legacy customer", "a".repeat(128), "b".repeat(32)],
+    (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => legacy.close((error) => error ? reject(error) : resolve()));
+
+    const migrated = new Database();
+    migrated.dbPath = filePath;
+    try {
+      await migrated.initialize();
+      const row = await new Promise((resolve, reject) => migrated.db.get(
+        "SELECT call_sid, user_chat_id, organization_id, customer_agent_id FROM calls WHERE call_sid = ?",
+        ["legacy-call"],
+        (error, result) => error ? reject(error) : resolve(result),
+      ));
+      assert.equal(row.call_sid, "legacy-call");
+      assert.equal(row.user_chat_id, "telegram-operator");
+      assert.equal(row.organization_id, null);
+      assert.equal(row.customer_agent_id, null);
+      const legacyCustomer = await new Promise((resolve, reject) => migrated.db.get(
+        "SELECT email, email_verified_at, session_version FROM customer_users WHERE id = ?",
+        ["legacy-customer"],
+        (error, result) => error ? reject(error) : resolve(result),
+      ));
+      assert.equal(legacyCustomer.email, "legacy@example.test");
+      assert.equal(legacyCustomer.email_verified_at, null);
+      assert.equal(legacyCustomer.session_version, 0);
+
+      const fileApp = express();
+      fileApp.use(express.json());
+      const fileEmails = [];
+      fileApp.use("/api/customer", createCustomerAccountRouter({
+        getDb: () => migrated,
+        sessionSecret: CUSTOMER_SECRET,
+        publicUrl: "https://customer.example.test",
+        sendCustomerEmail: async (payload) => fileEmails.push(payload),
+        registrationEnabled: true,
+      }));
+      const account = await request(fileApp).post("/api/customer/register").send({
+        email: "file-db@example.test",
+        display_name: "File DB",
+        organization_name: "Migrated workspace",
+        password: "correct horse battery staple 42",
+      });
+      assert.equal(account.status, 202);
+      const token = fileEmails[0].text.match(/[?&]token=([A-Za-z0-9_-]+)/)?.[1];
+      const verified = await request(fileApp).post("/api/customer/email/verify").send({ token });
+      assert.equal(verified.status, 200);
+    } finally {
+      await migrated.close();
+      for (const suffix of ["", "-wal", "-shm"]) {
+        try { fs.unlinkSync(`${filePath}${suffix}`); } catch { /* file already removed */ }
+      }
+      try { fs.rmdirSync(tempDirectory); } catch { /* temp directory already removed */ }
+    }
+  });
+
+  it("rejects expired and revoked sessions and enforces account suspension", async () => {
+    const account = await register("sessions@example.test");
+    const expired = createMiniAppSessionToken({
+      typ: "customer_session",
+      customer_user_id: account.user.id,
+      organization_id: account.organization.id,
+      jti: "expired-session",
+    }, CUSTOMER_SECRET, { nowSeconds: Math.floor(Date.now() / 1000) - 120, ttlSeconds: 60 });
+    const expiredResponse = await request(app).get("/api/customer/me").set(auth(expired));
+    assert.equal(expiredResponse.status, 401);
+
+    const logout = await request(app).post("/api/customer/logout").set(auth(account.token));
+    assert.equal(logout.status, 200);
+    const revoked = await request(app).get("/api/customer/me").set(auth(account.token));
+    assert.equal(revoked.status, 401);
+
+    await run("UPDATE customer_users SET status = 'suspended' WHERE id = ?", [account.user.id]);
+    const suspendedLogin = await request(app).post("/api/customer/login").send({
+      email: "sessions@example.test", password: "correct horse battery staple 42",
+    });
+    assert.equal(suspendedLogin.status, 403);
+  });
+
+  it("supports owner and member roles with server-checked workspace membership", async () => {
+    const owner = await register("owner2@example.test", "Shared space");
+    const member = await register("member@example.test", "Personal space");
+    const add = await request(app).post("/api/customer/organization/members")
+      .set(auth(owner.token)).send({ email: member.user.email });
+    assert.equal(add.status, 201);
+    assert.equal(add.body.member.role, "member");
+
+    const memberLogin = await request(app).post("/api/customer/login").send({
+      email: member.user.email,
+      password: "correct horse battery staple 42",
+      organization_id: owner.organization.id,
+    });
+    assert.equal(memberLogin.status, 200);
+    assert.equal(memberLogin.body.organization.role, "member");
+    const members = await request(app).get("/api/customer/organization/members")
+      .set(auth(memberLogin.body.token));
+    assert.equal(members.status, 200);
+    const roles = members.body.members.map((entry) => entry.role);
+    assert(roles.includes("owner") && roles.includes("member"));
+
+    const deniedRename = await request(app).patch("/api/customer/organization")
+      .set(auth(memberLogin.body.token)).send({ name: "Forbidden rename" });
+    assert.equal(deniedRename.status, 403);
+    await run("UPDATE organization_memberships SET status = 'suspended' WHERE organization_id = ? AND user_id = ?", [owner.organization.id, member.user.id]);
+    const membershipRevoked = await request(app).get("/api/customer/organization/members")
+      .set(auth(memberLogin.body.token));
+    assert.equal(membershipRevoked.status, 403);
+  });
+
+  it("isolates agent reads and writes between two customer workspaces", async () => {
+    const first = await register("first@example.test", "First workspace");
+    const second = await register("second@example.test", "Second workspace");
+    const firstAgent = await request(app).post("/api/customer/agents").set(auth(first.token)).send({
+      name: "First agent", system_prompt: "Only for first workspace", first_message: "Hello first",
+    });
+    const secondAgent = await request(app).post("/api/customer/agents").set(auth(second.token)).send({
+      name: "Second agent", system_prompt: "Only for second workspace", first_message: "Hello second",
+    });
+    assert.equal(firstAgent.status, 201);
+    assert.equal(secondAgent.status, 201);
+    assert.notEqual(firstAgent.body.agent.id, secondAgent.body.agent.id);
+
+    const firstList = await request(app).get("/api/customer/agents").set(auth(first.token));
+    assert.deepEqual(firstList.body.agents.map((agent) => agent.id), [firstAgent.body.agent.id]);
+    const foreignRead = await request(app).get(`/api/customer/agents/${secondAgent.body.agent.id}`).set(auth(first.token));
+    assert.equal(foreignRead.status, 404);
+    const foreignWrite = await request(app).patch(`/api/customer/agents/${secondAgent.body.agent.id}`)
+      .set(auth(first.token)).send({ name: "Cross-tenant modification" });
+    assert.equal(foreignWrite.status, 404);
+    const foreignArchive = await request(app).delete(`/api/customer/agents/${secondAgent.body.agent.id}`).set(auth(first.token));
+    assert.equal(foreignArchive.status, 404);
+    const foreignWorkspaceSwitch = await request(app).post("/api/customer/workspace/switch")
+      .set(auth(first.token)).send({ organization_id: second.organization.id });
+    assert.equal(foreignWorkspaceSwitch.status, 403);
+    const secondAgentStillThere = await request(app).get(`/api/customer/agents/${secondAgent.body.agent.id}`).set(auth(second.token));
+    assert.equal(secondAgentStillThere.status, 200);
+  });
+
+  it("supports tenant-scoped agent edit and archive with bounded, allowlisted settings", async () => {
+    const account = await register("agent-crud@example.test", "Agent CRUD");
+    const agentResponse = await request(app).post("/api/customer/agents").set(auth(account.token)).send({
+      name: "Reception helper",
+      description: "Answers basic questions",
+      system_prompt: "Be concise and polite.",
+      first_message: "Hello, how can I help?",
+    });
+    assert.equal(agentResponse.status, 201);
+    const agentId = agentResponse.body.agent.id;
+
+    const update = await request(app).patch(`/api/customer/agents/${agentId}`).set(auth(account.token)).send({
+      name: "Updated reception helper",
+      description: "Updated description",
+      first_message: "Welcome back.",
+    });
+    assert.equal(update.status, 200);
+    assert.equal(update.body.agent.name, "Updated reception helper");
+    assert.equal(update.body.agent.description, "Updated description");
+    assert.equal(update.body.agent.system_prompt, "Be concise and polite.");
+    assert.equal(update.body.agent.first_message, "Welcome back.");
+
+    const unsupportedSettings = [
+      { provider: "speko" },
+      { language: "en" },
+      { voice: "aura-2-andromeda-en" },
+      { tools: ["customer_lookup"] },
+      { integration_secret: "do-not-store" },
+      { webhook_url: "http://127.0.0.1/admin" },
+      { status: "active" },
+    ];
+    for (const unsupported of unsupportedSettings) {
+      const rejected = await request(app).patch(`/api/customer/agents/${agentId}`)
+        .set(auth(account.token)).send(unsupported);
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.body.error, "agent_settings_unsupported");
+    }
+
+    const oversizedUtf8 = await request(app).patch(`/api/customer/agents/${agentId}`)
+      .set(auth(account.token)).send({ system_prompt: "🙂".repeat(4096) });
+    assert.equal(oversizedUtf8.status, 400);
+    assert.equal(oversizedUtf8.body.error, "agent_configuration_too_large");
+
+    const badTypes = await request(app).patch(`/api/customer/agents/${agentId}`)
+      .set(auth(account.token)).send({ first_message: 42 });
+    assert.equal(badTypes.status, 400);
+    assert.equal(badTypes.body.error, "validation_error");
+
+    const persistedAfterReject = await request(app).get(`/api/customer/agents/${agentId}`).set(auth(account.token));
+    assert.equal(persistedAfterReject.status, 200);
+    assert.equal(persistedAfterReject.body.agent.first_message, "Welcome back.");
+
+    const archive = await request(app).delete(`/api/customer/agents/${agentId}`).set(auth(account.token));
+    assert.equal(archive.status, 200);
+    assert.equal(archive.body.archived, true);
+    const archivedRead = await request(app).get(`/api/customer/agents/${agentId}`).set(auth(account.token));
+    assert.equal(archivedRead.status, 404);
+    const list = await request(app).get("/api/customer/agents").set(auth(account.token));
+    assert.equal(list.body.agents.length, 0);
+  });
+
+  it("isolates call, transcript, recording metadata, and usage by organization", async () => {
+    const first = await register("calls-first@example.test", "Call workspace A");
+    const second = await register("calls-second@example.test", "Call workspace B");
+    await run(`INSERT INTO calls (call_sid, phone_number, status, organization_id, call_summary, duration)
+      VALUES (?, ?, ?, ?, ?, ?)`, ["call-a", "+15550000001", "completed", first.organization.id, "Summary A", 30]);
+    await run(`INSERT INTO calls (call_sid, phone_number, status, organization_id, call_summary, duration)
+      VALUES (?, ?, ?, ?, ?, ?)`, ["call-b", "+15550000002", "completed", second.organization.id, "Summary B", 90]);
+    await run(`INSERT INTO call_transcripts (call_sid, speaker, message) VALUES (?, ?, ?)`, ["call-a", "user", "A says hello"]);
+    await run(`INSERT INTO call_transcripts (call_sid, speaker, message) VALUES (?, ?, ?)`, ["call-b", "user", "B says private words"]);
+    await run(`INSERT INTO call_states (call_sid, state, data) VALUES (?, ?, ?)`, [
+      "call-b", "speko_call_recording", JSON.stringify({ status: "ready", recording_url_available: true, duration_ms: 90000 }),
+    ]);
+
+    const firstCalls = await request(app).get("/api/customer/calls").set(auth(first.token));
+    assert.equal(firstCalls.status, 200);
+    assert.deepEqual(firstCalls.body.calls.map((call) => call.call_sid), ["call-a"]);
+    const foreignCall = await request(app).get("/api/customer/calls/call-b").set(auth(first.token));
+    assert.equal(foreignCall.status, 404);
+    const foreignTranscript = await request(app).get("/api/customer/calls/call-b/transcript").set(auth(first.token));
+    assert.equal(foreignTranscript.status, 404);
+    const foreignRecording = await request(app).get("/api/customer/calls/call-b/recording").set(auth(first.token));
+    assert.equal(foreignRecording.status, 404);
+    const firstUsage = await request(app).get("/api/customer/usage").set(auth(first.token));
+    assert.deepEqual(firstUsage.body.usage, { total_calls: 1, completed_calls: 1, total_duration_seconds: 30 });
+    const secondCall = await request(app).get("/api/customer/calls/call-b/transcript").set(auth(second.token));
+    assert.equal(secondCall.status, 200);
+    assert.equal(secondCall.body.transcript[0].message, "B says private words");
+    const recording = await request(app).get("/api/customer/calls/call-b/recording").set(auth(second.token));
+    assert.equal(recording.status, 200);
+    assert.equal(recording.body.recording.available, true);
+    assert(!JSON.stringify(recording.body).includes("recording_url"));
+  });
+
+  it("keeps staging calls disabled unless an owner has an explicitly enabled staging route", async () => {
+    const account = await register("staging-disabled@example.test");
+    const agent = await createAgent(account.token);
+    const profile = await request(app).get("/api/customer/me").set(auth(account.token));
+    assert.equal(profile.body.features.staging_test_calls_available, false);
+    const response = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(account.token))
+      .set("Idempotency-Key", "staging-test-disabled-1")
+      .send({ number: "+15550001111" });
+    assert.equal(response.status, 404);
+    assert.equal(response.body.error, "customer_staging_calls_unavailable");
+  });
+
+  it("fails closed on provider tools, destinations, extra payload, and cross-tenant agents", async () => {
+    enableStagingCalls({ destinations: ["+15550001111"], toolsAllowed: false });
+    const owner = await register("staging-owner@example.test");
+    const other = await register("staging-other@example.test");
+    const agent = await createAgent(owner.token);
+
+    const toolDenied = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(owner.token)).set("Idempotency-Key", "staging-tools-denied-1")
+      .send({ number: "+15550001111" });
+    assert.equal(toolDenied.status, 503);
+    assert.equal(toolDenied.body.error, "customer_call_tools_not_authorized");
+
+    customerProviderToolsAllowed = true;
+    const wrongNumber = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(owner.token)).set("Idempotency-Key", "staging-wrong-number-1")
+      .send({ number: "+15550009999" });
+    assert.equal(wrongNumber.status, 400);
+    const injectedSettings = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(owner.token)).set("Idempotency-Key", "staging-extra-settings-1")
+      .send({ number: "+15550001111", preferred_provider: "twilio", prompt: "override" });
+    assert.equal(injectedSettings.status, 400);
+    const crossTenantAgent = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(other.token)).set("Idempotency-Key", "staging-foreign-agent-1")
+      .send({ number: "+15550001111" });
+    assert.equal(crossTenantAgent.status, 404);
+    assert.equal(crossTenantAgent.body.error, "customer_agent_not_found");
+  });
+
+  it("reserves an owner-scoped staging call, replays idempotently, rejects payload reuse, and enforces the daily cap", async () => {
+    enableStagingCalls({ dailyLimit: 1, destinations: ["+15550001111", "+15550002222"] });
+    acceptCustomerCall();
+    let initiationCount = 0;
+    const baseInitiator = customerCallInitiator;
+    customerCallInitiator = async (requestData) => {
+      initiationCount += 1;
+      return baseInitiator(requestData);
+    };
+    const owner = await register("staging-metered@example.test");
+    const agent = await createAgent(owner.token);
+    const endpoint = `/api/customer/agents/${agent.id}/test-call`;
+    const key = "staging-test-request-0001";
+    const first = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", key).send({ number: "+15550001111" });
+    assert.equal(first.status, 201);
+    assert.equal(first.body.call.provider, "speko");
+    assert.match(first.body.call.call_sid, /^speko_[a-f0-9]{32}$/);
+    assert.equal(initiationCount, 1);
+
+    const savedCall = await new Promise((resolve, reject) => {
+      database.db.get("SELECT organization_id, customer_agent_id, status FROM calls WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
+    });
+    assert.equal(savedCall.organization_id, owner.organization.id);
+    assert.equal(savedCall.customer_agent_id, agent.id);
+    const savedUsage = await new Promise((resolve, reject) => {
+      database.db.get("SELECT status FROM customer_call_usage WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
+    });
+    assert.equal(savedUsage.status, "submitted");
+    await database.updateCallStatus(first.body.call.call_sid, "completed", {
+      duration: 37,
+      call_summary: "Mocked lifecycle persistence only",
+    });
+    const completedUsage = await new Promise((resolve, reject) => {
+      database.db.get("SELECT status, duration_seconds FROM customer_call_usage WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
+    });
+    assert.deepEqual(completedUsage, { status: "completed", duration_seconds: 37 });
+
+    const replay = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", key).send({ number: "+15550001111" });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.replayed, true);
+    assert.equal(initiationCount, 1);
+
+    const conflictingReplay = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", key).send({ number: "+15550002222" });
+    assert.equal(conflictingReplay.status, 409);
+    assert.equal(conflictingReplay.body.error, "idempotency_conflict");
+
+    const capped = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", "staging-test-request-0002").send({ number: "+15550001111" });
+    assert.equal(capped.status, 429);
+    assert.equal(capped.body.error, "customer_staging_daily_limit_reached");
+    assert.equal(initiationCount, 1);
+  });
+
+  it("requires workspace ownership for customer staging calls and preserves retry keys for uncertain provider outcomes", async () => {
+    enableStagingCalls();
+    const owner = await register("staging-member-owner@example.test");
+    const member = await register("staging-member@example.test");
+    const agent = await createAgent(owner.token);
+    await run(`INSERT INTO organization_memberships (organization_id, user_id, role)
+      VALUES (?, ?, 'member')`, [owner.organization.id, member.user.id]);
+    const memberSession = await request(app).post("/api/customer/login").send({
+      email: "staging-member@example.test",
+      password: "correct horse battery staple 42",
+      organization_id: owner.organization.id,
+    });
+    assert.equal(memberSession.status, 200);
+    const memberAttempt = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(memberSession.body.token)).set("Idempotency-Key", "staging-member-attempt-1")
+      .send({ number: "+15550001111" });
+    assert.equal(memberAttempt.status, 403);
+    assert.equal(memberAttempt.body.error, "customer_owner_required");
+
+    const key = "staging-uncertain-retry-0001";
+    customerCallInitiator = async () => {
+      const error = new Error("provider response unavailable");
+      error.code = "speko_outcome_unknown";
+      error.uncertain = true;
+      throw error;
+    };
+    const firstAttempt = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(owner.token)).set("Idempotency-Key", key).send({ number: "+15550001111" });
+    assert.equal(firstAttempt.status, 503);
+    assert.equal(firstAttempt.body.error, "customer_call_outcome_unknown");
+    const retryUsage = await new Promise((resolve, reject) => {
+      database.db.get("SELECT status FROM customer_call_usage WHERE organization_id = ?", [owner.organization.id], (error, row) => error ? reject(error) : resolve(row));
+    });
+    assert.equal(retryUsage.status, "uncertain");
+
+    acceptCustomerCall();
+    const retry = await request(app).post(`/api/customer/agents/${agent.id}/test-call`)
+      .set(auth(owner.token)).set("Idempotency-Key", key).send({ number: "+15550001111" });
+    assert.equal(retry.status, 201);
+    assert.equal(retry.body.call.provider, "speko");
+  });
+
+  it("does not accept a customer token as a Telegram operator session", async () => {
+    const account = await register("separation@example.test", "Separated workspace");
+    assert.throws(() => verifyMiniAppSessionToken(account.token, "a-different-operator-session-key"));
+
+    const { app: operatorApp, __testables } = require("../app");
+    assert.equal(__testables.shouldBypassHmac({ path: "/api/customer/register", method: "POST" }), true);
+    assert.equal(__testables.shouldBypassHmac({ path: "/api/customer", method: "GET" }), true);
+    assert.equal(__testables.shouldBypassHmac({ path: "/api/customerized", method: "GET" }), false);
+    const miniAppResponse = await request(operatorApp).get("/miniapp/bootstrap").set(auth(account.token));
+    assert.notEqual(miniAppResponse.status, 200);
+    const adminResponse = await request(operatorApp).get("/admin/provider")
+      .set("x-admin-token", account.token);
+    assert.notEqual(adminResponse.status, 200);
+  });
+});

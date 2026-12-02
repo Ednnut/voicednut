@@ -78,4 +78,30 @@ describe("provider-neutral function execution service", () => {
       { code: "tool_budget_exceeded", status: 429 },
     );
   });
+
+  it("runs persisted-call authorization before invoking a tool handler", async () => {
+    const handlerCalls = [];
+    const service = new FunctionExecutionService({
+      provider: "twilio",
+      tools,
+      authorizeExecution: async ({ callSid, name }) => {
+        handlerCalls.push(`authorize:${callSid}:${name}`);
+        const error = new Error("customer_call_tools_disabled");
+        error.code = "customer_call_tools_disabled";
+        error.status = 403;
+        throw error;
+      },
+    });
+
+    await assert.rejects(
+      service.execute({
+        name: "kb_search",
+        args: { query: "returns" },
+        callSid: "customer-call",
+        handler: async () => handlerCalls.push("execute"),
+      }),
+      { code: "customer_call_tools_disabled", status: 403 },
+    );
+    assert.deepEqual(handlerCalls, ["authorize:customer-call:kb_search"]);
+  });
 });

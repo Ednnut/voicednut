@@ -131,8 +131,8 @@ jobs:
               fi
             done
 
-            DEPLOY_ROOT=/home/ubuntu/voxly
-            REPO_URL=https://github.com/crampd/voicednut.git
+            DEPLOY_ROOT=/home/ubuntu/voicednut
+            REPO_URL=https://github.com/Ednnut/voicednut.git
             LOG_ROOT="$DEPLOY_ROOT/logs"
             RELEASE_ROOT="$DEPLOY_ROOT/releases/${{ github.sha }}-${{ github.run_id }}"
             PREVIOUS_RELEASE="$(readlink -f "$DEPLOY_ROOT/current" 2>/dev/null || true)"

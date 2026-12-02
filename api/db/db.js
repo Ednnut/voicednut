@@ -208,6 +208,86 @@ class EnhancedDatabase {
 
     async createEnhancedTables() {
         const tables = [
+            // Customer identities and tenant ownership. Legacy/operator records remain unassigned.
+            `CREATE TABLE IF NOT EXISTS customer_users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+                email_verified_at DATETIME,
+                session_version INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_auth_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                purpose TEXT NOT NULL CHECK(purpose IN ('email_verification', 'password_reset')),
+                expires_at INTEGER NOT NULL,
+                consumed_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(user_id) REFERENCES customer_users(id) ON DELETE CASCADE
+            )`,
+            `CREATE TABLE IF NOT EXISTS organizations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+                owner_user_id TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(owner_user_id) REFERENCES customer_users(id)
+            )`,
+            `CREATE TABLE IF NOT EXISTS organization_memberships (
+                organization_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('owner', 'member')),
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(organization_id, user_id),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES customer_users(id) ON DELETE CASCADE
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_session_revocations (
+                jti TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL,
+                revoked_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_agents (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                system_prompt TEXT NOT NULL,
+                first_message TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'active', 'archived')),
+                created_by TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id)
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_call_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                organization_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                customer_agent_id TEXT NOT NULL,
+                idempotency_key_hash TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                call_sid TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL DEFAULT 'speko',
+                status TEXT NOT NULL DEFAULT 'reserved'
+                    CHECK(status IN ('reserved', 'submitted', 'uncertain', 'failed', 'completed')),
+                duration_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(organization_id, idempotency_key_hash),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES customer_users(id),
+                FOREIGN KEY(customer_agent_id) REFERENCES customer_agents(id)
+            )`,
+
             // Enhanced calls table with comprehensive tracking
             `CREATE TABLE IF NOT EXISTS calls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -866,7 +946,12 @@ class EnhancedDatabase {
             });
         }
 
-        await this.ensureCallColumns(['digit_summary', 'digit_count', 'last_otp', 'last_otp_masked', 'direction']);
+        await this.ensureCustomerUserColumns();
+
+        await this.ensureCallColumns([
+            'digit_summary', 'digit_count', 'last_otp', 'last_otp_masked', 'direction',
+            'organization_id', 'customer_agent_id',
+        ]);
         await this.ensureTemplateColumns([
             'version',
             'objective_tags',
@@ -917,6 +1002,12 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_calls_twilio_status ON calls(twilio_status)',
             'CREATE INDEX IF NOT EXISTS idx_calls_direction ON calls(direction)',
             'CREATE INDEX IF NOT EXISTS idx_calls_phone_number ON calls(phone_number)',
+            'CREATE INDEX IF NOT EXISTS idx_calls_organization_created ON calls(organization_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_call_usage_org_created ON customer_call_usage(organization_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agents_organization ON customer_agents(organization_id, status, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_organization_memberships_user ON organization_memberships(user_id, status)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_session_revocations_expiry ON customer_session_revocations(expires_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_auth_tokens_user_purpose ON customer_auth_tokens(user_id, purpose, expires_at)',
             
             // Transcript indexes for both table names
             'CREATE INDEX IF NOT EXISTS idx_transcripts_call_sid ON call_transcripts(call_sid)',
@@ -1128,7 +1219,34 @@ class EnhancedDatabase {
                 await addColumn('last_otp_masked', 'TEXT');
             } else if (column === 'direction') {
                 await addColumn('direction', 'TEXT');
+            } else if (column === 'organization_id') {
+                await addColumn('organization_id', 'TEXT');
+            } else if (column === 'customer_agent_id') {
+                await addColumn('customer_agent_id', 'TEXT');
             }
+        }
+    }
+
+    async ensureCustomerUserColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(customer_users)', (error, rows) => {
+                if (error) reject(error);
+                else resolve(rows || []);
+            });
+        });
+        const names = new Set(existing.map((row) => row.name));
+        const additions = [
+            ['email_verified_at', 'DATETIME'],
+            ['session_version', 'INTEGER NOT NULL DEFAULT 0'],
+        ];
+        for (const [name, definition] of additions) {
+            if (names.has(name)) continue;
+            await new Promise((resolve, reject) => {
+                this.db.run(`ALTER TABLE customer_users ADD COLUMN ${name} ${definition}`, (error) => {
+                    if (error && !String(error.message || '').includes('duplicate')) reject(error);
+                    else resolve();
+                });
+            });
         }
     }
 
@@ -1221,16 +1339,20 @@ class EnhancedDatabase {
             user_chat_id, 
             business_context = null,
             generated_functions = null,
-            direction = null
+            direction = null,
+            status = 'initiated',
+            organization_id = null,
+            customer_agent_id = null,
         } = callData;
         
         return new Promise((resolve, reject) => {
             const stmt = this.db.prepare(`
                 INSERT INTO calls (
                     call_sid, phone_number, prompt, first_message, 
-                    user_chat_id, status, business_context, generated_functions, direction
+                    user_chat_id, status, business_context, generated_functions, direction,
+                    organization_id, customer_agent_id
                 )
-                VALUES (?, ?, ?, ?, ?, 'initiated', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
             
             stmt.run([
@@ -1239,9 +1361,12 @@ class EnhancedDatabase {
                 prompt, 
                 first_message, 
                 user_chat_id, 
+                status,
                 business_context,
                 generated_functions,
-                direction
+                direction,
+                organization_id,
+                customer_agent_id,
             ], function(err) {
                 if (err) {
                     reject(err);
@@ -1250,6 +1375,129 @@ class EnhancedDatabase {
                 }
             });
             stmt.finalize();
+        });
+    }
+
+    async reserveCustomerCallUsage(payload = {}) {
+        const organizationId = String(payload.organization_id || '').trim();
+        const userId = String(payload.user_id || '').trim();
+        const customerAgentId = String(payload.customer_agent_id || '').trim();
+        const idempotencyKeyHash = String(payload.idempotency_key_hash || '').trim();
+        const requestHash = String(payload.request_hash || '').trim();
+        const callSid = String(payload.call_sid || '').trim();
+        const dailyLimit = Number(payload.daily_limit);
+        if (
+            !organizationId || !userId || !customerAgentId ||
+            !/^[a-f0-9]{64}$/i.test(idempotencyKeyHash) ||
+            !/^[a-f0-9]{64}$/i.test(requestHash) ||
+            !/^speko_[a-f0-9]{32}$/i.test(callSid) ||
+            !Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 20
+        ) {
+            throw new Error('customer_call_usage_reservation_invalid');
+        }
+
+        const database = this;
+        return new Promise((resolve, reject) => {
+            const sql = `
+                INSERT OR IGNORE INTO customer_call_usage (
+                    organization_id, user_id, customer_agent_id,
+                    idempotency_key_hash, request_hash, call_sid, provider, status
+                )
+                SELECT ?, ?, ?, ?, ?, ?, 'speko', 'reserved'
+                WHERE (
+                    SELECT COUNT(*) FROM customer_call_usage
+                    WHERE organization_id = ?
+                      AND created_at >= datetime('now', 'start of day')
+                ) < ?
+            `;
+            this.db.run(sql, [
+                organizationId,
+                userId,
+                customerAgentId,
+                idempotencyKeyHash,
+                requestHash,
+                callSid,
+                organizationId,
+                dailyLimit,
+            ], function onReservation(insertError) {
+                if (insertError) return reject(insertError);
+                const reserved = (this.changes || 0) > 0;
+                database.db.get(`
+                    SELECT * FROM customer_call_usage
+                    WHERE organization_id = ? AND idempotency_key_hash = ?
+                    LIMIT 1
+                `, [organizationId, idempotencyKeyHash], (lookupError, row) => {
+                    if (lookupError) return reject(lookupError);
+                    resolve({
+                        reserved,
+                        row: row || null,
+                        limitReached: !row,
+                    });
+                });
+            });
+        });
+    }
+
+    async getCustomerCallUsage(organizationId, idempotencyKeyHash) {
+        const normalizedOrganizationId = String(organizationId || '').trim();
+        const normalizedKeyHash = String(idempotencyKeyHash || '').trim();
+        if (!normalizedOrganizationId || !/^[a-f0-9]{64}$/i.test(normalizedKeyHash)) return null;
+        return new Promise((resolve, reject) => {
+            this.db.get(`
+                SELECT * FROM customer_call_usage
+                WHERE organization_id = ? AND idempotency_key_hash = ?
+                LIMIT 1
+            `, [normalizedOrganizationId, normalizedKeyHash], (error, row) => {
+                if (error) reject(error);
+                else resolve(row || null);
+            });
+        });
+    }
+
+    async updateCustomerCallUsageStatus(organizationId, idempotencyKeyHash, status) {
+        const normalizedOrganizationId = String(organizationId || '').trim();
+        const normalizedKeyHash = String(idempotencyKeyHash || '').trim();
+        const allowedStatuses = new Set(['reserved', 'submitted', 'uncertain', 'failed', 'completed']);
+        const normalizedStatus = String(status || '').trim().toLowerCase();
+        if (!normalizedOrganizationId || !/^[a-f0-9]{64}$/i.test(normalizedKeyHash) || !allowedStatuses.has(normalizedStatus)) {
+            throw new Error('customer_call_usage_update_invalid');
+        }
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                UPDATE customer_call_usage
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE organization_id = ? AND idempotency_key_hash = ?
+            `, [normalizedStatus, normalizedOrganizationId, normalizedKeyHash], function(error) {
+                if (error) reject(error);
+                else resolve(this.changes || 0);
+            });
+        });
+    }
+
+    async updateCustomerCallUsageForCall(callSid, callStatus, durationSeconds = null) {
+        const normalizedCallSid = String(callSid || '').trim();
+        const normalizedStatus = String(callStatus || '').trim().toLowerCase().replace(/_/g, '-');
+        if (!normalizedCallSid) return 0;
+        const usageStatus = normalizedStatus === 'completed'
+            ? 'completed'
+            : ['failed', 'busy', 'no-answer', 'voicemail', 'canceled', 'cancelled'].includes(normalizedStatus)
+                ? 'failed'
+                : null;
+        const duration = durationSeconds !== null && durationSeconds !== undefined && durationSeconds !== '' && Number.isFinite(Number(durationSeconds))
+            ? Math.max(0, Math.min(86400, Math.floor(Number(durationSeconds))))
+            : null;
+        if (!usageStatus && duration === null) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                UPDATE customer_call_usage
+                SET status = COALESCE(?, status),
+                    duration_seconds = COALESCE(?, duration_seconds),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE call_sid = ?
+            `, [usageStatus, duration, normalizedCallSid], function(error) {
+                if (error) return reject(error);
+                resolve(this.changes || 0);
+            });
         });
     }
 
@@ -1326,6 +1574,7 @@ class EnhancedDatabase {
 
     // Enhanced status update with comprehensive tracking
     async updateCallStatus(call_sid, status, additionalData = {}) {
+        const database = this;
         return new Promise((resolve, reject) => {
             const normalizedStatus = normalizeCallStatusForDb(status);
             const nextStatusRank = getCallStatusRank(normalizedStatus);
@@ -1413,7 +1662,12 @@ class EnhancedDatabase {
                 if (err) {
                     reject(err);
                 } else {
-                    resolve(this.changes);
+                    const changes = this.changes;
+                    database.updateCustomerCallUsageForCall(
+                        call_sid,
+                        normalizedStatus,
+                        additionalData.duration,
+                    ).then(() => resolve(changes)).catch(reject);
                 }
             });
         });

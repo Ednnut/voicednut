@@ -641,6 +641,45 @@ try {
 ```
 
 
+## Customer accounts and tenant-scoped workspace API
+
+Customer authentication is separate from the Telegram Mini App and admin-token flows. Customer passwords are stored as salted Node.js `scrypt` hashes. Customer sessions reuse the repository's signed-session implementation with a dedicated `CUSTOMER_SESSION_SECRET`; each authenticated request reloads the active account, organization, and membership from SQLite. Session logout revokes the session ID in the database.
+
+Customer routes use `Authorization: Bearer <customer-session>` and live under `/api/customer`:
+
+| Method and path | Access | Purpose |
+|---|---|---|
+| `POST /api/customer/register` | Public, rate limited; disabled unless configured | Create an account and its owner workspace atomically |
+| `POST /api/customer/login` | Public, rate limited | Authenticate and select an active workspace |
+| `POST /api/customer/email/verification/resend` | Public, rate limited | Queue a generic response; sends only for an active unverified account |
+| `POST /api/customer/email/verify` | Public, rate limited | Consume a one-time verification token and establish the first session |
+| `POST /api/customer/password/forgot` | Public, rate limited | Queue a generic password-reset response for a verified active account |
+| `POST /api/customer/password/reset` | Public, rate limited | Consume a one-time reset token and revoke existing sessions |
+| `POST /api/customer/logout` | Customer session | Revoke the current session |
+| `GET`, `PATCH /api/customer/me` | Customer session | Read or update the account display name |
+| `GET`, `PATCH /api/customer/organization` | Member read; owner update | Read or rename the current workspace |
+| `GET /api/customer/organization/members` | Customer session | List current workspace members |
+| `POST /api/customer/organization/members` | Owner | Add an already registered account as a member |
+| `POST /api/customer/workspace/switch` | Customer session | Issue a session for another workspace the user belongs to |
+| `GET`, `POST /api/customer/agents` | Customer session | List or create tenant-owned agent configurations |
+| `GET`, `PATCH`, `DELETE /api/customer/agents/:agentId` | Customer session | Read, update, or soft-archive an agent within the current workspace |
+| `POST /api/customer/agents/:agentId/test-call` | Owner; staging gate only | Start or reconcile an allowlisted staging Speko test call |
+| `GET /api/customer/calls` | Customer session | List calls explicitly assigned to the current workspace |
+| `GET /api/customer/calls/:callSid` | Customer session | Read one workspace-owned call |
+| `GET /api/customer/calls/:callSid/transcript` | Customer session | Read transcript turns through the owned call row |
+| `GET /api/customer/calls/:callSid/recording` | Customer session | Read allowlisted recording metadata; never returns a media URL |
+| `GET /api/customer/usage` | Customer session | Read aggregate counts from workspace-owned call rows and unlinked reservations |
+
+Use `cd api && npx mocha __tests__/customerAccountRoutes.test.js` for the focused API tests. The test fixture uses an in-memory SQLite database and does not contact a voice provider.
+
+Customer agent configuration accepts only `name` (2–80 characters), optional `description` (up to 500), `system_prompt` (1–12,000), and `first_message` (1–1,000); the combined persisted fields are limited to 16 KiB UTF-8. Unknown fields are rejected. Customer requests cannot set provider, language, voice, activation status, tools, integrations, credentials, webhook targets, or URLs. The staging test-call endpoint uses only a saved prompt and first message; it does not enable general customer calling or customer tools.
+
+Registration creates the user, organization, owner membership, and hashed verification token in one SQLite transaction. It returns `202` without a session; email verification is required before login. Verification and reset tokens are one-time, expire after 30 minutes, and are stored as hashes. Verification and password reset increment a session version to invalidate previously issued sessions. Existing customer rows migrated without `email_verified_at` must verify before their next login; the migration leaves them unverified rather than asserting ownership of a legacy email address.
+
+Customer registration is closed by default. For a deliberately enabled environment, set `CUSTOMER_SESSION_SECRET` to a unique random value of at least 32 characters (for example, generate it with `openssl rand -hex 32`), set `CUSTOMER_PUBLIC_URL` to the HTTPS customer Mini App origin/base path, configure the existing EmailService provider and verified `EMAIL_DEFAULT_FROM`, then set `CUSTOMER_REGISTRATION_ENABLED=true`. Optional controls are `CUSTOMER_SESSION_TTL_SECONDS` (default `3600`), `CUSTOMER_AUTH_RATE_LIMIT_WINDOW_MS` (default `900000`), and `CUSTOMER_AUTH_RATE_LIMIT_MAX` (default `10`). These endpoints use the durable SQLite-backed authentication IP limiter; it is shared only among API workers using the same SQLite file. Never reuse API HMAC, Telegram Mini App, or admin credentials as the customer-session secret. Route tests mock the existing email queue; external delivery has not been verified.
+
+These routes do not grant access to `/admin/*`, Telegram `/miniapp/*`, operator call scripts, or provider configuration. General customer outbound calls and customer-managed provider integrations are not exposed. The narrow test-call route is disabled by default and only enables in `NODE_ENV=staging` with `CUSTOMER_STAGING_CALLS_ENABLED=true`, exact `CUSTOMER_STAGING_CALL_ALLOWED_NUMBERS`, `CUSTOMER_STAGING_CALL_DAILY_LIMIT` from 1–20, `CALL_PROVIDER=speko`, Speko API/agent/webhook credentials, a finite positive global monthly spend limit, and `SPEKO_MAX_DURATION_SECONDS` <=300. Its body accepts only `{ "number": "<allowlisted E.164>" }` and it requires `Idempotency-Key`; prompts and workspace ownership come from the authenticated workspace/database. The provider tools preflight fails closed and customer-owned calls are always denied by the Speko tool callback. The monthly spend check is provider-global and best-effort, not per-organization cost attribution or hard plan enforcement. Existing calls remain unassigned during migration and are invisible to customers until a trusted workflow explicitly stores their `organization_id`; do not copy `user_chat_id` or other legacy identifiers into tenant ownership automatically. See [`docs/customer-accounts.md`](../docs/customer-accounts.md) for rollout and limitations.
+
 ## Testing with Jest
 Repeatedly calling the app can be a time consuming way to test your tool function calls. This project contains example unit tests that can help you test your functions without relying on the GPT to call them.
 

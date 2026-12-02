@@ -24,6 +24,8 @@ const { createTwilioGatherHandler } = require("./routes/gather");
 const { registerCallRoutes } = require("./services/callRoutes");
 const { registerStatusRoutes } = require("./services/statusRoutes");
 const { registerWebhookRoutes } = require("./services/webhookRoutes");
+const { createCustomerAccountRouter } = require("./services/customerAccountRoutes");
+const { createDatabaseRateLimiter } = require("./services/databaseRateLimit");
 const { buildCallJobDlqDiagnostic } = require("./services/callJobDiagnostics");
 const { buildSpekoReleaseReadiness } = require("./services/spekoReleaseReadiness");
 const { buildSpekoInboundReadiness } = require("./services/spekoInboundReadiness");
@@ -48,6 +50,11 @@ const {
   FunctionExecutionService,
   getProviderFunctionManifest,
 } = require("./functions/FunctionExecutionService");
+const {
+  createPersistedCallToolAuthorizer,
+  createDenyAllFunctionSystem,
+  isCustomerOwnedCall,
+} = require("./functions/callToolAuthorization");
 const {
   PROFILE_TYPES,
   PROFILE_FLOW_TYPES,
@@ -3954,6 +3961,13 @@ async function refreshInboundDefaultScript(force = false) {
 function ensureCallSetup(callSid, payload = {}, options = {}) {
   let callConfig = callConfigurations.get(callSid);
   let functionSystem = callFunctionSystems.get(callSid);
+  if (isCustomerOwnedCall(callConfig)) {
+    functionSystem = createDenyAllFunctionSystem(functionSystem);
+    callConfig.customer_owned_call = true;
+    callConfig.function_count = 0;
+    callConfigurations.set(callSid, callConfig);
+    callFunctionSystems.set(callSid, functionSystem);
+  }
   if (callConfig && functionSystem) {
     return { callConfig, functionSystem, created: false };
   }
@@ -3970,6 +3984,12 @@ function ensureCallSetup(callSid, payload = {}, options = {}) {
       promptValue,
       firstValue,
     );
+  }
+
+  if (isCustomerOwnedCall(callConfig)) {
+    functionSystem = createDenyAllFunctionSystem(functionSystem);
+    callConfig.customer_owned_call = true;
+    callConfig.function_count = 0;
   }
 
   callConfigurations.set(callSid, callConfig);
@@ -4151,15 +4171,18 @@ async function hydrateCallConfigFromDb(callSid) {
   const resolvedPurpose =
     String(state?.purpose || "").trim() ||
     getProfilePurpose(conversationProfile);
-  const functionSystem = functionEngine.generateAdaptiveFunctionSystem(
-    prompt,
-    firstMessage,
-  );
+  const customerOwned = isCustomerOwnedCall(call);
+  const functionSystem = customerOwned
+    ? createDenyAllFunctionSystem({ context: parsedContext || {} })
+    : functionEngine.generateAdaptiveFunctionSystem(prompt, firstMessage);
   const createdAt = call.created_at || new Date().toISOString();
   const callConfig = {
     prompt,
     first_message: firstMessage,
     created_at: createdAt,
+    organization_id: call.organization_id || null,
+    customer_agent_id: call.customer_agent_id || null,
+    customer_owned_call: customerOwned,
     user_chat_id: call.user_chat_id || null,
     customer_name: state?.customer_name || state?.victim_name || null,
     provider: state?.provider || currentProvider,
@@ -6853,6 +6876,7 @@ function buildInboundHoldTwiml(hostname) {
 function shouldBypassHmac(req) {
   const path = req.path || "";
   if (!path) return false;
+  if (path === "/api/customer" || path.startsWith("/api/customer/")) return true;
   if (req.method === "OPTIONS") {
     return true;
   }
@@ -9492,6 +9516,57 @@ app.use((req, res, next) => {
   return bypassPathLimiter(req, res, next);
 });
 
+const customerAuthLimiter = createDatabaseRateLimiter({
+  scope: "customer_auth",
+  windowMs: config.customerAccounts?.authRateLimitWindowMs || 15 * 60 * 1000,
+  limit: config.customerAccounts?.authRateLimitMax || 10,
+  keySecret: config.customerAccounts?.sessionSecret,
+  getDatabase: () => db,
+});
+const customerStagingCallLimiter = createDatabaseRateLimiter({
+  scope: "customer_staging_call",
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keySecret: config.customerAccounts?.sessionSecret,
+  getDatabase: () => db,
+});
+app.use("/api/customer", createCustomerAccountRouter({
+  getDb: () => db,
+  sessionSecret: config.customerAccounts?.sessionSecret,
+  publicUrl: config.customerAccounts?.publicUrl,
+  sendCustomerEmail: async (payload, options) => {
+    if (!emailService?.enqueueEmail) {
+      const error = new Error("customer_email_unavailable");
+      error.code = "customer_email_unavailable";
+      throw error;
+    }
+    return emailService.enqueueEmail(payload, options);
+  },
+  isCustomerEmailConfigured: () => {
+    const provider = getActiveEmailProvider();
+    const readiness = getEmailProviderReadiness();
+    const defaultFrom = String(config.email?.defaultFrom || "").trim();
+    return Boolean(emailService && defaultFrom && readiness?.[provider]);
+  },
+  registrationEnabled: config.customerAccounts?.registrationEnabled === true,
+  sessionTtlSeconds: config.customerAccounts?.sessionTtlSeconds,
+  authLimiter: customerAuthLimiter,
+  customerCallLimiter: customerStagingCallLimiter,
+  stagingCalls: config.customerAccounts?.stagingCalls,
+  validateCustomerProviderToolset: async () => {
+    const adapter = getSpekoVoiceAdapter();
+    const tools = await adapter.listAgentTools(config.speko?.agentId, { available: true });
+    return Array.isArray(tools) && tools.length === 0;
+  },
+  initiateCustomerCall: ({ payload, requestId, ownership }) =>
+    placeOutboundCall(
+      payload,
+      config.server?.hostname || config.server?.publicHttpBaseUrl,
+      requestId,
+      ownership,
+    ),
+}));
+
 const PORT = config.server?.port || 3000;
 
 // Enhanced call configurations with function context
@@ -9500,6 +9575,12 @@ const callDirections = new Map();
 const activeCalls = new Map();
 const callFunctionSystems = new Map(); // Store generated functions per call
 const callFunctionExecutionServices = new Map();
+const authorizePersistedCallTool = createPersistedCallToolAuthorizer({
+  getCall: (callSid) => {
+    if (!db?.getCall) throw new Error("call_database_unavailable");
+    return db.getCall(callSid);
+  },
+});
 const callEndLocks = new Map();
 const gatherEventDedupe = new Map();
 const silenceTimers = new Map();
@@ -11867,6 +11948,7 @@ function applyTelephonyTools(
       maxDurationMs: 30000,
       maxResultBytes: 64 * 1024,
       maxExecutions: 64,
+      authorizeExecution: authorizePersistedCallTool,
     });
     callFunctionExecutionServices.set(callSid, functionExecutionService);
   } else {
@@ -11951,6 +12033,19 @@ function refreshActiveCallTools(callSid) {
 
 function configureCallTools(gptService, callSid, callConfig, functionSystem) {
   if (!gptService) return;
+  if (isCustomerOwnedCall(callConfig)) {
+    gptService.setDynamicFunctions([], {});
+    callFunctionExecutionServices.delete(callSid);
+    callConfig.customer_owned_call = true;
+    callConfig.function_count = 0;
+    callConfig.connector_router = {
+      tool_count: 0,
+      selected_tools: [],
+      updated_at: new Date().toISOString(),
+    };
+    callConfigurations.set(callSid, callConfig);
+    return;
+  }
   const baseTools = functionSystem?.functions || [];
   const baseImpl = functionSystem?.implementations || {};
   const profileSelection = resolveConversationProfileSelection({
@@ -14824,6 +14919,13 @@ async function startServer(options = {}) {
       strict: config.database?.schemaStrict !== false,
       requiredTables: [
         "calls",
+        "customer_users",
+        "customer_auth_tokens",
+        "organizations",
+        "organization_memberships",
+        "customer_agents",
+        "customer_call_usage",
+        "customer_session_revocations",
         "call_states",
         "gpt_call_memory",
         "gpt_memory_facts",
@@ -14837,6 +14939,12 @@ async function startServer(options = {}) {
         "call_runtime_state",
       ],
       requiredIndexes: [
+        "idx_calls_organization_created",
+        "idx_customer_agents_organization",
+        "idx_customer_call_usage_org_created",
+        "idx_organization_memberships_user",
+        "idx_customer_session_revocations_expiry",
+        "idx_customer_auth_tokens_user_purpose",
         "idx_gpt_tool_audit_created",
         "idx_gpt_tool_idem_status",
         "idx_provider_event_idem_expires",
@@ -15843,6 +15951,20 @@ app.ws("/connection", (ws, req) => {
                   if (!name || !requestId) continue;
                   const implementation = functionSystem?.implementations?.[name];
                   if (typeof implementation !== "function") {
+                    voiceAgentBridge.respondFunctionCall({
+                      id: requestId,
+                      name,
+                      content: JSON.stringify({
+                        ok: false,
+                        error: "function_not_available",
+                      }),
+                    });
+                    continue;
+                  }
+
+                  try {
+                    await authorizePersistedCallTool({ callSid, name });
+                  } catch (_authorizationError) {
                     voiceAgentBridge.respondFunctionCall({
                       id: requestId,
                       name,
@@ -27119,7 +27241,12 @@ function buildSpekoPhoneSessionOptions(payload = {}, requestId = null) {
   return options;
 }
 
-async function placeOutboundCall(payload, hostOverride = null, requestId = null) {
+async function placeOutboundCall(
+  payload,
+  hostOverride = null,
+  requestId = null,
+  customerOwnership = null,
+) {
   const supportReference = normalizeRequestId(requestId);
   const {
     number,
@@ -27161,6 +27288,33 @@ async function placeOutboundCall(payload, hostOverride = null, requestId = null)
   } = payload || {};
   const payloadObject =
     payload && typeof payload === "object" ? payload : {};
+  const trustedCustomerOwnership = customerOwnership && typeof customerOwnership === "object"
+    ? {
+        organization_id: String(customerOwnership.organization_id || "").trim(),
+        customer_agent_id: String(customerOwnership.customer_agent_id || "").trim(),
+        customer_user_id: String(customerOwnership.customer_user_id || "").trim(),
+      }
+    : null;
+  if (
+    trustedCustomerOwnership &&
+    (!trustedCustomerOwnership.organization_id ||
+      !trustedCustomerOwnership.customer_agent_id ||
+      !trustedCustomerOwnership.customer_user_id)
+  ) {
+    const error = new Error("Customer call ownership context is invalid");
+    error.code = "customer_call_ownership_invalid";
+    error.status = 400;
+    throw error;
+  }
+  if (
+    trustedCustomerOwnership &&
+    normalizeProviderName(payloadObject.preferred_provider || payloadObject.call_provider || "") !== "speko"
+  ) {
+    const error = new Error("Customer calls require the configured Speko provider");
+    error.code = "customer_call_provider_not_allowed";
+    error.status = 400;
+    throw error;
+  }
   const hasPayloadField = (field) =>
     Object.prototype.hasOwnProperty.call(payloadObject, field);
   assertScriptBoundPayment(payloadObject, script_id);
@@ -27286,11 +27440,20 @@ async function placeOutboundCall(payload, hostOverride = null, requestId = null)
     String(call_profile || purpose || "").trim() ||
     getProfilePurpose(conversationProfile);
 
-  console.log("Generating adaptive function system for call...".blue);
-  const functionSystem = functionEngine.generateAdaptiveFunctionSystem(
-    effectivePrompt,
-    effectiveFirstMessage,
-  );
+  if (!trustedCustomerOwnership) {
+    console.log("Generating adaptive function system for call...".blue);
+  }
+  const functionSystem = trustedCustomerOwnership
+    ? {
+        context: { industry: "customer", businessType: "customer" },
+        functions: [],
+        tools: [],
+        implementations: {},
+      }
+    : functionEngine.generateAdaptiveFunctionSystem(
+        effectivePrompt,
+        effectiveFirstMessage,
+      );
   console.log(
     `Generated ${functionSystem.functions.length} functions for ${functionSystem.context.industry} industry`,
   );
@@ -27661,6 +27824,26 @@ async function placeOutboundCall(payload, hostOverride = null, requestId = null)
           .update(normalizedOutboundIdempotencyKey)
           .digest("hex")
           .slice(0, 32)}`;
+        if (trustedCustomerOwnership) {
+          const existingCustomerCall = await db.getCall(callId).catch(() => null);
+          if (!existingCustomerCall) {
+            await db.createCall({
+              call_sid: callId,
+              phone_number: number,
+              prompt: effectivePrompt,
+              first_message: effectiveFirstMessage,
+              user_chat_id: null,
+              business_context: JSON.stringify(functionSystem.context),
+              generated_functions: JSON.stringify(
+                functionSystem.functions.map((f) => f.function.name),
+              ),
+              direction: "outbound",
+              status: "queued",
+              organization_id: trustedCustomerOwnership.organization_id,
+              customer_agent_id: trustedCustomerOwnership.customer_agent_id,
+            });
+          }
+        }
         const spekoOptions = buildSpekoPhoneSessionOptions(payloadObject, supportReference);
         const response = await getSpekoVoiceAdapter().createOrRecoverCall({
           callId,
@@ -27890,6 +28073,8 @@ async function placeOutboundCall(payload, hostOverride = null, requestId = null)
     first_message: effectiveFirstMessage,
     created_at: createdAt,
     user_chat_id: user_chat_id,
+    organization_id: trustedCustomerOwnership?.organization_id || null,
+    customer_agent_id: trustedCustomerOwnership?.customer_agent_id || null,
     customer_name: customer_name || null,
     provider: selectedProvider || currentProvider,
     provider_metadata: providerMetadata,
@@ -33705,6 +33890,7 @@ module.exports = {
     handleSpekoCallAnalysis,
     handleSpekoCallRecording,
     reconcileSpekoCall,
+    shouldBypassHmac,
     verifyHmacSignature,
     resolveApiHmacReplayValidationMode,
     resetHmacReplayCacheForTests,
@@ -33737,6 +33923,8 @@ module.exports = {
     setMiniAppTelemetryContext,
     recordMiniAppRouteTelemetry,
     runDeepgramVoiceAgentStartupPreflight,
+    hydrateCallConfigFromDb,
+    authorizePersistedCallTool,
   },
 };
 

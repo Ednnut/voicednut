@@ -53,6 +53,10 @@ const SpekoSoftphonePage = lazy(async () => {
   const module = await import('@/pages/SpekoSoftphonePage.tsx');
   return { default: module.SpekoSoftphonePage };
 });
+const CustomerWorkspacePage = lazy(async () => {
+  const module = await import('@/pages/CustomerWorkspacePage.tsx');
+  return { default: module.CustomerWorkspacePage };
+});
 
 const adminWorkspaceRoutes = [...DASHBOARD_WORKSPACE_ROUTE_PATHS];
 
@@ -107,6 +111,7 @@ export function App() {
             <Route path={MINIAPP_COMMAND_ROUTE_CONTRACTS.HEALTH} element={<HealthCommandPage />} />
             <Route path={MINIAPP_COMMAND_ROUTE_CONTRACTS.STATUS} element={<StatusCommandPage />} />
             <Route path="/speko-softphone" element={<SpekoSoftphonePage />} />
+            <Route path="/customer/*" element={<CustomerWorkspacePage />} />
             {adminWorkspaceRoutes.map((path) => (
               <Route key={`workspace-${path}`} path={path} element={<AdminDashboardPage />} />
             ))}

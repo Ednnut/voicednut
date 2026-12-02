@@ -4,6 +4,8 @@
 **Scope:** repository implementation and safe local baseline checks
 **Mode:** audit only; no application source files changed.
 
+> **Historical baseline:** This report records the pre-customer-platform audit and its findings describe the repository at that audit point. Customer accounts, workspace isolation, customer agent CRUD, and staging-call route scaffolding were implemented afterward; account email verification and recovery are now also implemented. For current implementation status and remaining gates, see [`architecture/IMPLEMENTATION_ROADMAP.md`](./architecture/IMPLEMENTATION_ROADMAP.md), [`customer-accounts.md`](./customer-accounts.md), and [`staging-voice-acceptance.md`](./staging-voice-acceptance.md). Subscription billing and real staging voice acceptance remain incomplete.
+
 ## 1. Executive summary
 
 Voicednut contains a substantial operational voice platform: an Express API, Telegram bot, Telegram Mini App admin console, SQLite persistence, outbound call orchestration, provider adapters, speech pipelines, call history, tools/connectors, webhook processing, and merchant payment-link integrations. The repository also has a broad automated regression suite.
