@@ -101,6 +101,9 @@ function createOutboundCallHandler(ctx = {}) {
         payment_failure_message: req.body?.payment_failure_message,
         payment_retry_message: req.body?.payment_retry_message,
         payment_policy: req.body?.payment_policy,
+        speko_options: req.body?.speko_options,
+        speko_agent_id: req.body?.speko_agent_id,
+        speko_agent_version: req.body?.speko_agent_version,
       };
 
       const host = resolveHost(req) || config.server?.hostname;
@@ -135,7 +138,22 @@ function createOutboundCallHandler(ctx = {}) {
       const outboundPersistenceFailed =
         error?.code === "outbound_persistence_failed";
       const idempotencyConflict = error?.code === "idempotency_conflict";
-      const idempotencyInProgress = error?.code === "idempotency_in_progress";
+      const idempotencyInProgress = [
+        "idempotency_in_progress",
+        "idempotency_key_in_progress",
+      ].includes(error?.code);
+      const retryAfterSeconds = error?.retryAfterSeconds !== null &&
+        error?.retryAfterSeconds !== undefined &&
+        Number.isFinite(Number(error.retryAfterSeconds))
+        ? Math.max(0, Number(error.retryAfterSeconds))
+        : null;
+      const spekoOutcomeUnknown =
+        error?.code === "speko_outcome_unknown" ||
+        (error?.uncertain === true && String(error?.code || "").startsWith("speko_"));
+      const outboundOutcomeUnknown =
+        error?.uncertain === true || error?.code === "outbound_call_outcome_unknown";
+      const spekoIdempotencyRequired =
+        error?.code === "speko_idempotency_key_required";
       const isValidation =
         paymentRequiresScript ||
         paymentPolicyRequiresScript ||
@@ -145,9 +163,14 @@ function createOutboundCallHandler(ctx = {}) {
         message.includes("Invalid phone number format");
       const status = idempotencyConflict || idempotencyInProgress
         ? 409
-        : outboundPersistenceFailed
+        : Number(error?.status) === 429
+          ? 429
+          : outboundPersistenceFailed || outboundOutcomeUnknown
           ? 503
-          : paymentRequiresScript || paymentPolicyRequiresScript || isValidation
+          : spekoIdempotencyRequired ||
+              paymentRequiresScript ||
+              paymentPolicyRequiresScript ||
+              isValidation
             ? 400
             : 500;
       let code = "outbound_call_failed";
@@ -163,8 +186,16 @@ function createOutboundCallHandler(ctx = {}) {
         code = "idempotency_conflict";
       } else if (idempotencyInProgress) {
         code = "idempotency_in_progress";
+      } else if (spekoOutcomeUnknown) {
+        code = "speko_outcome_unknown";
+      } else if (outboundOutcomeUnknown) {
+        code = "outbound_call_outcome_unknown";
+      } else if (spekoIdempotencyRequired) {
+        code = "speko_idempotency_key_required";
       } else if (outboundPersistenceFailed) {
         code = "outbound_persistence_failed";
+      } else if (Number(error?.status) === 429 && /^[a-z0-9_.-]{1,80}$/i.test(String(error?.code || ""))) {
+        code = String(error.code).toLowerCase();
       } else if (isValidation) {
         code = "validation_error";
       }
@@ -184,9 +215,23 @@ function createOutboundCallHandler(ctx = {}) {
               ? message || "Invalid payment configuration."
           : outboundPersistenceFailed
             ? "Call provider accepted the request but persistence failed; retry with the same idempotency key."
+              : outboundOutcomeUnknown
+              ? spekoOutcomeUnknown
+                ? "Speko may have created the call. Retry the identical request with the same idempotency key; do not submit a new call."
+                : "The provider may have created the call. Do not retry or submit through another provider until the outcome is reconciled."
+              : spekoIdempotencyRequired
+                ? "Speko calls require an idempotency_key or Idempotency-Key header."
           : "Failed to create outbound call",
         req.requestId || null,
-        { details: buildErrorDetails(error) },
+        {
+          details: buildErrorDetails(error),
+          ...(typeof error?.retryable === "boolean"
+            ? { retryable: error.retryable }
+            : {}),
+          ...(retryAfterSeconds !== null
+            ? { retry_after_seconds: retryAfterSeconds }
+            : {}),
+        },
       );
     }
   };
@@ -320,6 +365,104 @@ function maskSensitiveExternalText(text, digitService = null) {
     );
 }
 
+function sanitizeCallQualityReport(report) {
+  if (!report || typeof report !== "object" || Array.isArray(report)) return null;
+
+  const normalizeCodeList = (value) =>
+    Array.isArray(value)
+     ? value
+         .slice(0, 10)
+         .map((entry) => String(entry || "").trim().toLowerCase())
+         .filter((entry) => /^[a-z0-9_]{1,64}$/.test(entry))
+     : [];
+  const normalizeScore = (value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const score = Number(value);
+    return Number.isFinite(score) && score >= 0 && score <= 100
+     ? Number(score.toFixed(2))
+     : null;
+  };
+  const sourceMetrics =
+    report.metrics && typeof report.metrics === "object" && !Array.isArray(report.metrics)
+     ? report.metrics
+     : {};
+  const metrics = {};
+  const numericMetrics = [
+    "total_turns",
+    "user_turns",
+    "ai_turns",
+    "avg_ai_words_per_turn",
+    "unanswered_user_questions",
+    "courtesy_signals",
+    "duration_seconds",
+    "threshold_score",
+  ];
+  for (const key of numericMetrics) {
+    if (sourceMetrics[key] === null || sourceMetrics[key] === undefined || sourceMetrics[key] === "") {
+      continue;
+    }
+    const value = Number(sourceMetrics[key]);
+    if (Number.isFinite(value) && value >= 0 && value <= 14400) {
+     metrics[key] = Number(value.toFixed(2));
+    }
+  }
+  if (typeof sourceMetrics.closing_present === "boolean") {
+    metrics.closing_present = sourceMetrics.closing_present;
+  }
+  const sourceComponentScores = sourceMetrics.component_scores;
+  if (
+    sourceComponentScores &&
+    typeof sourceComponentScores === "object" &&
+    !Array.isArray(sourceComponentScores)
+  ) {
+    const componentScores = {};
+    for (const key of ["compliance", "resolution", "empathy", "clarity"]) {
+     const score = normalizeScore(sourceComponentScores[key]);
+     if (score !== null) componentScores[key] = score;
+    }
+    if (Object.keys(componentScores).length > 0) {
+     metrics.component_scores = componentScores;
+    }
+  }
+
+  const status = String(report.status || "").trim().toLowerCase();
+  const profile = String(report.profile || "").trim().toLowerCase();
+  const modelVersion = String(report.model_version || "").trim();
+  const evaluatedAt = String(report.evaluated_at || "").trim();
+  return {
+    status: ["scored", "insufficient_transcript"].includes(status)
+     ? status
+     : "unknown",
+    score: normalizeScore(report.score),
+    passed: report.passed === true,
+    shadow_mode: report.shadow_mode === true,
+    profile: /^[a-z0-9_-]{1,64}$/.test(profile) ? profile : null,
+    model_version: /^[a-zA-Z0-9_.-]{1,80}$/.test(modelVersion)
+     ? modelVersion
+     : null,
+    evaluated_at:
+     evaluatedAt.length <= 40 && !/[\r\n]/.test(evaluatedAt)
+       ? evaluatedAt || null
+       : null,
+    findings: normalizeCodeList(report.findings),
+    recommendations: normalizeCodeList(report.recommendations),
+    metrics,
+  };
+}
+
+function buildTranscriptMatchSnippet(text, query, digitService = null) {
+  const safeText = maskSensitiveExternalText(text, digitService)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!safeText) return null;
+
+  const needle = String(query || "").trim().toLowerCase();
+  const matchAt = needle ? safeText.toLowerCase().indexOf(needle) : -1;
+  const start = matchAt >= 0 ? Math.max(0, matchAt - 60) : 0;
+  const end = Math.min(safeText.length, start + 200);
+  return `${start > 0 ? "…" : ""}${safeText.slice(start, end)}${end < safeText.length ? "…" : ""}`;
+}
+
 const DIGIT_TOKEN_REF_REGEX = /(vault:\/\/digits\/[^\s/]+\/tok_[A-Za-z0-9_]+|tok_[A-Za-z0-9_]+)/g;
 
 function resolveDigitReference(value, callSid, digitService = null) {
@@ -364,7 +507,10 @@ function createGetCallDetailsHandler(ctx = {}) {
         return res.status(404).json({ error: "Call not found" });
       }
       const requesterChatId = getRequesterChatId(req);
-      if (isOwnedByDifferentChat(call, requesterChatId)) {
+      if (
+        call?.user_chat_id &&
+        (!requesterChatId || isOwnedByDifferentChat(call, requesterChatId))
+      ) {
         return res.status(403).json({ error: "Not authorized for this call" });
       }
       let callState = null;
@@ -372,6 +518,42 @@ function createGetCallDetailsHandler(ctx = {}) {
         callState = await db.getLatestCallState(callSid, "call_created");
       } catch (_) {
         callState = null;
+      }
+      let spekoReport = null;
+      try {
+        const report = await db.getLatestCallState(callSid, "speko_call_report");
+        if (report && String(report.provider || "").toLowerCase() === "speko") {
+          const reportDuration = Number(report.duration_seconds);
+          const digitService =
+            typeof ctx.getDigitService === "function"
+              ? ctx.getDigitService()
+              : ctx.digitService;
+          spekoReport = {
+            outcome: maskSensitiveExternalText(String(report.outcome || "").slice(0, 500), digitService) || null,
+            contact: maskSensitiveExternalText(String(report.contact || "").slice(0, 80), digitService) || null,
+            summary: maskSensitiveExternalText(String(report.summary || "").slice(0, 4000), digitService),
+            duration_seconds: Number.isFinite(reportDuration) && reportDuration >= 0 && reportDuration <= 14400
+              ? reportDuration
+              : null,
+            recording_status: String(report.recording_status || "").slice(0, 40) || null,
+            recording_available: report.recording_url_available === true,
+          };
+        }
+      } catch (_) {
+        spekoReport = null;
+      }
+      let qaReport = null;
+      if (typeof db.getCallQualityReport === "function") {
+        try {
+          qaReport = sanitizeCallQualityReport(
+            await db.getCallQualityReport(callSid),
+          );
+        } catch (error) {
+          console.error("Call quality report lookup failed:", {
+            call_sid: callSid,
+            code: error?.code || "call_quality_report_lookup_failed",
+          });
+        }
       }
       const enrichedCall =
         callState?.customer_name || callState?.victim_name
@@ -447,6 +629,8 @@ function createGetCallDetailsHandler(ctx = {}) {
         call: normalizedCall,
         transcripts: responseTranscripts,
         transcript_count: responseTranscripts.length,
+        speko_report: spekoReport,
+        qa: qaReport,
         adaptation_analytics: adaptationData,
         business_context: normalizedCall.business_context,
         webhook_notifications: webhookNotifications,
@@ -455,6 +639,94 @@ function createGetCallDetailsHandler(ctx = {}) {
     } catch (error) {
       console.error("Error fetching enhanced adaptive call details:", error);
       return res.status(500).json({ error: "Failed to fetch call details" });
+    }
+  };
+}
+
+function createGetSpekoRecordingHandler(ctx = {}) {
+  const { isSafeId } = ctx;
+  return async function handleGetSpekoRecording(req, res) {
+    const callSid = String(req.params?.callSid || "").trim();
+    if (!isSafeId(callSid, { max: 128 })) {
+      return res.status(400).json({ error: "invalid_call_id" });
+    }
+    try {
+      const db = typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
+      if (!db?.getCall || !db?.getLatestCallState) {
+        return res.status(503).json({ error: "call_store_unavailable" });
+      }
+      const call = await db.getCall(callSid);
+      if (!call) return res.status(404).json({ error: "call_not_found" });
+      const requesterChatId = getRequesterChatId(req);
+      if (
+        call?.user_chat_id &&
+        (!requesterChatId || isOwnedByDifferentChat(call, requesterChatId))
+      ) {
+        return res.status(403).json({ error: "not_authorized" });
+      }
+      const createdState = await db
+        .getLatestCallState(callSid, "call_created")
+        .catch(() => null);
+      const provider =
+        String(createdState?.provider || call?.provider || "").toLowerCase();
+      const sessionId = String(
+        createdState?.provider_metadata?.speko_session_id || "",
+      ).trim();
+      if (provider !== "speko" || !sessionId) {
+        return res.status(404).json({ error: "recording_not_available" });
+      }
+      if (typeof ctx.getSpekoRecording !== "function") {
+        return res.status(503).json({ error: "speko_recording_unavailable" });
+      }
+      const recording = await ctx.getSpekoRecording(sessionId);
+      const url = String(recording?.url || "").trim();
+      if (!url || !/^https:\/\//i.test(url)) {
+        return res.status(404).json({ error: "recording_not_ready" });
+      }
+      res.set("Cache-Control", "no-store");
+      return res.json({ recording_url: url, expires_in: "short-lived" });
+    } catch (error) {
+      console.error("Speko recording retrieval failed:", {
+        code: error?.code || "speko_recording_failed",
+      });
+      return res.status(502).json({ error: "speko_recording_failed" });
+    }
+  };
+}
+
+function createReconcileSpekoCallHandler(ctx = {}) {
+  return async function handleReconcileSpekoCall(req, res) {
+    const db = typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
+    const callSid = String(req.params?.callSid || "").trim();
+    if (!ctx.isSafeId?.(callSid, { max: 128 })) {
+      return res.status(400).json({ error: "invalid_call_id" });
+    }
+    if (!db || typeof ctx.reconcileSpekoCall !== "function") {
+      return res.status(503).json({ error: "speko_reconciliation_unavailable" });
+    }
+    try {
+      const call = await db.getCall(callSid);
+      if (!call) return res.status(404).json({ error: "call_not_found" });
+      const requesterChatId = getRequesterChatId(req);
+      if (call.user_chat_id && !requesterChatId) {
+        return res.status(403).json({ error: "call_owner_required" });
+      }
+      if (isOwnedByDifferentChat(call, requesterChatId)) {
+        return res.status(403).json({ error: "call_owner_mismatch" });
+      }
+      const result = await ctx.reconcileSpekoCall(callSid);
+      return res.json({ success: true, ...result });
+    } catch (error) {
+      const status = [400, 404, 409, 429, 503].includes(Number(error?.status))
+        ? Number(error.status)
+        : 502;
+      console.error("Speko call reconciliation failed:", {
+        call_sid: callSid,
+        code: error?.code || "speko_reconciliation_failed",
+      });
+      return res.status(status).json({
+        error: error?.code || "speko_reconciliation_failed",
+      });
     }
   };
 }
@@ -1016,27 +1288,36 @@ function createSearchCallsHandler(ctx = {}) {
         });
       }
 
+      const searchValue = query.replace(/[!%_]/g, (character) => `!${character}`);
+      const searchTerm = `%${searchValue}%`;
       const searchResults = await new Promise((resolve, reject) => {
         const searchQuery = `
           SELECT DISTINCT
             c.*,
-            COUNT(t.id) as transcript_count,
-            GROUP_CONCAT(t.message, ' ') as conversation_text
+            (SELECT COUNT(*) FROM transcripts transcript_count
+             WHERE transcript_count.call_sid = c.call_sid) as transcript_count,
+            (SELECT matched.message FROM transcripts matched
+             WHERE matched.call_sid = c.call_sid
+               AND matched.message LIKE ? ESCAPE '!'
+             ORDER BY matched.timestamp DESC, matched.id DESC
+             LIMIT 1) as matching_transcript
           FROM calls c
-          LEFT JOIN transcripts t ON c.call_sid = t.call_sid
           WHERE 
-            c.phone_number LIKE ? OR
-            c.call_summary LIKE ? OR
-            c.prompt LIKE ? OR
-            c.first_message LIKE ? OR
-            t.message LIKE ?
-          GROUP BY c.call_sid
+            c.phone_number LIKE ? ESCAPE '!' OR
+            c.call_summary LIKE ? ESCAPE '!' OR
+            c.prompt LIKE ? ESCAPE '!' OR
+            c.first_message LIKE ? ESCAPE '!' OR
+            EXISTS (
+              SELECT 1 FROM transcripts transcript_match
+              WHERE transcript_match.call_sid = c.call_sid
+                AND transcript_match.message LIKE ? ESCAPE '!'
+            )
           ORDER BY c.created_at DESC
           LIMIT ?
         `;
 
-        const searchTerm = `%${query}%`;
         const params = [
+          searchTerm,
           searchTerm,
           searchTerm,
           searchTerm,
@@ -1065,15 +1346,15 @@ function createSearchCallsHandler(ctx = {}) {
           : ctx.digitService;
       const formattedResults = searchResultsWithDispositions.map((call) => {
         const normalized = normalizeCallRecordForApi(call);
+        delete normalized.matching_transcript;
         return {
           ...normalized,
           transcript_count: call.transcript_count || 0,
-          matching_text: call.conversation_text
-            ? `${digitService ? digitService.maskOtpForExternal(call.conversation_text) : call.conversation_text}`.substring(
-                0,
-                200,
-              ) + "..."
-            : null,
+          matching_text: buildTranscriptMatchSnippet(
+            call.matching_transcript,
+            query,
+            digitService,
+          ),
           created_date: new Date(call.created_at).toLocaleDateString(),
           duration_formatted: call.duration
             ? `${Math.floor(call.duration / 60)}:${String(call.duration % 60).padStart(2, "0")}`
@@ -1439,6 +1720,17 @@ function createUpdateCallbackTaskStatusHandler(ctx = {}) {
           "Callback task not found",
         );
       }
+      const dlqEntry = await db.getCallJobDlqEntryByJobId?.(taskId);
+      if (dlqEntry) {
+        return sendRouteError(
+          ctx,
+          req,
+          res,
+          409,
+          "callback_task_requires_review",
+          "Callback task is in the dead-letter queue and must be reviewed before further action",
+        );
+      }
       const status = String(req.body?.status || "")
         .trim()
         .toLowerCase();
@@ -1452,6 +1744,7 @@ function createUpdateCallbackTaskStatusHandler(ctx = {}) {
           "status must be pending, completed, or failed",
         );
       }
+      let runAt = null;
       if (status === "pending") {
         const runAtInputProvided =
           req.body?.run_at !== undefined || req.body?.delay_minutes !== undefined;
@@ -1465,7 +1758,7 @@ function createUpdateCallbackTaskStatusHandler(ctx = {}) {
             "run_at or delay_minutes is required when setting status to pending",
           );
         }
-        const runAt = resolveScheduledRunAt(
+        runAt = resolveScheduledRunAt(
           req.body?.run_at,
           req.body?.delay_minutes,
           0,
@@ -1480,9 +1773,22 @@ function createUpdateCallbackTaskStatusHandler(ctx = {}) {
             "run_at must be a valid timestamp",
           );
         }
-        await db.rescheduleCallJob(taskId, runAt, req.body?.error || null);
-      } else {
-        await db.completeCallJob(taskId, status, req.body?.error || null);
+      }
+      const updatedCount = await db.updatePendingCallbackJob?.(
+        taskId,
+        status,
+        status === "pending" ? runAt : null,
+        req.body?.error || null,
+      );
+      if (!updatedCount) {
+        return sendRouteError(
+          ctx,
+          req,
+          res,
+          409,
+          "callback_task_state_changed",
+          "Callback task is no longer pending and cannot be changed",
+        );
       }
       const updated = await db.getCallJob(taskId);
       return res.json({
@@ -1776,6 +2082,8 @@ function registerCallRoutes(app, ctx = {}) {
       : (_req, _res, next) => next();
   const handleOutboundCall = createOutboundCallHandler(ctx);
   const handleGetCallDetails = createGetCallDetailsHandler(ctx);
+  const handleGetSpekoRecording = createGetSpekoRecordingHandler(ctx);
+  const handleReconcileSpekoCall = createReconcileSpekoCallHandler(ctx);
   const handleGetTranscriptAudio = createGetTranscriptAudioHandler(ctx);
   const handleListCalls = createListCallsHandler(ctx);
   const handleListCallsFiltered = createListCallsFilteredHandler(ctx);
@@ -1798,6 +2106,16 @@ function registerCallRoutes(app, ctx = {}) {
     handleOutboundCall,
   );
   app.get("/api/calls/:callSid", requireOutboundAuthorization, handleGetCallDetails);
+  app.get(
+    "/api/calls/:callSid/recording",
+    requireOutboundAuthorization,
+    handleGetSpekoRecording,
+  );
+  app.post(
+    "/api/calls/:callSid/reconcile",
+    requireOutboundAuthorization,
+    handleReconcileSpekoCall,
+  );
   app.get(
     "/api/calls/:callSid/transcript/audio",
     requireOutboundAuthorization,
@@ -1849,5 +2167,10 @@ module.exports = {
   registerCallRoutes,
   __testables: {
     createOutboundCallHandler,
+    createUpdateCallbackTaskStatusHandler,
+    createGetCallDetailsHandler,
+    createGetSpekoRecordingHandler,
+    createReconcileSpekoCallHandler,
+    createSearchCallsHandler,
   },
 };
