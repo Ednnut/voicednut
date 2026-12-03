@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   customerApi,
   CustomerAgent,
+  CustomerAgentVersion,
   CustomerApiError,
   CustomerAgentInput,
   CustomerCall,
@@ -79,12 +80,18 @@ export function CustomerWorkspacePage() {
   const [profile, setProfile] = useState<CustomerProfile | null>(null);
   const [members, setMembers] = useState<CustomerMember[]>([]);
   const [agents, setAgents] = useState<CustomerAgent[]>([]);
+  const [agentVersions, setAgentVersions] = useState<Record<string, CustomerAgentVersion[]>>({});
+  const [expandedVersionAgentId, setExpandedVersionAgentId] = useState<string | null>(null);
+  const [loadingVersionsAgentId, setLoadingVersionsAgentId] = useState<string | null>(null);
+  const [rollingBackAgentId, setRollingBackAgentId] = useState<string | null>(null);
+  const [publishingAgentId, setPublishingAgentId] = useState<string | null>(null);
   const [calls, setCalls] = useState<CustomerCall[]>([]);
   const [usage, setUsage] = useState<WorkspaceUsage | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [agentError, setAgentError] = useState('');
+  const [agentVersionError, setAgentVersionError] = useState('');
   const [notice, setNotice] = useState('');
   const [emailVerificationNeeded, setEmailVerificationNeeded] = useState(false);
   const [recoveryPassword, setRecoveryPassword] = useState('');
@@ -368,6 +375,65 @@ export function CustomerWorkspacePage() {
       setAgentError(errorMessage(archiveError));
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function loadAgentVersions(agentId: string) {
+    setLoadingVersionsAgentId(agentId);
+    setAgentVersionError('');
+    try {
+      const result = await customerApi.getAgentVersions(agentId);
+      setAgentVersions((current) => ({ ...current, [agentId]: result.versions }));
+    } catch (versionsError) {
+      setAgentVersionError(errorMessage(versionsError));
+    } finally {
+      setLoadingVersionsAgentId(null);
+    }
+  }
+
+  async function handleAgentVersionToggle(agentId: string) {
+    if (expandedVersionAgentId === agentId) {
+      setExpandedVersionAgentId(null);
+      setAgentVersionError('');
+      return;
+    }
+    setExpandedVersionAgentId(agentId);
+    await loadAgentVersions(agentId);
+  }
+
+  async function handleAgentRollback(agent: CustomerAgent, version: CustomerAgentVersion) {
+    if (!Number.isSafeInteger(version.version_number)) return;
+    if (!window.confirm(`Restore “${agent.name}” to saved revision ${version.version_number}? This creates a new revision; existing calls are unchanged.`)) return;
+    setRollingBackAgentId(agent.id);
+    setAgentVersionError('');
+    setNotice('');
+    try {
+      const result = await customerApi.rollbackAgent(agent.id, version.version_number);
+      setAgents((current) => current.map((entry) => entry.id === agent.id ? result.agent : entry));
+      setNotice(`Restored revision ${result.rolled_back_from_version} as revision ${result.agent.version_number}.`);
+      await loadAgentVersions(agent.id);
+    } catch (rollbackError) {
+      setAgentVersionError(errorMessage(rollbackError));
+    } finally {
+      setRollingBackAgentId(null);
+    }
+  }
+
+  async function handleAgentPublish(agent: CustomerAgent) {
+    if (!agent.has_unpublished_changes) return;
+    if (!window.confirm(`Publish saved revision ${agent.version_number} of “${agent.name}” in this workspace? This records a published version only; it does not deploy an agent or enable live calls.`)) return;
+    setPublishingAgentId(agent.id);
+    setAgentError('');
+    setNotice('');
+    try {
+      const result = await customerApi.publishAgent(agent.id);
+      setAgents((current) => current.map((entry) => entry.id === agent.id ? result.agent : entry));
+      setNotice(`Revision ${result.agent.published_version_number} is marked published in this workspace. No live deployment or calls were started.`);
+      if (expandedVersionAgentId === agent.id) await loadAgentVersions(agent.id);
+    } catch (publishError) {
+      setAgentError(errorMessage(publishError));
+    } finally {
+      setPublishingAgentId(null);
     }
   }
 
@@ -694,11 +760,58 @@ export function CustomerWorkspacePage() {
                 <div className="customer-agent-card__heading"><h3>{agent.name}</h3><span>{agent.status}</span></div>
                 {agent.description ? <p>{agent.description}</p> : null}
                 <p className="customer-muted">First message: “{agent.first_message}”</p>
+                {Number.isSafeInteger(agent.version_number) ? <small>Latest saved revision {agent.version_number}</small> : null}
+                <small>
+                  {Number.isSafeInteger(agent.published_version_number)
+                    ? `Workspace-published revision ${agent.published_version_number}`
+                    : 'No revision published'}
+                </small>
+                {profile.organization.role === 'owner' && agent.has_unpublished_changes ? (
+                  <button type="button" className="customer-button customer-button--primary" onClick={() => void handleAgentPublish(agent)} disabled={publishingAgentId === agent.id}>
+                    {publishingAgentId === agent.id ? 'Publishing…' : `Publish revision ${agent.version_number}`}
+                  </button>
+                ) : null}
+                <small className="customer-muted">Publishing records a workspace version only; live deployment and customer calls are not available.</small>
                 <small>Updated {formatDate(agent.updated_at)}</small>
                 <div className="customer-agent-card__actions">
                   <button type="button" className="customer-button" onClick={() => handleAgentEdit(agent)} disabled={submitting}>Edit</button>
                   <button type="button" className="customer-button" onClick={() => void handleAgentArchive(agent)} disabled={submitting}>Archive</button>
+                  <button type="button" className="customer-button" onClick={() => void handleAgentVersionToggle(agent.id)} disabled={loadingVersionsAgentId === agent.id} aria-expanded={expandedVersionAgentId === agent.id}>
+                    {loadingVersionsAgentId === agent.id ? 'Loading history…' : expandedVersionAgentId === agent.id ? 'Hide history' : 'Version history'}
+                  </button>
                 </div>
+                {expandedVersionAgentId === agent.id ? (
+                  <div className="customer-agent-versions" aria-label={`Version history for ${agent.name}`}>
+                    <h4>Saved configuration revisions</h4>
+                    {agentVersionError ? <div className="customer-alert customer-alert--error" role="alert">{agentVersionError}</div> : null}
+                    {loadingVersionsAgentId === agent.id ? <p className="customer-muted">Loading saved revisions…</p> : null}
+                    {!loadingVersionsAgentId && !agentVersionError && !(agentVersions[agent.id] || []).length ? <p className="customer-muted">No saved revisions are available.</p> : null}
+                    {(agentVersions[agent.id] || []).map((version) => (
+                      <article className="customer-agent-version" key={version.id}>
+                        <div className="customer-agent-card__heading">
+                          <strong>Revision {version.version_number}</strong>
+                          <small>{formatDate(version.created_at)}</small>
+                        </div>
+                        {version.published_at ? (
+                          <small>{version.is_published ? 'Current published version' : 'Previously published'} · {formatDate(version.published_at)}</small>
+                        ) : null}
+                        <p>{version.name}{version.rollback_of_version ? ` · restored from revision ${version.rollback_of_version}` : ''}</p>
+                        <details>
+                          <summary>View saved text</summary>
+                          <p><strong>Instructions</strong></p>
+                          <p className="customer-agent-version__text">{version.system_prompt}</p>
+                          <p><strong>First message</strong></p>
+                          <p className="customer-agent-version__text">{version.first_message}</p>
+                        </details>
+                        {profile.organization.role === 'owner' && version.version_number !== agent.version_number ? (
+                          <button type="button" className="customer-button" onClick={() => void handleAgentRollback(agent, version)} disabled={rollingBackAgentId === agent.id}>
+                            {rollingBackAgentId === agent.id ? 'Restoring…' : `Restore revision ${version.version_number}`}
+                          </button>
+                        ) : null}
+                      </article>
+                    ))}
+                  </div>
+                ) : null}
                 {profile.features?.staging_test_calls_available && profile.organization.role === 'owner' ? (
                   <form className="customer-test-call-form" onSubmit={(event) => { event.preventDefault(); void handleStagingTestCall(agent); }}>
                     <label>

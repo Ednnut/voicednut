@@ -2,6 +2,7 @@
 
 **Date:** 2026-12-02
 **Status: PARTIAL — code and local regression checks are ready; the required real staging call was not performed or verified.**
+**Latest staging readiness (2026-12-03T03:52:32Z): NOT READY — current Codespaces process lacks required staging settings; the preflight was skipped pending configuration. The prior offline preflight exited 1 (2 pass / 8 fail / 4 skip). No call or provider operation was performed.**
 **External actions:** no provider network requests, PSTN calls, messages, agent changes, or charges were made.
 
 ## 1. Selected provider: Speko
@@ -42,6 +43,8 @@ The chosen scenario is **outbound only**. Speko inbound is disabled by default a
 
 Set values only in the staging secret store/runtime environment. Do not paste secret values or phone numbers into this report, tickets, or logs.
 
+See [speko-staging-setup.md](./speko-staging-setup.md) for the full variable-by-variable setup, safe verification, persistence, and rollback checklist. The offline preflight’s `SPEKO_STAGING_TEST_NUMBER` check validates only E.164 formatting; it is not an enforced destination allowlist.
+
 ### Required for the selected outbound call
 
 - [ ] A dedicated **non-production Speko workspace/account** and staging API credential. Confirm this workspace is non-production before setting `SPEKO_WORKSPACE_ENV=staging`; the flag is self-attested by the offline preflight, not remotely verified.
@@ -60,14 +63,14 @@ Set values only in the staging secret store/runtime environment. Do not paste se
 
 ### Current workspace result
 
-The workspace has no `api/.env` or `bot/.env`, and the following required values were absent from the current process environment: Speko API key, agent ID, webhook secret, API/HMAC secret, admin API token, public HTTPS/WSS endpoints, staging API endpoint, and test destination. No credentials were loaded from a staging secret store here.
+The current Codespaces process has no `api/.env` or `bot/.env`; presence-only inspection found no Speko API key, agent ID, webhook secret, API/HMAC secret, admin API token, public HTTPS/WSS endpoints, staging API endpoint, Telegram bot token/operator ID, or `API_URL`. This proves the settings are not available to this process, not that they are absent from account-level settings. Account-level Codespaces secrets and any deployed staging environment were not queried and are **UNVERIFIED**. See [speko-staging-setup.md](./speko-staging-setup.md) for exact Codespaces UI steps. Do not paste secret values into chat.
 
 ## 4. Repeatable acceptance procedure
 
 ### A. No-call preflight and authorization
 
 1. Confirm the staging app and provider workspace from the checklists above. Review the selected agent/version, greeting, model/voice settings, max duration, approved destination, and call recording/retention settings. Use synthetic content only.
-2. In the staging API working directory or repo root, run the offline check:
+2. Once the staging credentials and non-secret staging settings are configured and available to the process, run only the offline check from the staging API working directory or repo root:
 
    ```bash
    npm run preflight:speko-staging --prefix api
@@ -75,7 +78,7 @@ The workspace has no `api/.env` or `bot/.env`, and the following required values
 
    It must report `read_only_config_prerequisites_met: true`; confirm `workspace_environment` is only marked staging-attested after a human has verified the account. The command makes zero network requests and never dials.
 
-3. Once credentials are installed, an operator may run the documented opt-in read-only staging check:
+3. **Not part of this task:** do not run the opt-in read-only network check. The current assessment is limited to the offline preflight. Any later network check needs its own explicit authorization and target review:
 
    ```bash
    npm run preflight:speko-staging --prefix api -- --read-only-network
@@ -164,6 +167,22 @@ The offline check did not print secret values and made no network request. No re
 - No application source, environment, test, database, or deployment files changed.
 
 ## 8. Remaining blockers and release decision
+
+### Prior offline preflight result (2026-12-03T03:38:52.949Z)
+
+The exact offline `npm run preflight:speko-staging` run at `2026-12-03T03:38:52.949Z` exited **1**: 2 checks passed, 8 failed, and 4 were skipped. Passed checks were `process_environment` (non-production) and `api_base_url` (HTTPS syntax only, using the code default). Failed checks were `workspace_environment`, `api_key`, `agent_id`, `admin_api_token`, `voicednut_staging_api_origin`, `http_callback_origin`, `websocket_origin`, and `webhook_secret`. Skipped checks were `inbound_number_config`, `agent_tools`, `api_process_reachability`, and `staging_test_number`. It reported `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, and `pstn_calls_started: false`.
+
+The local configuration did not verify an authorized operator or the deployed staging database, webhook registration/delivery, inbox worker, or reconciler. The app has code for durable webhook inbox processing and recovery, but runtime readiness is unverified. See [speko-staging-setup.md](./speko-staging-setup.md) for exact configuration names and safe setup steps.
+
+### Current Codespaces configuration check (2026-12-03T03:52:32Z)
+
+The Codespaces process was detected, but current process-level presence checks found the required staging provider/API credentials, non-secret staging origins/markers, and Telegram bot/operator configuration absent. The Codespaces account/repository secret settings were not queried; absence from the process does not prove whether a secret is saved in GitHub but not injected. The offline preflight was **SKIP** in this turn because the user-specified prerequisite—secrets configured in the active environment—was not met. `api/.env` and `bot/.env` were absent. The current assessment therefore distinguishes local settings as **FAIL (absent)** from account/deployment state as **UNVERIFIED**. No secret values were output.
+
+Effective local config defaults select and enable Speko, but exclusive mode and the release gate are false, and no positive spend cap is configured. Inbound, call-control, agent tools, and customer staging calls are disabled by default. These effective values are local development defaults, not a verified staging deployment.
+
+The repository has no staging deployment job. Its main GitHub Actions workflow deploys to production EC2 and runs PM2 in production mode; do not add staging credentials to or alter that production scope. Configure Codespaces secrets using the instructions in [speko-staging-setup.md](./speko-staging-setup.md), and configure the actual staging API/bot only in a separately identified staging deployment environment.
+
+**Staging call readiness: NOT READY.** The acceptance result remains **PARTIAL**, not PASS: there is no live audio exchange or persisted live call/transcript evidence.
 
 ### Blockers to the final acceptance criterion
 

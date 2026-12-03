@@ -13,7 +13,9 @@ Stack:
 - Vite
 
 Architecture and rollout plan:
-- `docs/architecture-roadmap.md`
+- [Current architecture](../../docs/architecture/CURRENT_ARCHITECTURE.md)
+
+Run the commands below from the Mini App project folder (`miniapp/`).
 
 ## Environment
 

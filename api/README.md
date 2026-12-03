@@ -663,6 +663,9 @@ Customer routes use `Authorization: Bearer <customer-session>` and live under `/
 | `POST /api/customer/workspace/switch` | Customer session | Issue a session for another workspace the user belongs to |
 | `GET`, `POST /api/customer/agents` | Customer session | List or create tenant-owned agent configurations |
 | `GET`, `PATCH`, `DELETE /api/customer/agents/:agentId` | Customer session | Read, update, or soft-archive an agent within the current workspace |
+| `GET /api/customer/agents/:agentId/versions` | Customer session | Read immutable configuration snapshots for a workspace-owned agent |
+| `POST /api/customer/agents/:agentId/publish` | Owner | Mark the latest immutable snapshot as the workspace-published version |
+| `POST /api/customer/agents/:agentId/rollback` | Owner | Restore a prior snapshot as a new immutable revision |
 | `POST /api/customer/agents/:agentId/test-call` | Owner; staging gate only | Start or reconcile an allowlisted staging Speko test call |
 | `GET /api/customer/calls` | Customer session | List calls explicitly assigned to the current workspace |
 | `GET /api/customer/calls/:callSid` | Customer session | Read one workspace-owned call |
@@ -672,7 +675,9 @@ Customer routes use `Authorization: Bearer <customer-session>` and live under `/
 
 Use `cd api && npx mocha __tests__/customerAccountRoutes.test.js` for the focused API tests. The test fixture uses an in-memory SQLite database and does not contact a voice provider.
 
-Customer agent configuration accepts only `name` (2–80 characters), optional `description` (up to 500), `system_prompt` (1–12,000), and `first_message` (1–1,000); the combined persisted fields are limited to 16 KiB UTF-8. Unknown fields are rejected. Customer requests cannot set provider, language, voice, activation status, tools, integrations, credentials, webhook targets, or URLs. The staging test-call endpoint uses only a saved prompt and first message; it does not enable general customer calling or customer tools.
+Customer agent configuration accepts only `name` (2–80 characters), optional `description` (up to 500), `system_prompt` (1–12,000), and `first_message` (1–1,000); the combined persisted fields are limited to 16 KiB UTF-8. Unknown fields are rejected. Customer requests cannot set provider, language, voice, activation status, tools, integrations, credentials, webhook targets, or URLs. The staging test-call endpoint uses the latest saved immutable snapshot and records its version ID; it does not enable general customer calling or customer tools.
+
+Customer agent create/edit appends an immutable numbered snapshot. Version history is organization-scoped. Owners can publish the latest snapshot with an empty JSON body; this records an immutable publication event and marks the workspace's current published version. A later edit or rollback creates a newer unpublished snapshot. Owner rollback takes `{ "version": 1 }`, restores that snapshot into the current configuration, and appends a new revision instead of changing history. Existing agents are migrated as one baseline snapshot; existing calls remain unversioned. New staging call records and usage reservations store the exact customer-agent version ID used to form the call request. Customer publish is metadata/version selection only: it does not deploy provider configuration, affect an active runtime, or enable general customer calls. Version-aware evaluation and deployment remain unavailable.
 
 Registration creates the user, organization, owner membership, and hashed verification token in one SQLite transaction. It returns `202` without a session; email verification is required before login. Verification and reset tokens are one-time, expire after 30 minutes, and are stored as hashes. Verification and password reset increment a session version to invalidate previously issued sessions. Existing customer rows migrated without `email_verified_at` must verify before their next login; the migration leaves them unverified rather than asserting ownership of a legacy email address.
 

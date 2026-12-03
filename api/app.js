@@ -4182,6 +4182,7 @@ async function hydrateCallConfigFromDb(callSid) {
     created_at: createdAt,
     organization_id: call.organization_id || null,
     customer_agent_id: call.customer_agent_id || null,
+    customer_agent_version_id: call.customer_agent_version_id || null,
     customer_owned_call: customerOwned,
     user_chat_id: call.user_chat_id || null,
     customer_name: state?.customer_name || state?.victim_name || null,
@@ -27292,6 +27293,7 @@ async function placeOutboundCall(
     ? {
         organization_id: String(customerOwnership.organization_id || "").trim(),
         customer_agent_id: String(customerOwnership.customer_agent_id || "").trim(),
+        customer_agent_version_id: String(customerOwnership.customer_agent_version_id || "").trim() || null,
         customer_user_id: String(customerOwnership.customer_user_id || "").trim(),
       }
     : null;
@@ -27841,6 +27843,7 @@ async function placeOutboundCall(
               status: "queued",
               organization_id: trustedCustomerOwnership.organization_id,
               customer_agent_id: trustedCustomerOwnership.customer_agent_id,
+              customer_agent_version_id: trustedCustomerOwnership.customer_agent_version_id,
             });
           }
         }
@@ -28075,6 +28078,7 @@ async function placeOutboundCall(
     user_chat_id: user_chat_id,
     organization_id: trustedCustomerOwnership?.organization_id || null,
     customer_agent_id: trustedCustomerOwnership?.customer_agent_id || null,
+    customer_agent_version_id: trustedCustomerOwnership?.customer_agent_version_id || null,
     customer_name: customer_name || null,
     provider: selectedProvider || currentProvider,
     provider_metadata: providerMetadata,
@@ -33887,6 +33891,7 @@ module.exports = {
     reserveOutboundCallIdempotency,
     buildSpekoPhoneSessionOptions,
     handleSpekoPreCall,
+    handleSpekoCallReport,
     handleSpekoCallAnalysis,
     handleSpekoCallRecording,
     reconcileSpekoCall,

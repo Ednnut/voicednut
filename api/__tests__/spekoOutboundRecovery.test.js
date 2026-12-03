@@ -254,6 +254,61 @@ describe("Speko outbound call recovery", () => {
     }
   });
 
+  it("persists a completed call report, deduplicates transcript turns, and omits recording URLs", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const created = await __testables.placeOutboundCall(
+      outboundPayload("report-transcript-persistence"),
+      "api.example.test",
+    );
+    const createdState = await db.getLatestCallState(created.callId, "call_created");
+    const sessionId = createdState.provider_metadata.speko_session_id;
+    const signedRecordingUrl = "https://recording.example.test/private?signature=secret";
+    const report = {
+      sequence: 4,
+      contact: "connected",
+      outcome: "The caller confirmed the appointment.",
+      summary: "Appointment reminder acknowledged.",
+      duration_seconds: 42,
+      transcript: {
+        entries: [
+          { source: "user", text: "I can attend Tuesday." },
+          { source: "agent", text: "Thank you. I have confirmed Tuesday." },
+        ],
+      },
+      recording_url: signedRecordingUrl,
+      recording_url_expires_at: "2026-12-03T01:45:00.000Z",
+    };
+
+    await __testables.handleSpekoCallReport(
+      created.callId,
+      sessionId,
+      report,
+      { runPostCallSideEffects: false },
+    );
+    await __testables.handleSpekoCallReport(
+      created.callId,
+      sessionId,
+      report,
+      { runPostCallSideEffects: false },
+    );
+
+    const savedCall = await db.getCall(created.callId);
+    assert.equal(savedCall.status, "completed");
+    const transcripts = await db.getCallTranscripts(created.callId);
+    assert.deepEqual(transcripts.map(({ speaker, message }) => ({ speaker, message })), [
+      { speaker: "user", message: "I can attend Tuesday." },
+      { speaker: "ai", message: "Thank you. I have confirmed Tuesday." },
+    ]);
+    const savedReport = await db.getLatestCallState(created.callId, "speko_call_report");
+    assert.equal(savedReport.summary, "Appointment reminder acknowledged.");
+    assert.equal(savedReport.outcome, "The caller confirmed the appointment.");
+    assert.equal(savedReport.duration_seconds, 42);
+    assert.equal(savedReport.transcript_count, 2);
+    assert.equal(savedReport.recording_url_available, true);
+    assert.doesNotMatch(JSON.stringify(savedReport), /recording\.example\.test|signature=secret/);
+  });
+
   it("recovers an accepted call after a timeout without placing another call", async () => {
     const adapter = fakeAdapter({ uncertainFirst: true });
     __testables.setSpekoVoiceAdapterForTests(adapter);
@@ -625,6 +680,7 @@ describe("Speko outbound call recovery", () => {
     const ownership = {
       organization_id: "customer-org-test",
       customer_agent_id: "customer-agent-test",
+      customer_agent_version_id: "customer-agent-version-test",
       customer_user_id: "customer-user-test",
     };
     const payload = outboundPayload("customer-outbound-runtime-1");
@@ -643,6 +699,7 @@ describe("Speko outbound call recovery", () => {
     const call = await db.getCall(result.callId);
     assert.equal(call.organization_id, ownership.organization_id);
     assert.equal(call.customer_agent_id, ownership.customer_agent_id);
+    assert.equal(call.customer_agent_version_id, ownership.customer_agent_version_id);
     assert.deepEqual(JSON.parse(call.generated_functions), []);
   });
 });

@@ -30,8 +30,24 @@ export type CustomerAgent = {
   system_prompt: string;
   first_message: string;
   status: string;
+  version_number?: number;
   created_at?: string | null;
   updated_at?: string | null;
+  published_version_number?: number | null;
+  published_at?: string | null;
+  has_unpublished_changes?: boolean | number;
+};
+
+export type CustomerAgentVersion = Omit<Pick<
+  CustomerAgent,
+  'name' | 'description' | 'system_prompt' | 'first_message' | 'version_number' | 'created_at'
+>, 'version_number'> & {
+  id: string;
+  version_number: number;
+  created_by: string;
+  rollback_of_version?: number | null;
+  published_at?: string | null;
+  is_published?: boolean | number;
 };
 
 export type CustomerAgentInput = Pick<CustomerAgent, 'name' | 'system_prompt' | 'first_message'> & {
@@ -208,6 +224,16 @@ export const customerApi = {
     request<{ agent: CustomerAgent }>('/agents', { method: 'POST', body: JSON.stringify(input) }),
   updateAgent: (agentId: string, input: Partial<CustomerAgentInput>) =>
     request<{ agent: CustomerAgent }>(`/agents/${encodeURIComponent(agentId)}`, { method: 'PATCH', body: JSON.stringify(input) }),
+  getAgentVersions: (agentId: string) =>
+    request<{ versions: CustomerAgentVersion[] }>(`/agents/${encodeURIComponent(agentId)}/versions`),
+  rollbackAgent: (agentId: string, version: number) =>
+    request<{ agent: CustomerAgent; rolled_back_from_version: number }>(`/agents/${encodeURIComponent(agentId)}/rollback`, {
+      method: 'POST', body: JSON.stringify({ version }),
+    }),
+  publishAgent: (agentId: string) =>
+    request<{ agent: CustomerAgent; published_version_id: string }>(`/agents/${encodeURIComponent(agentId)}/publish`, {
+      method: 'POST', body: JSON.stringify({}),
+    }),
   archiveAgent: (agentId: string) =>
     request<{ archived: boolean }>(`/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' }),
   startStagingTestCall: (agentId: string, number: string, idempotencyKey: string) =>

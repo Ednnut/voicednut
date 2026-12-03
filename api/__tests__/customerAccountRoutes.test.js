@@ -90,6 +90,7 @@ describe("customer account and tenant routes", function () {
         status: "queued",
         organization_id: ownership.organization_id,
         customer_agent_id: ownership.customer_agent_id,
+        customer_agent_version_id: ownership.customer_agent_version_id,
       });
       return { callId, callStatus: "initiated", provider: "speko", idempotentReplay: false };
     };
@@ -347,6 +348,27 @@ describe("customer account and tenant routes", function () {
       (id, email, display_name, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)`,
     ["legacy-customer", "legacy@example.test", "Legacy customer", "a".repeat(128), "b".repeat(32)],
     (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => legacy.run(`CREATE TABLE organizations (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+      owner_user_id TEXT NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`, (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => legacy.run(
+      "INSERT INTO organizations (id, name, owner_user_id) VALUES (?, ?, ?)",
+      ["legacy-organization", "Legacy workspace", "legacy-customer"],
+      (error) => error ? reject(error) : resolve(),
+    ));
+    await new Promise((resolve, reject) => legacy.run(`CREATE TABLE customer_agents (
+      id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, name TEXT NOT NULL,
+      description TEXT, system_prompt TEXT NOT NULL, first_message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft', created_by TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`, (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => legacy.run(`INSERT INTO customer_agents
+      (id, organization_id, name, description, system_prompt, first_message, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ["legacy-agent", "legacy-organization", "Legacy agent", "baseline only", "Saved prompt", "Hello", "legacy-customer"],
+    (error) => error ? reject(error) : resolve()));
     await new Promise((resolve, reject) => legacy.close((error) => error ? reject(error) : resolve()));
 
     const migrated = new Database();
@@ -354,7 +376,7 @@ describe("customer account and tenant routes", function () {
     try {
       await migrated.initialize();
       const row = await new Promise((resolve, reject) => migrated.db.get(
-        "SELECT call_sid, user_chat_id, organization_id, customer_agent_id FROM calls WHERE call_sid = ?",
+        "SELECT call_sid, user_chat_id, organization_id, customer_agent_id, customer_agent_version_id FROM calls WHERE call_sid = ?",
         ["legacy-call"],
         (error, result) => error ? reject(error) : resolve(result),
       ));
@@ -362,6 +384,30 @@ describe("customer account and tenant routes", function () {
       assert.equal(row.user_chat_id, "telegram-operator");
       assert.equal(row.organization_id, null);
       assert.equal(row.customer_agent_id, null);
+      assert.equal(row.customer_agent_version_id, null);
+      const baselineVersion = await new Promise((resolve, reject) => migrated.db.get(
+        "SELECT agent_id, organization_id, version_number, system_prompt FROM customer_agent_versions WHERE agent_id = ?",
+        ["legacy-agent"],
+        (error, result) => error ? reject(error) : resolve(result),
+      ));
+      assert.deepEqual(baselineVersion, {
+        agent_id: "legacy-agent",
+        organization_id: "legacy-organization",
+        version_number: 1,
+        system_prompt: "Saved prompt",
+      });
+      const agentColumns = await new Promise((resolve, reject) => migrated.db.all(
+        "PRAGMA table_info(customer_agents)",
+        (error, rows) => error ? reject(error) : resolve(rows.map((column) => column.name)),
+      ));
+      for (const column of ["published_version_id", "published_at", "published_by"]) {
+        assert(agentColumns.includes(column), `expected additive ${column} column`);
+      }
+      const publicationTable = await new Promise((resolve, reject) => migrated.db.get(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customer_agent_publications'",
+        (error, row) => error ? reject(error) : resolve(row),
+      ));
+      assert.equal(publicationTable.name, "customer_agent_publications");
       const legacyCustomer = await new Promise((resolve, reject) => migrated.db.get(
         "SELECT email, email_verified_at, session_version FROM customer_users WHERE id = ?",
         ["legacy-customer"],
@@ -492,6 +538,8 @@ describe("customer account and tenant routes", function () {
     });
     assert.equal(agentResponse.status, 201);
     const agentId = agentResponse.body.agent.id;
+    assert.equal(agentResponse.body.agent.version_number, 1);
+    assert.equal(agentResponse.body.agent.has_unpublished_changes, 1);
 
     const update = await request(app).patch(`/api/customer/agents/${agentId}`).set(auth(account.token)).send({
       name: "Updated reception helper",
@@ -503,6 +551,32 @@ describe("customer account and tenant routes", function () {
     assert.equal(update.body.agent.description, "Updated description");
     assert.equal(update.body.agent.system_prompt, "Be concise and polite.");
     assert.equal(update.body.agent.first_message, "Welcome back.");
+    assert.equal(update.body.agent.version_number, 2);
+    assert.equal(update.body.agent.has_unpublished_changes, 1);
+
+    const publish = await request(app).post(`/api/customer/agents/${agentId}/publish`)
+      .set(auth(account.token)).send({});
+    assert.equal(publish.status, 200);
+    assert.equal(publish.body.agent.version_number, 2);
+    assert.equal(publish.body.agent.published_version_number, 2);
+    assert.equal(publish.body.agent.has_unpublished_changes, 0);
+    assert.equal(typeof publish.body.agent.published_at, "string");
+    const repeatedPublish = await request(app).post(`/api/customer/agents/${agentId}/publish`)
+      .set(auth(account.token)).send({});
+    assert.equal(repeatedPublish.status, 200);
+    const publicationRows = await new Promise((resolve, reject) => {
+      database.db.all("SELECT version_id, published_by FROM customer_agent_publications WHERE agent_id = ?", [agentId], (error, rows) => error ? reject(error) : resolve(rows));
+    });
+    assert.equal(publicationRows.length, 1);
+    assert.equal(publicationRows[0].published_by, account.user.id);
+
+    const versions = await request(app).get(`/api/customer/agents/${agentId}/versions`).set(auth(account.token));
+    assert.equal(versions.status, 200);
+    assert.deepEqual(versions.body.versions.map((version) => version.version_number), [2, 1]);
+    assert.equal(versions.body.versions[0].is_published, 1);
+    assert.equal(versions.body.versions[1].is_published, 0);
+    assert.equal(versions.body.versions[1].name, "Reception helper");
+    assert.equal(versions.body.versions[1].first_message, "Hello, how can I help?");
 
     const unsupportedSettings = [
       { provider: "speko" },
@@ -534,6 +608,39 @@ describe("customer account and tenant routes", function () {
     assert.equal(persistedAfterReject.status, 200);
     assert.equal(persistedAfterReject.body.agent.first_message, "Welcome back.");
 
+    const rollback = await request(app).post(`/api/customer/agents/${agentId}/rollback`)
+      .set(auth(account.token)).send({ version: 1 });
+    assert.equal(rollback.status, 200);
+    assert.equal(rollback.body.agent.name, "Reception helper");
+    assert.equal(rollback.body.agent.first_message, "Hello, how can I help?");
+    assert.equal(rollback.body.agent.version_number, 3);
+    assert.equal(rollback.body.agent.published_version_number, 2);
+    assert.equal(rollback.body.agent.has_unpublished_changes, 1);
+    assert.equal(rollback.body.rolled_back_from_version, 1);
+    const publishInvalidBody = await request(app).post(`/api/customer/agents/${agentId}/publish`)
+      .set(auth(account.token)).send({ version: 1 });
+    assert.equal(publishInvalidBody.status, 400);
+    const publishRollback = await request(app).post(`/api/customer/agents/${agentId}/publish`)
+      .set(auth(account.token)).send({});
+    assert.equal(publishRollback.status, 200);
+    assert.equal(publishRollback.body.agent.published_version_number, 3);
+    await assert.rejects(run(
+      "UPDATE customer_agent_publications SET published_at = CURRENT_TIMESTAMP WHERE agent_id = ?",
+      [agentId],
+    ), /customer_agent_publications_are_immutable/);
+    await assert.rejects(run(
+      "DELETE FROM customer_agent_publications WHERE agent_id = ?",
+      [agentId],
+    ), /customer_agent_publications_are_immutable/);
+    await assert.rejects(run(
+      "UPDATE customer_agent_versions SET name = 'tampered' WHERE agent_id = ? AND version_number = 1",
+      [agentId],
+    ), /customer_agent_versions_are_immutable/);
+    await assert.rejects(run(
+      "DELETE FROM customer_agent_versions WHERE agent_id = ? AND version_number = 1",
+      [agentId],
+    ), /customer_agent_versions_are_immutable/);
+
     const archive = await request(app).delete(`/api/customer/agents/${agentId}`).set(auth(account.token));
     assert.equal(archive.status, 200);
     assert.equal(archive.body.archived, true);
@@ -541,6 +648,43 @@ describe("customer account and tenant routes", function () {
     assert.equal(archivedRead.status, 404);
     const list = await request(app).get("/api/customer/agents").set(auth(account.token));
     assert.equal(list.body.agents.length, 0);
+  });
+
+  it("scopes agent version history and rollback to an owner workspace", async () => {
+    const owner = await register("version-owner@example.test", "Version workspace");
+    const other = await register("version-other@example.test", "Other workspace");
+    const agent = await createAgent(owner.token, "Versioned agent");
+    const changed = await request(app).patch(`/api/customer/agents/${agent.id}`)
+      .set(auth(owner.token)).send({ name: "Versioned agent v2" });
+    assert.equal(changed.status, 200);
+
+    const foreignHistory = await request(app).get(`/api/customer/agents/${agent.id}/versions`).set(auth(other.token));
+    assert.equal(foreignHistory.status, 404);
+    const foreignRollback = await request(app).post(`/api/customer/agents/${agent.id}/rollback`)
+      .set(auth(other.token)).send({ version: 1 });
+    assert.equal(foreignRollback.status, 404);
+    const foreignPublish = await request(app).post(`/api/customer/agents/${agent.id}/publish`)
+      .set(auth(other.token)).send({});
+    assert.equal(foreignPublish.status, 404);
+
+    const member = await register("version-member@example.test", "Member workspace");
+    await run(`INSERT INTO organization_memberships (organization_id, user_id, role)
+      VALUES (?, ?, 'member')`, [owner.organization.id, member.user.id]);
+    const memberLogin = await request(app).post("/api/customer/login").send({
+      email: "version-member@example.test",
+      password: "correct horse battery staple 42",
+      organization_id: owner.organization.id,
+    });
+    assert.equal(memberLogin.status, 200);
+    const memberRollback = await request(app).post(`/api/customer/agents/${agent.id}/rollback`)
+      .set(auth(memberLogin.body.token)).send({ version: 1 });
+    assert.equal(memberRollback.status, 403);
+    const memberPublish = await request(app).post(`/api/customer/agents/${agent.id}/publish`)
+      .set(auth(memberLogin.body.token)).send({});
+    assert.equal(memberPublish.status, 403);
+    const invalidRollback = await request(app).post(`/api/customer/agents/${agent.id}/rollback`)
+      .set(auth(owner.token)).send({ version: "1", organization_id: other.organization.id });
+    assert.equal(invalidRollback.status, 400);
   });
 
   it("isolates call, transcript, recording metadata, and usage by organization", async () => {
@@ -638,14 +782,17 @@ describe("customer account and tenant routes", function () {
     assert.equal(initiationCount, 1);
 
     const savedCall = await new Promise((resolve, reject) => {
-      database.db.get("SELECT organization_id, customer_agent_id, status FROM calls WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
+      database.db.get("SELECT organization_id, customer_agent_id, customer_agent_version_id, status FROM calls WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
     });
     assert.equal(savedCall.organization_id, owner.organization.id);
     assert.equal(savedCall.customer_agent_id, agent.id);
+    assert.equal(typeof savedCall.customer_agent_version_id, "string");
+    assert.equal(first.body.call.customer_agent_version_id, savedCall.customer_agent_version_id);
     const savedUsage = await new Promise((resolve, reject) => {
-      database.db.get("SELECT status FROM customer_call_usage WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
+      database.db.get("SELECT status, customer_agent_version_id FROM customer_call_usage WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
     });
     assert.equal(savedUsage.status, "submitted");
+    assert.equal(savedUsage.customer_agent_version_id, savedCall.customer_agent_version_id);
     await database.updateCallStatus(first.body.call.call_sid, "completed", {
       duration: 37,
       call_summary: "Mocked lifecycle persistence only",

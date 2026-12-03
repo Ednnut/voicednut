@@ -262,17 +262,63 @@ class EnhancedDatabase {
                 system_prompt TEXT NOT NULL,
                 first_message TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'active', 'archived')),
+                published_version_id TEXT,
+                published_at DATETIME,
+                published_by TEXT,
                 created_by TEXT NOT NULL,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
                 FOREIGN KEY(created_by) REFERENCES customer_users(id)
             )`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_versions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                version_number INTEGER NOT NULL CHECK(version_number > 0),
+                name TEXT NOT NULL,
+                description TEXT,
+                system_prompt TEXT NOT NULL,
+                first_message TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                rollback_of_version_id TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(agent_id, version_number),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_versions_no_update
+                BEFORE UPDATE ON customer_agent_versions
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_versions_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_versions_no_delete
+                BEFORE DELETE ON customer_agent_versions
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_versions_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_publications (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                version_id TEXT NOT NULL,
+                published_by TEXT NOT NULL,
+                published_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(agent_id, version_id),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(version_id) REFERENCES customer_agent_versions(id) ON DELETE RESTRICT,
+                FOREIGN KEY(published_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_publications_no_update
+                BEFORE UPDATE ON customer_agent_publications
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_publications_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_publications_no_delete
+                BEFORE DELETE ON customer_agent_publications
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_publications_are_immutable'); END`,
             `CREATE TABLE IF NOT EXISTS customer_call_usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 organization_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
                 customer_agent_id TEXT NOT NULL,
+                customer_agent_version_id TEXT,
                 idempotency_key_hash TEXT NOT NULL,
                 request_hash TEXT NOT NULL,
                 call_sid TEXT NOT NULL UNIQUE,
@@ -950,8 +996,10 @@ class EnhancedDatabase {
 
         await this.ensureCallColumns([
             'digit_summary', 'digit_count', 'last_otp', 'last_otp_masked', 'direction',
-            'organization_id', 'customer_agent_id',
+            'organization_id', 'customer_agent_id', 'customer_agent_version_id',
         ]);
+        await this.ensureCustomerAgentVersionColumns();
+        await this.ensureCustomerAgentPublishColumns();
         await this.ensureTemplateColumns([
             'version',
             'objective_tags',
@@ -1005,6 +1053,8 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_calls_organization_created ON calls(organization_id, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_customer_call_usage_org_created ON customer_call_usage(organization_id, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agents_organization ON customer_agents(organization_id, status, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agent_versions_org_agent ON customer_agent_versions(organization_id, agent_id, version_number DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agent_publications_org_agent ON customer_agent_publications(organization_id, agent_id, published_at DESC)',
             'CREATE INDEX IF NOT EXISTS idx_organization_memberships_user ON organization_memberships(user_id, status)',
             'CREATE INDEX IF NOT EXISTS idx_customer_session_revocations_expiry ON customer_session_revocations(expires_at)',
             'CREATE INDEX IF NOT EXISTS idx_customer_auth_tokens_user_purpose ON customer_auth_tokens(user_id, purpose, expires_at)',
@@ -1223,7 +1273,62 @@ class EnhancedDatabase {
                 await addColumn('organization_id', 'TEXT');
             } else if (column === 'customer_agent_id') {
                 await addColumn('customer_agent_id', 'TEXT');
+            } else if (column === 'customer_agent_version_id') {
+                await addColumn('customer_agent_version_id', 'TEXT');
             }
+        }
+    }
+
+    async ensureCustomerAgentVersionColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(customer_call_usage)', (error, rows) => {
+                if (error) reject(error);
+                else resolve(rows || []);
+            });
+        });
+        if (!existing.some((column) => column.name === 'customer_agent_version_id')) {
+            await new Promise((resolve, reject) => {
+                this.db.run('ALTER TABLE customer_call_usage ADD COLUMN customer_agent_version_id TEXT', (error) => error ? reject(error) : resolve());
+            });
+        }
+
+        // Existing mutable agents get a truthful baseline snapshot only. Historical edits and
+        // historical calls are not reconstructed; the latter remain unversioned (NULL).
+        await new Promise((resolve, reject) => {
+            this.db.run(`
+                INSERT OR IGNORE INTO customer_agent_versions (
+                    id, organization_id, agent_id, version_number, name, description,
+                    system_prompt, first_message, created_by, created_at
+                )
+                SELECT lower(hex(randomblob(16))), a.organization_id, a.id, 1,
+                    a.name, a.description, a.system_prompt, a.first_message, a.created_by,
+                    COALESCE(a.updated_at, a.created_at, CURRENT_TIMESTAMP)
+                FROM customer_agents a
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM customer_agent_versions v WHERE v.agent_id = a.id
+                )
+            `, (error) => error ? reject(error) : resolve());
+        });
+    }
+
+    async ensureCustomerAgentPublishColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(customer_agents)', (error, rows) => {
+                if (error) reject(error);
+                else resolve(rows || []);
+            });
+        });
+        const names = new Set(existing.map((column) => column.name));
+        const additions = [
+            ['published_version_id', 'TEXT'],
+            ['published_at', 'DATETIME'],
+            ['published_by', 'TEXT'],
+        ];
+        for (const [name, type] of additions) {
+            if (names.has(name)) continue;
+            await new Promise((resolve, reject) => {
+                this.db.run(`ALTER TABLE customer_agents ADD COLUMN ${name} ${type}`, (error) => error ? reject(error) : resolve());
+            });
         }
     }
 
@@ -1343,6 +1448,7 @@ class EnhancedDatabase {
             status = 'initiated',
             organization_id = null,
             customer_agent_id = null,
+            customer_agent_version_id = null,
         } = callData;
         
         return new Promise((resolve, reject) => {
@@ -1350,9 +1456,9 @@ class EnhancedDatabase {
                 INSERT INTO calls (
                     call_sid, phone_number, prompt, first_message, 
                     user_chat_id, status, business_context, generated_functions, direction,
-                    organization_id, customer_agent_id
+                    organization_id, customer_agent_id, customer_agent_version_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
             
             stmt.run([
@@ -1367,6 +1473,7 @@ class EnhancedDatabase {
                 direction,
                 organization_id,
                 customer_agent_id,
+                customer_agent_version_id,
             ], function(err) {
                 if (err) {
                     reject(err);
@@ -1382,6 +1489,7 @@ class EnhancedDatabase {
         const organizationId = String(payload.organization_id || '').trim();
         const userId = String(payload.user_id || '').trim();
         const customerAgentId = String(payload.customer_agent_id || '').trim();
+        const customerAgentVersionId = String(payload.customer_agent_version_id || '').trim() || null;
         const idempotencyKeyHash = String(payload.idempotency_key_hash || '').trim();
         const requestHash = String(payload.request_hash || '').trim();
         const callSid = String(payload.call_sid || '').trim();
@@ -1401,9 +1509,9 @@ class EnhancedDatabase {
             const sql = `
                 INSERT OR IGNORE INTO customer_call_usage (
                     organization_id, user_id, customer_agent_id,
-                    idempotency_key_hash, request_hash, call_sid, provider, status
+                    customer_agent_version_id, idempotency_key_hash, request_hash, call_sid, provider, status
                 )
-                SELECT ?, ?, ?, ?, ?, ?, 'speko', 'reserved'
+                SELECT ?, ?, ?, ?, ?, ?, ?, 'speko', 'reserved'
                 WHERE (
                     SELECT COUNT(*) FROM customer_call_usage
                     WHERE organization_id = ?
@@ -1414,6 +1522,7 @@ class EnhancedDatabase {
                 organizationId,
                 userId,
                 customerAgentId,
+                customerAgentVersionId,
                 idempotencyKeyHash,
                 requestHash,
                 callSid,

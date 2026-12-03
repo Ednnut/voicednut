@@ -127,6 +127,140 @@ describe("outbound call attempt lookup", () => {
 });
 
 describe("outbound idempotency terminal failure response", () => {
+  it("maps a validated outbound request and accepted call result without changing provider identity", async () => {
+    let submitted;
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId, extra = {}) {
+        res.status(status).json({ error: code, message, request_id: requestId, ...extra });
+      },
+      resolveHost: (req) => req.headers.host,
+      config: { server: { hostname: "fallback.example.test" } },
+      placeOutboundCall: async (payload, host, requestId) => {
+        submitted = { payload, host, requestId };
+        return {
+          callId: "speko_call_accepted_1",
+          callStatus: "initiated",
+          provider: "speko",
+          idempotentReplay: false,
+          requestId,
+          warnings: [],
+          functionSystem: {
+            context: { flow: "general" },
+            functions: [{ function: { name: "safe_lookup" } }],
+          },
+        };
+      },
+      buildErrorDetails: () => ({}),
+      getCurrentProvider: () => "twilio",
+    });
+    const res = response();
+
+    await handler({
+      body: {
+        number: "+12015550123",
+        prompt: "Answer the caller's question.",
+        first_message: "Hello there.",
+        customer_name: "Test Caller",
+        idempotency_key: "body-attempt-key-123",
+        preferred_provider: "speko",
+      },
+      headers: { host: "api.example.test", "idempotency-key": "header-attempt-key-123" },
+      requestId: "request-call-123",
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(submitted, {
+      payload: {
+        number: "+12015550123",
+        prompt: "Answer the caller's question.",
+        first_message: "Hello there.",
+        idempotency_key: "body-attempt-key-123",
+        user_chat_id: undefined,
+        customer_name: "Test Caller",
+        business_id: undefined,
+        script: undefined,
+        script_id: undefined,
+        script_version: undefined,
+        call_profile: undefined,
+        attached_profile: undefined,
+        auto_attach_profile: undefined,
+        profile_lock_mode: undefined,
+        conversation_profile: undefined,
+        conversation_profile_lock: undefined,
+        profile_confidence_gate: undefined,
+        purpose: undefined,
+        preferred_provider: "speko",
+        emotion: undefined,
+        urgency: undefined,
+        technical_level: undefined,
+        voice_model: undefined,
+        collection_profile: undefined,
+        collection_expected_length: undefined,
+        collection_timeout_s: undefined,
+        collection_max_retries: undefined,
+        collection_mask_for_gpt: undefined,
+        collection_speak_confirmation: undefined,
+        payment_enabled: undefined,
+        payment_connector: undefined,
+        payment_amount: undefined,
+        payment_currency: undefined,
+        payment_description: undefined,
+        payment_start_message: undefined,
+        payment_success_message: undefined,
+        payment_failure_message: undefined,
+        payment_retry_message: undefined,
+        payment_policy: undefined,
+        speko_options: undefined,
+        speko_agent_id: undefined,
+        speko_agent_version: undefined,
+      },
+      host: "api.example.test",
+      requestId: "request-call-123",
+    });
+    assert.deepEqual(res.body, {
+      success: true,
+      call_sid: "speko_call_accepted_1",
+      to: "+12015550123",
+      status: "initiated",
+      deduped: false,
+      warnings: [],
+      provider: "speko",
+      request_id: "request-call-123",
+      business_context: { flow: "general" },
+      generated_functions: 1,
+      function_types: ["safe_lookup"],
+      enhanced_webhooks: true,
+    });
+  });
+
+  it("rejects invalid outbound inputs before invoking the call provider", async () => {
+    let submissions = 0;
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId) {
+        res.status(status).json({ error: code, message, request_id: requestId });
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => { submissions += 1; },
+      buildErrorDetails: () => ({}),
+    });
+
+    const invalidPhone = response();
+    await handler({
+      body: { number: "2015550123", prompt: "Prompt", first_message: "Hello" },
+      headers: {},
+      requestId: "request-invalid-phone",
+    }, invalidPhone);
+    assert.equal(invalidPhone.statusCode, 400);
+    assert.equal(invalidPhone.body.error, "invalid_phone_number");
+
+    const missingInstructions = response();
+    await handler({ body: { number: "+12015550123" }, headers: {} }, missingInstructions);
+    assert.equal(missingInstructions.statusCode, 400);
+    assert.equal(missingInstructions.body.error, "validation_error");
+    assert.equal(submissions, 0);
+  });
+
   it("returns an explicit safe 409 for a previously failed attempt", async () => {
     const handler = __testables.createOutboundCallHandler({
       sendApiError(res, status, code, message, requestId, extra = {}) {

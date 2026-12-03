@@ -13,6 +13,7 @@
     "smoke:stripe": "node scripts/stripe-smoke.js",
     "preflight:provider": "node scripts/provider-preflight.js",
     "preflight:speko-staging": "node scripts/speko-staging-preflight.js",
+    "preflight:customer-auth": "node scripts/customer-auth-preflight.js",
     "dev": "nodemon .",
     "start": "node .",
     "setup": "node setup-env.js"

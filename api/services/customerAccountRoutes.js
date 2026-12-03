@@ -42,6 +42,34 @@ function execute(db, sql, values = []) {
   });
 }
 
+async function insertCustomerAgentVersion(db, agent, createdBy, rollbackOfVersionId = null) {
+  const sequence = await queryOne(db, `
+    SELECT COALESCE(MAX(version_number), 0) + 1 AS next_version
+    FROM customer_agent_versions
+    WHERE organization_id = ? AND agent_id = ?
+  `, [agent.organization_id, agent.id]);
+  const version = Math.max(1, Number(sequence?.next_version) || 1);
+  const id = crypto.randomUUID();
+  await execute(db, `
+    INSERT INTO customer_agent_versions (
+      id, organization_id, agent_id, version_number, name, description,
+      system_prompt, first_message, created_by, rollback_of_version_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    id,
+    agent.organization_id,
+    agent.id,
+    version,
+    agent.name,
+    agent.description || null,
+    agent.system_prompt,
+    agent.first_message,
+    createdBy,
+    rollbackOfVersionId,
+  ]);
+  return { id, version_number: version };
+}
+
 function openSqlite(filename) {
   return new Promise((resolve, reject) => {
     const db = new sqlite3.Database(filename, (error) => error ? reject(error) : resolve(db));
@@ -864,11 +892,22 @@ function createCustomerAccountRouter(options = {}) {
   router.get("/agents", async (req, res) => {
     try {
       const agents = await queryAll(rawDb(), `
-        SELECT id, name, description, system_prompt, first_message, status,
-          created_by, created_at, updated_at
-        FROM customer_agents
-        WHERE organization_id = ? AND status != 'archived'
-        ORDER BY created_at DESC, id DESC
+        SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+          a.created_by, a.created_at, a.updated_at, latest.version_number,
+          published.version_number AS published_version_number, a.published_at,
+          CASE WHEN latest.id IS NULL OR published.id IS NULL OR latest.id != published.id THEN 1 ELSE 0 END AS has_unpublished_changes
+        FROM customer_agents a
+        LEFT JOIN customer_agent_versions latest
+          ON latest.agent_id = a.id AND latest.organization_id = a.organization_id
+          AND latest.version_number = (
+            SELECT MAX(v.version_number) FROM customer_agent_versions v
+            WHERE v.agent_id = a.id AND v.organization_id = a.organization_id
+          )
+        LEFT JOIN customer_agent_versions published
+          ON published.id = a.published_version_id AND published.agent_id = a.id
+          AND published.organization_id = a.organization_id
+        WHERE a.organization_id = ? AND a.status != 'archived'
+        ORDER BY a.created_at DESC, a.id DESC
       `, [req.customer.organizationId]);
       return res.json({ success: true, agents, request_id: req.requestId || null });
     } catch (error) {
@@ -883,15 +922,27 @@ function createCustomerAccountRouter(options = {}) {
     const { name, description, system_prompt: systemPrompt, first_message: firstMessage } = validation.values;
     try {
       const id = crypto.randomUUID();
-      await execute(rawDb(), `
-        INSERT INTO customer_agents (
-          id, organization_id, name, description, system_prompt, first_message, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `, [id, req.customer.organizationId, name, description || null, systemPrompt, firstMessage, req.customer.userId]);
-      const agent = await queryOne(rawDb(), `
-        SELECT id, name, description, system_prompt, first_message, status, created_by, created_at, updated_at
-        FROM customer_agents WHERE id = ? AND organization_id = ?
-      `, [id, req.customer.organizationId]);
+      const database = getDatabase();
+      const agent = await withRegistrationTransaction(database, rawDb(), async (transactionDb) => {
+        await execute(transactionDb, `
+          INSERT INTO customer_agents (
+            id, organization_id, name, description, system_prompt, first_message, created_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `, [id, req.customer.organizationId, name, description || null, systemPrompt, firstMessage, req.customer.userId]);
+        const created = await queryOne(transactionDb, `
+          SELECT id, organization_id, name, description, system_prompt, first_message,
+            status, created_by, created_at, updated_at
+          FROM customer_agents WHERE id = ? AND organization_id = ?
+        `, [id, req.customer.organizationId]);
+        const revision = await insertCustomerAgentVersion(transactionDb, created, req.customer.userId);
+        return {
+          ...created,
+          version_number: revision.version_number,
+          published_version_number: null,
+          published_at: null,
+          has_unpublished_changes: 1,
+        };
+      });
       return res.status(201).json({ success: true, agent, request_id: req.requestId || null });
     } catch (error) {
       console.error("customer_agent_create_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
@@ -902,8 +953,21 @@ function createCustomerAccountRouter(options = {}) {
   router.get("/agents/:agentId", async (req, res) => {
     try {
       const agent = await queryOne(rawDb(), `
-        SELECT id, name, description, system_prompt, first_message, status, created_by, created_at, updated_at
-        FROM customer_agents WHERE id = ? AND organization_id = ? AND status != 'archived'
+        SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+          a.created_by, a.created_at, a.updated_at, latest.version_number,
+          published.version_number AS published_version_number, a.published_at,
+          CASE WHEN latest.id IS NULL OR published.id IS NULL OR latest.id != published.id THEN 1 ELSE 0 END AS has_unpublished_changes
+        FROM customer_agents a
+        LEFT JOIN customer_agent_versions latest
+          ON latest.agent_id = a.id AND latest.organization_id = a.organization_id
+          AND latest.version_number = (
+            SELECT MAX(v.version_number) FROM customer_agent_versions v
+            WHERE v.agent_id = a.id AND v.organization_id = a.organization_id
+          )
+        LEFT JOIN customer_agent_versions published
+          ON published.id = a.published_version_id AND published.agent_id = a.id
+          AND published.organization_id = a.organization_id
+        WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
       `, [req.params.agentId, req.customer.organizationId]);
       if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
       return res.json({ success: true, agent, request_id: req.requestId || null });
@@ -937,27 +1001,192 @@ function createCustomerAccountRouter(options = {}) {
         : `length(CAST(${column} AS BLOB))`;
     });
     try {
-      const result = await execute(rawDb(), `
-        UPDATE customer_agents SET ${updates.join(", ")}
-        WHERE id = ? AND organization_id = ? AND status != 'archived'
-          AND (${sizeExpressions.join(" + ")}) <= ?
-      `, [...values, ...sizeValues, MAX_CUSTOMER_AGENT_CONFIG_BYTES]);
-      if (!result.changes) {
-        const exists = await queryOne(rawDb(), `
-          SELECT id FROM customer_agents
+      const database = getDatabase();
+      const updateResult = await withRegistrationTransaction(database, rawDb(), async (transactionDb) => {
+        const result = await execute(transactionDb, `
+          UPDATE customer_agents SET ${updates.join(", ")}
           WHERE id = ? AND organization_id = ? AND status != 'archived'
+            AND (${sizeExpressions.join(" + ")}) <= ?
+        `, [...values, ...sizeValues, MAX_CUSTOMER_AGENT_CONFIG_BYTES]);
+        if (!result.changes) {
+          const exists = await queryOne(transactionDb, `
+            SELECT id FROM customer_agents
+            WHERE id = ? AND organization_id = ? AND status != 'archived'
+          `, [req.params.agentId, req.customer.organizationId]);
+          return { exists: Boolean(exists), tooLarge: Boolean(exists) };
+        }
+        const agent = await queryOne(transactionDb, `
+          SELECT a.id, a.organization_id, a.name, a.description, a.system_prompt, a.first_message,
+            a.status, a.created_by, a.created_at, a.updated_at, a.published_at,
+            published.version_number AS published_version_number
+          FROM customer_agents a
+          LEFT JOIN customer_agent_versions published
+            ON published.id = a.published_version_id AND published.agent_id = a.id
+            AND published.organization_id = a.organization_id
+          WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
         `, [req.params.agentId, req.customer.organizationId]);
-        if (!exists) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+        const revision = await insertCustomerAgentVersion(transactionDb, agent, req.customer.userId);
+        return { agent: { ...agent, version_number: revision.version_number, has_unpublished_changes: 1 } };
+      });
+      if (!updateResult.agent) {
+        if (!updateResult.exists) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
         return sendError(res, 400, "agent_configuration_too_large", `Agent configuration must be no larger than ${MAX_CUSTOMER_AGENT_CONFIG_BYTES} UTF-8 bytes`);
       }
-      const agent = await queryOne(rawDb(), `
-        SELECT id, name, description, system_prompt, first_message, status, created_by, created_at, updated_at
-        FROM customer_agents WHERE id = ? AND organization_id = ?
-      `, [req.params.agentId, req.customer.organizationId]);
-      return res.json({ success: true, agent, request_id: req.requestId || null });
+      return res.json({ success: true, agent: updateResult.agent, request_id: req.requestId || null });
     } catch (error) {
       console.error("customer_agent_update_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
       return sendError(res, 500, "customer_agent_update_failed", "Unable to update agent");
+    }
+  });
+
+  router.get("/agents/:agentId/versions", async (req, res) => {
+    try {
+      const agent = await queryOne(rawDb(), `
+        SELECT id FROM customer_agents
+        WHERE id = ? AND organization_id = ? AND status != 'archived'
+      `, [req.params.agentId, req.customer.organizationId]);
+      if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      const versions = await queryAll(rawDb(), `
+        SELECT v.id, v.version_number, v.name, v.description, v.system_prompt,
+          v.first_message, v.created_by, v.created_at,
+          source.version_number AS rollback_of_version,
+          p.published_at,
+          CASE WHEN a.published_version_id = v.id THEN 1 ELSE 0 END AS is_published
+        FROM customer_agent_versions v
+        JOIN customer_agents a
+          ON a.id = v.agent_id AND a.organization_id = v.organization_id
+        LEFT JOIN customer_agent_publications p
+          ON p.version_id = v.id AND p.agent_id = v.agent_id
+          AND p.organization_id = v.organization_id
+        LEFT JOIN customer_agent_versions source
+          ON source.id = v.rollback_of_version_id
+          AND source.organization_id = v.organization_id
+        WHERE v.agent_id = ? AND v.organization_id = ?
+        ORDER BY v.version_number DESC
+      `, [req.params.agentId, req.customer.organizationId]);
+      return res.json({ success: true, versions, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_versions_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_versions_load_failed", "Unable to load agent versions");
+    }
+  });
+
+  router.post("/agents/:agentId/publish", requireOwner, async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).length !== 0) {
+      return sendError(res, 400, "validation_error", "Publishing does not accept configuration fields");
+    }
+    try {
+      const database = getDatabase();
+      const result = await withRegistrationTransaction(database, rawDb(), async (transactionDb) => {
+        const agent = await queryOne(transactionDb, `
+          SELECT id, organization_id, published_version_id
+          FROM customer_agents
+          WHERE id = ? AND organization_id = ? AND status != 'archived'
+        `, [req.params.agentId, req.customer.organizationId]);
+        if (!agent) return { error: "customer_agent_not_found" };
+        const latest = await queryOne(transactionDb, `
+          SELECT id, version_number
+          FROM customer_agent_versions
+          WHERE agent_id = ? AND organization_id = ?
+          ORDER BY version_number DESC LIMIT 1
+        `, [agent.id, req.customer.organizationId]);
+        if (!latest) return { error: "customer_agent_version_not_found" };
+        if (agent.published_version_id !== latest.id) {
+          await execute(transactionDb, `
+            INSERT OR IGNORE INTO customer_agent_publications (
+              id, organization_id, agent_id, version_id, published_by
+            ) VALUES (?, ?, ?, ?, ?)
+          `, [crypto.randomUUID(), req.customer.organizationId, agent.id, latest.id, req.customer.userId]);
+          await execute(transactionDb, `
+            UPDATE customer_agents
+            SET published_version_id = ?, published_at = CURRENT_TIMESTAMP,
+              published_by = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND organization_id = ? AND status != 'archived'
+          `, [latest.id, req.customer.userId, agent.id, req.customer.organizationId]);
+        }
+        const published = await queryOne(transactionDb, `
+          SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+            a.created_by, a.created_at, a.updated_at, latest.version_number,
+            current.version_number AS published_version_number, a.published_at,
+            CASE WHEN latest.id IS NULL OR current.id IS NULL OR latest.id != current.id THEN 1 ELSE 0 END AS has_unpublished_changes
+          FROM customer_agents a
+          LEFT JOIN customer_agent_versions latest
+            ON latest.agent_id = a.id AND latest.organization_id = a.organization_id
+            AND latest.version_number = (
+              SELECT MAX(v.version_number) FROM customer_agent_versions v
+              WHERE v.agent_id = a.id AND v.organization_id = a.organization_id
+            )
+          LEFT JOIN customer_agent_versions current
+            ON current.id = a.published_version_id AND current.agent_id = a.id
+            AND current.organization_id = a.organization_id
+          WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
+        `, [agent.id, req.customer.organizationId]);
+        return { agent: published, published_version_id: latest.id };
+      });
+      if (result.error) return sendError(res, 404, result.error, "Agent not found");
+      return res.json({ success: true, ...result, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_publish_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_publish_failed", "Unable to publish agent configuration");
+    }
+  });
+
+  router.post("/agents/:agentId/rollback", requireOwner, async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).length !== 1 ||
+        !Number.isSafeInteger(req.body.version) || req.body.version < 1) {
+      return sendError(res, 400, "validation_error", "A positive version number is required");
+    }
+    try {
+      const database = getDatabase();
+      const result = await withRegistrationTransaction(database, rawDb(), async (transactionDb) => {
+        const agent = await queryOne(transactionDb, `
+          SELECT id, organization_id, status
+          FROM customer_agents
+          WHERE id = ? AND organization_id = ? AND status != 'archived'
+        `, [req.params.agentId, req.customer.organizationId]);
+        if (!agent) return { error: "customer_agent_not_found" };
+        const source = await queryOne(transactionDb, `
+          SELECT id, name, description, system_prompt, first_message
+          FROM customer_agent_versions
+          WHERE agent_id = ? AND organization_id = ? AND version_number = ?
+        `, [req.params.agentId, req.customer.organizationId, req.body.version]);
+        if (!source) return { error: "customer_agent_version_not_found" };
+        const restored = {
+          ...source,
+          organization_id: req.customer.organizationId,
+          id: agent.id,
+        };
+        const revision = await insertCustomerAgentVersion(
+          transactionDb,
+          restored,
+          req.customer.userId,
+          source.id,
+        );
+        await execute(transactionDb, `
+          UPDATE customer_agents
+          SET name = ?, description = ?, system_prompt = ?, first_message = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND organization_id = ? AND status != 'archived'
+        `, [source.name, source.description, source.system_prompt, source.first_message, agent.id, req.customer.organizationId]);
+        const restoredAgent = await queryOne(transactionDb, `
+          SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+            a.created_by, a.created_at, a.updated_at, a.published_at,
+            published.version_number AS published_version_number
+          FROM customer_agents a
+          LEFT JOIN customer_agent_versions published
+            ON published.id = a.published_version_id AND published.agent_id = a.id
+            AND published.organization_id = a.organization_id
+          WHERE a.id = ? AND a.organization_id = ?
+        `, [agent.id, req.customer.organizationId]);
+        return {
+          agent: { ...restoredAgent, version_number: revision.version_number, has_unpublished_changes: 1 },
+          rolled_back_from_version: req.body.version,
+        };
+      });
+      if (result.error) return sendError(res, 404, result.error, result.error === "customer_agent_not_found" ? "Agent not found" : "Agent version not found");
+      return res.json({ success: true, ...result, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_rollback_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_rollback_failed", "Unable to roll back agent configuration");
     }
   });
 
@@ -1010,9 +1239,13 @@ function createCustomerAccountRouter(options = {}) {
     let agent;
     try {
       agent = await queryOne(rawDb(), `
-        SELECT id, name, system_prompt, first_message, updated_at
-        FROM customer_agents
-        WHERE id = ? AND organization_id = ? AND status != 'archived'
+        SELECT a.id, a.name, a.system_prompt, a.first_message, a.updated_at,
+          v.id AS customer_agent_version_id, v.version_number
+        FROM customer_agents a
+        JOIN customer_agent_versions v
+          ON v.agent_id = a.id AND v.organization_id = a.organization_id
+        WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
+        ORDER BY v.version_number DESC
         LIMIT 1
       `, [req.params.agentId, req.customer.organizationId]);
     } catch (error) {
@@ -1058,6 +1291,7 @@ function createCustomerAccountRouter(options = {}) {
         organization_id: req.customer.organizationId,
         user_id: req.customer.userId,
         customer_agent_id: agent.id,
+        customer_agent_version_id: agent.customer_agent_version_id,
         idempotency_key_hash: idempotencyKeyHash,
         request_hash: requestHash,
         call_sid: callSid,
@@ -1081,17 +1315,23 @@ function createCustomerAccountRouter(options = {}) {
     if (["submitted", "completed"].includes(existingUsageStatus)) {
       try {
         const existingCall = await queryOne(rawDb(), `
-          SELECT call_sid, status FROM calls
+          SELECT call_sid, status, customer_agent_version_id FROM calls
           WHERE call_sid = ? AND organization_id = ? AND customer_agent_id = ?
           LIMIT 1
         `, [callSid, req.customer.organizationId, agent.id]);
-        if (!existingCall) {
+        if (!existingCall || (existingCall.customer_agent_version_id || null) !==
+            (reservation.row.customer_agent_version_id || null)) {
           await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "uncertain");
           return sendError(res, 503, "customer_call_outcome_unknown", "The saved call record is incomplete; retry with the same Idempotency-Key");
         }
         return res.json({
           success: true,
-          call: { call_sid: existingCall.call_sid, status: existingCall.status, provider: "speko" },
+          call: {
+            call_sid: existingCall.call_sid,
+            status: existingCall.status,
+            provider: "speko",
+            customer_agent_version_id: existingCall.customer_agent_version_id || null,
+          },
           replayed: true,
           request_id: req.requestId || null,
         });
@@ -1115,6 +1355,7 @@ function createCustomerAccountRouter(options = {}) {
         ownership: {
           organization_id: req.customer.organizationId,
           customer_agent_id: agent.id,
+          customer_agent_version_id: reservation.row.customer_agent_version_id || null,
           customer_user_id: req.customer.userId,
         },
       });
@@ -1124,18 +1365,24 @@ function createCustomerAccountRouter(options = {}) {
         return sendError(res, 503, "customer_call_outcome_unknown", "The provider result could not be matched to this workspace call; retry with the same Idempotency-Key");
       }
       const persistedCall = await queryOne(rawDb(), `
-        SELECT call_sid, status FROM calls
+        SELECT call_sid, status, customer_agent_version_id FROM calls
         WHERE call_sid = ? AND organization_id = ? AND customer_agent_id = ?
         LIMIT 1
       `, [callSid, req.customer.organizationId, agent.id]);
-      if (!persistedCall) {
+      if (!persistedCall || (persistedCall.customer_agent_version_id || null) !==
+          (reservation.row.customer_agent_version_id || null)) {
         await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "uncertain");
         return sendError(res, 503, "customer_call_outcome_unknown", "The call was submitted but its workspace record could not be verified; retry with the same Idempotency-Key");
       }
       await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "submitted");
       return res.status(201).json({
         success: true,
-        call: { call_sid: callSid, status: persistedCall.status || result.callStatus || "queued", provider: "speko" },
+        call: {
+          call_sid: callSid,
+          status: persistedCall.status || result.callStatus || "queued",
+          provider: "speko",
+          customer_agent_version_id: persistedCall.customer_agent_version_id || null,
+        },
         replayed: result.idempotentReplay === true,
         request_id: req.requestId || null,
       });
@@ -1176,7 +1423,7 @@ function createCustomerAccountRouter(options = {}) {
       const calls = await queryAll(rawDb(), `
         SELECT c.call_sid, c.phone_number, c.status, c.direction, c.created_at,
           c.started_at, c.ended_at, c.duration, c.call_summary,
-          c.customer_agent_id, a.name AS agent_name
+          c.customer_agent_id, c.customer_agent_version_id, a.name AS agent_name
         FROM calls c
         LEFT JOIN customer_agents a
           ON a.id = c.customer_agent_id AND a.organization_id = c.organization_id
@@ -1196,7 +1443,7 @@ function createCustomerAccountRouter(options = {}) {
       const call = await queryOne(rawDb(), `
         SELECT c.call_sid, c.phone_number, c.status, c.direction, c.created_at,
           c.started_at, c.ended_at, c.duration, c.call_summary,
-          c.customer_agent_id, a.name AS agent_name
+          c.customer_agent_id, c.customer_agent_version_id, a.name AS agent_name
         FROM calls c
         LEFT JOIN customer_agents a
           ON a.id = c.customer_agent_id AND a.organization_id = c.organization_id

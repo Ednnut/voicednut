@@ -1184,6 +1184,7 @@ async function callFlow(conversation, ctx) {
 
     const activeProvider = providerSnapshot;
     let sharedToolSummary = 'Unavailable';
+    let modelCatalogSummary = null;
     try {
       const toolQuery = new URLSearchParams({ provider: String(activeProvider || '') });
       if (activeProvider === 'speko' && payload.speko_agent_id) {
@@ -1218,7 +1219,6 @@ async function callFlow(conversation, ctx) {
       console.warn('Could not load shared tool capability summary:', error?.code || error?.response?.status || 'unavailable');
     }
     if (activeProvider === 'speko') {
-      let modelCatalogSummary = null;
       try {
         const scriptForRecovery = configuration?.payloadUpdates?.script_id
           ? {
