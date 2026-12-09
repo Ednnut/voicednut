@@ -27,7 +27,11 @@ type DashboardHomeBriefingProps = {
   emailJobs: EmailJob[];
   incidentRows: IncidentRow[];
   openIncidentCount: number;
+  hasIncidentData: boolean;
   queueBacklogTotal: number;
+  hasQueueBacklogData: boolean;
+  hasSuccessfulPoll: boolean;
+  pollFreshnessLabel: string;
   lastSuccessfulPollLabel: string;
 };
 
@@ -190,10 +194,17 @@ const PRIMARY_ACTIONS_BY_ROLE: Record<RoleKey, HomeActionLink[]> = {
   ],
   operator: [
     {
-      id: 'call',
-      title: 'New Call',
-      description: 'Launch the main call workflow without leaving the app home.',
-      to: MINIAPP_COMMAND_ROUTE_CONTRACTS.CALL,
+      id: 'calllog',
+      title: 'Call History',
+      description: 'Investigate recent calls and inspect their record timelines.',
+      to: moduleRoutePath('calllog'),
+      moduleId: 'calllog',
+    },
+    {
+      id: 'health',
+      title: 'System Health',
+      description: 'Review sync freshness and operational posture before taking action.',
+      to: MINIAPP_COMMAND_ROUTE_CONTRACTS.HEALTH,
     },
     {
       id: 'messaging',
@@ -202,17 +213,10 @@ const PRIMARY_ACTIONS_BY_ROLE: Record<RoleKey, HomeActionLink[]> = {
       to: MINIAPP_COMMAND_ROUTE_CONTRACTS.SMS,
     },
     {
-      id: 'calllog',
-      title: 'Call History',
-      description: 'Review recent call lookups and active follow-up timelines.',
-      to: moduleRoutePath('calllog'),
-      moduleId: 'calllog',
-    },
-    {
-      id: 'health',
-      title: 'System Health',
-      description: 'Inspect live health posture before starting the next task.',
-      to: MINIAPP_COMMAND_ROUTE_CONTRACTS.HEALTH,
+      id: 'call',
+      title: 'New Call',
+      description: 'Launch the main call workflow without leaving the app home.',
+      to: MINIAPP_COMMAND_ROUTE_CONTRACTS.CALL,
     },
   ],
   viewer: [
@@ -338,6 +342,23 @@ function buildContinueItems(
     });
   }
 
+  const recentCall = callLogs[0];
+  if (recentCall) {
+    const phone = toText(recentCall.phone_number, 'Recent call');
+    const status = toText(
+      recentCall.status_normalized || recentCall.status,
+      toText(recentCall.ended_reason, 'Updated'),
+    );
+    items.push({
+      id: 'calllog',
+      title: 'Recent call follow-up',
+      detail: `${phone} • ${status}`,
+      value: formatTime(recentCall.updated_at || recentCall.created_at),
+      to: moduleRoutePath('calllog'),
+      moduleId: 'calllog',
+    });
+  }
+
   const recentActivity = activityLog[0];
   if (recentActivity) {
     items.push({
@@ -365,23 +386,6 @@ function buildContinueItems(
     });
   }
 
-  const recentCall = callLogs[0];
-  if (recentCall) {
-    const phone = toText(recentCall.phone_number, 'Recent call');
-    const status = toText(
-      recentCall.status_normalized || recentCall.status,
-      toText(recentCall.ended_reason, 'Updated'),
-    );
-    items.push({
-      id: 'calllog',
-      title: 'Recent call follow-up',
-      detail: `${phone} • ${status}`,
-      value: formatTime(recentCall.updated_at || recentCall.created_at),
-      to: moduleRoutePath('calllog'),
-      moduleId: 'calllog',
-    });
-  }
-
   return items.slice(0, 3);
 }
 
@@ -389,7 +393,9 @@ function buildTaskPresets(args: {
   roleKey: RoleKey;
   visibleModuleIdSet: Set<DashboardModuleId>;
   openIncidentCount: number;
+  hasIncidentData: boolean;
   queueBacklogTotal: number;
+  hasQueueBacklogData: boolean;
   emailJobs: EmailJob[];
   callLogs: CallLogRow[];
   continueItems: ContinueItem[];
@@ -398,7 +404,9 @@ function buildTaskPresets(args: {
     roleKey,
     visibleModuleIdSet,
     openIncidentCount,
+    hasIncidentData,
     queueBacklogTotal,
+    hasQueueBacklogData,
     emailJobs,
     callLogs,
     continueItems,
@@ -411,7 +419,7 @@ function buildTaskPresets(args: {
     presets.push(preset);
   };
 
-  if (openIncidentCount > 0 && visibleModuleIdSet.has('audit')) {
+  if (hasIncidentData && openIncidentCount > 0 && visibleModuleIdSet.has('audit')) {
     addPreset({
       id: 'preset-incidents',
       title: openIncidentCount > 1 ? 'Stabilize active incidents' : 'Resolve the active incident',
@@ -424,7 +432,7 @@ function buildTaskPresets(args: {
     });
   }
 
-  if (queueBacklogTotal > 0 && visibleModuleIdSet.has('ops')) {
+  if (hasQueueBacklogData && queueBacklogTotal > 0 && visibleModuleIdSet.has('ops')) {
     addPreset({
       id: 'preset-backlog',
       title: 'Reduce queue pressure',
@@ -434,19 +442,6 @@ function buildTaskPresets(args: {
       to: moduleRoutePath('ops'),
       actionLabel: 'Review ops',
       moduleId: 'ops',
-    });
-  }
-
-  if (emailJobs[0] && visibleModuleIdSet.has('mailer')) {
-    addPreset({
-      id: 'preset-mailer',
-      title: 'Check delivery health',
-      detail: 'Inspect the latest email send, retry posture, and failure counts in one pass.',
-      signal: formatTime(emailJobs[0].updated_at || emailJobs[0].created_at),
-      kicker: 'Delivery watch',
-      to: moduleRoutePath('mailer'),
-      actionLabel: 'Open mailer',
-      moduleId: 'mailer',
     });
   }
 
@@ -460,6 +455,19 @@ function buildTaskPresets(args: {
       to: moduleRoutePath('calllog'),
       actionLabel: 'Open calls',
       moduleId: 'calllog',
+    });
+  }
+
+  if (emailJobs[0] && visibleModuleIdSet.has('mailer')) {
+    addPreset({
+      id: 'preset-mailer',
+      title: 'Check delivery health',
+      detail: 'Inspect the latest email send, retry posture, and failure counts in one pass.',
+      signal: formatTime(emailJobs[0].updated_at || emailJobs[0].created_at),
+      kicker: 'Delivery watch',
+      to: moduleRoutePath('mailer'),
+      actionLabel: 'Open mailer',
+      moduleId: 'mailer',
     });
   }
 
@@ -517,7 +525,11 @@ export function DashboardHomeBriefing({
   emailJobs,
   incidentRows,
   openIncidentCount,
+  hasIncidentData,
   queueBacklogTotal,
+  hasQueueBacklogData,
+  hasSuccessfulPoll,
+  pollFreshnessLabel,
   lastSuccessfulPollLabel,
 }: DashboardHomeBriefingProps) {
   const roleKey: RoleKey = Object.prototype.hasOwnProperty.call(ROLE_COPY, sessionRole)
@@ -561,12 +573,18 @@ export function DashboardHomeBriefing({
     roleKey,
     visibleModuleIdSet,
     openIncidentCount,
+    hasIncidentData,
     queueBacklogTotal,
+    hasQueueBacklogData,
     emailJobs,
     callLogs,
     continueItems,
   });
-  const homeTone: 'warning' | 'success' = openIncidentCount > 0 ? 'warning' : 'success';
+  const homeTone: 'info' | 'warning' | 'success' = openIncidentCount > 0
+    ? 'warning'
+    : !hasSuccessfulPoll || !hasIncidentData || !hasQueueBacklogData
+      ? 'info'
+      : 'success';
   const {
     commandAccessLevel,
     readyCommandPages,
@@ -579,7 +597,7 @@ export function DashboardHomeBriefing({
   const fallbackLaunchAction = resolvedPrimaryActions[0];
   const launchAction = resolvedPrimaryActions.find((action) => action.id !== fallbackLaunchAction?.id)
     || fallbackLaunchAction;
-  const watchItem: FocusRailItem = openIncidentCount > 0
+  const watchItem: FocusRailItem = hasIncidentData && openIncidentCount > 0
     ? {
         id: 'watch-incidents',
         title: openIncidentCount > 1 ? `${openIncidentCount} incidents open` : 'Incident watch',
@@ -590,7 +608,18 @@ export function DashboardHomeBriefing({
         actionLabel: 'Inspect',
         moduleId: 'audit',
       }
-    : queueBacklogTotal > 0
+    : !hasIncidentData
+      ? {
+          id: 'watch-incidents-unknown',
+          title: 'Incident status unavailable',
+          detail: 'Refresh dashboard data before treating the incident queue as clear.',
+          meta: 'Unknown',
+          to: moduleRoutePath('ops'),
+          eyebrow: 'Watch',
+          actionLabel: 'Check status',
+          moduleId: 'ops',
+        }
+      : hasQueueBacklogData && queueBacklogTotal > 0
       ? {
           id: 'watch-backlog',
           title: `${queueBacklogTotal} queued items waiting`,
@@ -601,7 +630,18 @@ export function DashboardHomeBriefing({
           actionLabel: 'Review',
           moduleId: 'ops',
         }
-      : emailJobs[0]
+      : !hasQueueBacklogData
+        ? {
+            id: 'watch-backlog-unknown',
+            title: 'Queue status unavailable',
+            detail: 'The current snapshot does not include queue counts. Review operations before starting queued work.',
+            meta: 'Unknown',
+            to: moduleRoutePath('ops'),
+            eyebrow: 'Watch',
+            actionLabel: 'Check ops',
+            moduleId: 'ops',
+          }
+        : emailJobs[0]
         ? {
             id: 'watch-mailer',
             title: 'Mailer delivery watch',
@@ -612,16 +652,27 @@ export function DashboardHomeBriefing({
             actionLabel: 'Open',
             moduleId: 'mailer',
           }
-        : {
-            id: 'watch-health',
-            title: 'Runtime posture stable',
-            detail: `Last healthy sync: ${lastSuccessfulPollLabel}. Keep the operations board nearby for drift.`,
-            meta: 'Healthy',
-            to: moduleRoutePath('ops'),
-            eyebrow: 'Watch',
-            actionLabel: 'Monitor',
-            moduleId: 'ops',
-          };
+        : !hasSuccessfulPoll
+          ? {
+              id: 'watch-health-unknown',
+              title: 'System health unknown',
+              detail: 'No successful poll is available yet. Check operations before treating the system as healthy.',
+              meta: 'Unknown',
+              to: moduleRoutePath('ops'),
+              eyebrow: 'Watch',
+              actionLabel: 'Check ops',
+              moduleId: 'ops',
+            }
+          : {
+              id: 'watch-health',
+              title: 'No open incidents reported',
+              detail: `Data age: ${pollFreshnessLabel}. Review operations for the current queue and runtime context.`,
+              meta: 'Snapshot clear',
+              to: moduleRoutePath('ops'),
+              eyebrow: 'Watch',
+              actionLabel: 'Review ops',
+              moduleId: 'ops',
+            };
   const focusRailItems: FocusRailItem[] = [
     resumeItem
       ? {
@@ -667,8 +718,8 @@ export function DashboardHomeBriefing({
         items={[
           { label: 'Role', value: sessionRole },
           { label: 'Ready areas', value: visibleModulesCount },
-          { label: 'Open incidents', value: openIncidentCount },
-          { label: 'Queue backlog', value: queueBacklogTotal },
+          { label: 'Open incidents', value: hasIncidentData ? openIncidentCount : 'Unknown' },
+          { label: 'Queue backlog', value: hasQueueBacklogData ? queueBacklogTotal : 'Unknown' },
         ]}
       />
 
@@ -684,6 +735,10 @@ export function DashboardHomeBriefing({
         </div>
       </div>
 
+      <div className="va-home-focus-heading">
+        <h2>Priority triage</h2>
+        <p>Start with current incidents, recent work, and a safe next step.</p>
+      </div>
       <div className="va-home-focus-rail" aria-label="Operator focus rail">
         {focusRailItems.map((item, index) => (
           <Link
@@ -729,7 +784,9 @@ export function DashboardHomeBriefing({
           statusVariant="info"
           tone="info"
           title="Primary actions"
-          description={`Use the shortest path into the next task. Last healthy sync: ${lastSuccessfulPollLabel}.`}
+          description={hasSuccessfulPoll
+            ? `Use the shortest path into the next task. Data age: ${pollFreshnessLabel} (last successful poll: ${lastSuccessfulPollLabel}).`
+            : 'Use the shortest path into the next task. Live dashboard freshness is unknown until a poll succeeds.'}
         />
         {resolvedPrimaryActions.length > 0 ? (
           <div className="va-home-action-grid" aria-labelledby="va-home-briefing-title">

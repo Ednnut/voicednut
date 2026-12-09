@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   customerApi,
   CustomerAgent,
@@ -23,6 +23,15 @@ type PendingTestCall = {
   number: string;
   idempotencyKey: string;
 };
+
+type CustomerSection = 'overview' | 'agents' | 'calls' | 'settings';
+
+const CUSTOMER_SECTION_ROUTES: { section: CustomerSection; label: string; path: string }[] = [
+  { section: 'overview', label: 'Overview', path: '/customer' },
+  { section: 'agents', label: 'Agents', path: '/customer/agents' },
+  { section: 'calls', label: 'Calls', path: '/customer/calls' },
+  { section: 'settings', label: 'Settings', path: '/customer/settings' },
+];
 
 const PENDING_TEST_CALL_KEY = 'voicednut.customer.pending-test-call.v1';
 
@@ -67,12 +76,14 @@ function errorMessage(error: unknown): string {
 export function CustomerWorkspacePage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const isRegisterRoute = location.pathname.endsWith('/register');
-  const recoveryRoute = location.pathname.endsWith('/verify-email')
+  const routePath = location.pathname.replace(/\/+$/, '') || '/customer';
+  const activeSection = CUSTOMER_SECTION_ROUTES.find((route) => route.path === routePath)?.section || null;
+  const isRegisterRoute = routePath === '/customer/register';
+  const recoveryRoute = routePath.endsWith('/verify-email')
     ? 'verify'
-    : location.pathname.endsWith('/forgot-password')
+    : routePath.endsWith('/forgot-password')
       ? 'forgot'
-      : location.pathname.endsWith('/reset-password')
+      : routePath.endsWith('/reset-password')
         ? 'reset'
         : null;
   const recoveryToken = new URLSearchParams(location.search).get('token') || '';
@@ -149,10 +160,17 @@ export function CustomerWorkspacePage() {
   }, [loadWorkspace, token]);
 
   useEffect(() => {
-    if (token && profile && (location.pathname.endsWith('/login') || location.pathname.endsWith('/register'))) {
+    if (token && profile && (routePath === '/customer/login' || isRegisterRoute)) {
       navigate('/customer', { replace: true });
     }
-  }, [location.pathname, navigate, profile, token]);
+  }, [isRegisterRoute, navigate, profile, routePath, token]);
+
+  useEffect(() => {
+    if (token && profile && !recoveryRoute && !activeSection &&
+      routePath !== '/customer/login' && !isRegisterRoute) {
+      navigate('/customer', { replace: true });
+    }
+  }, [activeSection, isRegisterRoute, navigate, profile, recoveryRoute, routePath, token]);
 
   const memberships = useMemo(() => profile?.memberships || [], [profile]);
 
@@ -171,7 +189,7 @@ export function CustomerWorkspacePage() {
       }
       const result = await customerApi.login({ email: authFields.email, password: authFields.password });
       setToken(result.token);
-      navigate('/customer', { replace: true });
+      navigate(activeSection ? routePath : '/customer', { replace: true });
     } catch (authError) {
       setEmailVerificationNeeded(authError instanceof CustomerApiError && authError.code === 'customer_email_unverified');
       setError(errorMessage(authError));
@@ -666,6 +684,13 @@ export function CustomerWorkspacePage() {
 
   return (
     <main className="customer-portal customer-portal--workspace">
+      <button
+        className="customer-skip-link"
+        type="button"
+        onClick={() => document.getElementById('customer-content')?.focus()}
+      >
+        Skip to workspace content
+      </button>
       <header className="customer-topbar">
         <div>
           <div className="customer-eyebrow">Voicednut customer workspace</div>
@@ -686,18 +711,53 @@ export function CustomerWorkspacePage() {
         </div>
       </header>
 
+      <nav className="customer-workspace-nav" aria-label="Customer workspace">
+        {CUSTOMER_SECTION_ROUTES.map((route) => (
+          <NavLink
+            key={route.section}
+            to={route.path}
+            end
+            className={({ isActive }) => `customer-workspace-nav__link${isActive ? ' is-active' : ''}`}
+          >
+            {route.label}
+          </NavLink>
+        ))}
+      </nav>
+
       {error ? <div className="customer-alert customer-alert--error" role="alert">{error}</div> : null}
       {notice ? <div className="customer-alert customer-alert--success" role="status">{notice}</div> : null}
       {loading ? <div className="customer-loading-inline" role="status">Refreshing workspace data…</div> : null}
 
-      <section className="customer-metrics" aria-label="Workspace usage">
-        <article><span>Total calls</span><strong>{usage?.total_calls ?? '—'}</strong></article>
-        <article><span>Completed calls</span><strong>{usage?.completed_calls ?? '—'}</strong></article>
-        <article><span>Call duration</span><strong>{formatDuration(usage?.total_duration_seconds || 0)}</strong></article>
-        <article><span>Workspace members</span><strong>{members.length}</strong></article>
-      </section>
+      <div className="customer-workspace-content" id="customer-content" tabIndex={-1}>
+        {activeSection === 'overview' ? (
+          <>
+            <section className="customer-metrics" aria-label="Workspace usage">
+              <article><span>Total calls</span><strong>{usage?.total_calls ?? '—'}</strong></article>
+              <article><span>Completed calls</span><strong>{usage?.completed_calls ?? '—'}</strong></article>
+              <article><span>Call duration</span><strong>{formatDuration(usage?.total_duration_seconds || 0)}</strong></article>
+              <article><span>Workspace members</span><strong>{members.length}</strong></article>
+            </section>
+            <section className="customer-overview" aria-label="Workspace sections">
+              <article className="customer-panel customer-overview-card">
+                <div className="customer-eyebrow">Agent configuration</div>
+                <h2>{agents.length} {agents.length === 1 ? 'agent' : 'agents'}</h2>
+                <Link className="customer-button" to="/customer/agents">Open agents</Link>
+              </article>
+              <article className="customer-panel customer-overview-card">
+                <div className="customer-eyebrow">Call history</div>
+                <h2>{calls.length} {calls.length === 1 ? 'call' : 'calls'}</h2>
+                <Link className="customer-button" to="/customer/calls">Open calls</Link>
+              </article>
+              <article className="customer-panel customer-overview-card">
+                <div className="customer-eyebrow">Workspace settings</div>
+                <h2>{members.length} {members.length === 1 ? 'member' : 'members'}</h2>
+                <Link className="customer-button" to="/customer/settings">Open settings</Link>
+              </article>
+            </section>
+          </>
+        ) : null}
 
-      <div className="customer-columns">
+      {activeSection === 'settings' ? (
         <section className="customer-panel" aria-labelledby="customer-profile-heading">
           <div className="customer-panel-heading">
             <div><div className="customer-eyebrow">Account</div><h2 id="customer-profile-heading">Your profile</h2></div>
@@ -720,7 +780,9 @@ export function CustomerWorkspacePage() {
             )) : <p className="customer-empty">No members are available.</p>}
           </div>
         </section>
+      ) : null}
 
+      {activeSection === 'agents' ? (
         <section className="customer-panel" aria-labelledby="customer-agent-heading">
           <div className="customer-panel-heading">
             <div><div className="customer-eyebrow">Agent configuration</div><h2 id="customer-agent-heading">Your agents</h2></div>
@@ -839,26 +901,29 @@ export function CustomerWorkspacePage() {
           {testCallError ? <div className="customer-alert customer-alert--error" role="alert">{testCallError}</div> : null}
           <p className="customer-small customer-muted">Agents use the server-configured provider only. Provider selection, language and voice choices, integrations, and tools are not customer-configurable. Staging test calls appear only when enabled by the operator and use an exact server-side destination allowlist.</p>
         </section>
-      </div>
+      ) : null}
 
-      <section className="customer-panel" aria-labelledby="customer-calls-heading">
-        <div className="customer-panel-heading">
-          <div><div className="customer-eyebrow">Call history</div><h2 id="customer-calls-heading">Workspace calls</h2></div>
-          <button type="button" className="customer-button" onClick={() => void loadWorkspace()} disabled={loading}>Refresh</button>
-        </div>
-        {calls.length ? (
-          <div className="customer-call-list">
-            {calls.map((call) => (
-              <article className="customer-call-row" key={call.call_sid}>
-                <div><strong>{call.phone_number}</strong><span>{call.agent_name || 'Voice call'} · {formatDate(call.created_at)}</span></div>
-                <span className={`customer-status customer-status--${call.status.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>{call.status}</span>
-                <span>{formatDuration(call.duration || 0)}</span>
-                {call.call_summary ? <p>{call.call_summary}</p> : null}
-              </article>
-            ))}
+      {activeSection === 'calls' ? (
+        <section className="customer-panel" aria-labelledby="customer-calls-heading">
+          <div className="customer-panel-heading">
+            <div><div className="customer-eyebrow">Call history</div><h2 id="customer-calls-heading">Workspace calls</h2></div>
+            <button type="button" className="customer-button" onClick={() => void loadWorkspace()} disabled={loading}>Refresh</button>
           </div>
-        ) : <p className="customer-empty">No calls are assigned to this workspace yet.</p>}
-      </section>
+          {calls.length ? (
+            <div className="customer-call-list">
+              {calls.map((call) => (
+                <article className="customer-call-row" key={call.call_sid}>
+                  <div><strong>{call.phone_number}</strong><span>{call.agent_name || 'Voice call'} · {formatDate(call.created_at)}</span></div>
+                  <span className={`customer-status customer-status--${call.status.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>{call.status}</span>
+                  <span>{formatDuration(call.duration || 0)}</span>
+                  {call.call_summary ? <p>{call.call_summary}</p> : null}
+                </article>
+              ))}
+            </div>
+          ) : <p className="customer-empty">No calls are assigned to this workspace yet.</p>}
+        </section>
+      ) : null}
+      </div>
     </main>
   );
 }

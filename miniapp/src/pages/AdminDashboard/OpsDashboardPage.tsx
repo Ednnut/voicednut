@@ -85,7 +85,9 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
     callFailed,
     callFailureRate,
     callSuccessRate,
+    hasCallStatsData,
     queueBacklogTotal,
+    hasQueueBacklogData,
     opsQaSummary,
     providerReadinessTotals,
     providerReadinessPercent,
@@ -158,6 +160,7 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
   const controlsBusy = requestState.isBusy;
   const activeActionLabel = requestState.activeActionLabel;
   const callExplorerError = callExplorerValidationError || investigationError;
+  const hasSuccessfulPoll = lastSuccessfulPollLabel !== '—';
   const callExplorerRecentStates = useMemo(() => {
     if (!Array.isArray(callExplorerEvents)) return [];
     return callExplorerEvents.slice(0, 12);
@@ -169,14 +172,18 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
       ? 'info'
       : isDashboardDegraded
         ? 'warning'
-        : 'success';
+        : hasSuccessfulPoll
+          ? 'success'
+          : 'info';
   const opsPulseStatus = callExplorerError
     ? 'Needs attention'
     : controlsBusy || isInitialSyncing
       ? 'Working'
       : isDashboardDegraded
         ? 'Degraded'
-        : 'Healthy';
+        : hasSuccessfulPoll
+          ? 'Healthy'
+          : 'Unknown';
   const opsPulseDescription = callExplorerError
     ? callExplorerError
     : controlsBusy
@@ -185,7 +192,15 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
         ? 'Collecting runtime telemetry, provider readiness, and recovery metrics.'
         : isDashboardDegraded
           ? degradedCauses[0] || 'Operational telemetry is reporting degraded conditions.'
-          : 'Runtime controls, provider readiness, and recovery workflows are available in one place.';
+          : hasSuccessfulPoll
+            ? 'Runtime controls, provider readiness, and recovery workflows are available in one place.'
+            : 'No successful poll is available yet. Review sync status before treating operations as healthy.';
+  const syncHealthLabel = !hasSuccessfulPoll
+    ? 'Unknown'
+    : isDashboardDegraded
+      ? 'Degraded'
+      : 'Healthy';
+  const syncHealthVariant = !hasSuccessfulPoll ? 'info' : isDashboardDegraded ? 'warning' : 'success';
 
   const loadCallExplorerRows = async (): Promise<void> => {
     setCallExplorerValidationError('');
@@ -278,7 +293,9 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
           <>
             <UiBadge variant={opsPulseTone}>{opsPulseStatus}</UiBadge>
             <UiBadge variant="meta">Runtime control</UiBadge>
-            <UiBadge variant="info">{queueBacklogTotal} backlog</UiBadge>
+            <UiBadge variant={hasQueueBacklogData ? 'info' : 'meta'}>
+              {hasQueueBacklogData ? `${queueBacklogTotal} backlog` : 'Backlog unknown'}
+            </UiBadge>
           </>
         }
         note="Use this surface to confirm live sync posture, review queue pressure, and steer runtime recovery before operators move into channel-specific workflows."
@@ -292,7 +309,7 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
         items={[
           { label: 'Sync mode', value: syncModeLabel },
           { label: 'Providers ready', value: `${providerReadinessTotals.ready}/${providerReadinessTotals.total}` },
-          { label: 'Queue backlog', value: queueBacklogTotal },
+          { label: 'Queue backlog', value: hasQueueBacklogData ? queueBacklogTotal : 'Unknown' },
           { label: 'Error budget', value: `${sloErrorBudgetPercent}%` },
         ]}
       />
@@ -332,14 +349,14 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
           <p className="va-muted">Live sync posture, SLO telemetry, and runtime control operations.</p>
         </header>
       <section className="va-grid">
-        <div className={`va-card va-health ${isDashboardDegraded ? 'is-degraded' : 'is-healthy'}`}>
+        <div className={`va-card va-health ${hasSuccessfulPoll ? (isDashboardDegraded ? 'is-degraded' : 'is-healthy') : ''}`}>
           <div className="va-ops-card-header">
             <div className="va-ops-card-headline">
               <h3>Live Sync Health</h3>
               <p className="va-muted">Track polling cadence, stream reliability, and active degradation causes.</p>
             </div>
-            <UiBadge variant={isDashboardDegraded ? 'warning' : 'success'}>
-              {isDashboardDegraded ? 'Degraded' : 'Healthy'}
+            <UiBadge variant={syncHealthVariant}>
+              {syncHealthLabel}
             </UiBadge>
           </div>
           <p>
@@ -396,21 +413,25 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
               <h3>Ops Snapshot</h3>
               <p className="va-muted">A fast read on calls, backlog, and provider readiness for the current window.</p>
             </div>
-            <UiBadge variant={callFailureRate > 0 ? 'warning' : 'success'}>
-              {Math.max(0, Math.min(100, Math.round(callSuccessRate)))}% success
+            <UiBadge variant={!hasCallStatsData ? 'meta' : callFailureRate > 0 ? 'warning' : 'success'}>
+              {hasCallStatsData ? `${Math.max(0, Math.min(100, Math.round(callSuccessRate)))}% success` : 'Call data unknown'}
             </UiBadge>
           </div>
           <p>
-            Calls: <strong>{callCompleted}</strong> completed / <strong>{callTotal}</strong> total
+            Calls: <strong>{hasCallStatsData ? callCompleted : 'Unknown'}</strong> completed /{' '}
+            <strong>{hasCallStatsData ? callTotal : 'Unknown'}</strong> total
           </p>
           <p>
-            Call failures: <strong>{callFailed}</strong> ({callFailureRate}%)
+            Call failures: <strong>{hasCallStatsData ? callFailed : 'Unknown'}</strong>{' '}
+            ({hasCallStatsData ? `${callFailureRate}%` : 'Unknown'})
           </p>
           <p>
-            Success rate: <strong>{Math.max(0, Math.min(100, Math.round(callSuccessRate)))}%</strong>
+            Success rate: <strong>{hasCallStatsData
+              ? `${Math.max(0, Math.min(100, Math.round(callSuccessRate)))}%`
+              : 'Unknown'}</strong>
           </p>
           <p>
-            Queue backlog: <strong>{queueBacklogTotal}</strong>
+            Queue backlog: <strong>{hasQueueBacklogData ? queueBacklogTotal : 'Unknown'}</strong>
           </p>
           <p>
             Provider readiness: <strong>{providerReadinessTotals.ready}/{providerReadinessTotals.total}</strong>

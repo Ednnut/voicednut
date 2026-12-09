@@ -811,6 +811,15 @@ export function AdminDashboardPage() {
   const openIncidentCount = toInt(asRecord(incidentsPayload.summary).open, incidentRows.length);
   const showOverviewMode = !focusedWorkspaceMode && !settingsOpen;
   const showFocusedModuleMode = focusedWorkspaceMode && !settingsOpen;
+  const hasIncidentData = Array.isArray(incidentsPayload.alerts)
+    || Object.prototype.hasOwnProperty.call(asRecord(incidentsPayload.summary), 'open');
+  const hasQueueBacklogData = ['total', 'dlq_call_open', 'dlq_email_open', 'sms_failed', 'email_failed']
+    .some((key) => {
+      const value = asRecord(opsQueueBacklog)[key];
+      return (typeof value === 'number' || typeof value === 'string')
+        && String(value).trim() !== ''
+        && Number.isFinite(Number(value));
+    });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -926,6 +935,12 @@ export function AdminDashboardPage() {
     || pollPayload?.email_bulk_stats
     || pollPayload?.dlq,
   );
+  const hasCallStatsData = ['total_calls', 'completed_calls', 'failed_calls'].every((key) => {
+    const value = asRecord(callStatsPayload)[key];
+    return (typeof value === 'number' || typeof value === 'string')
+      && String(value).trim() !== ''
+      && Number.isFinite(Number(value));
+  });
   const hasProviderData = Object.keys(asRecord(providersByChannel)).length > 0;
   const hasBulkVolume = smsTotalRecipients > 0 || emailTotalRecipients > 0;
   const hasQueueData = emailJobs.length > 0 || callDlq.length > 0 || emailDlq.length > 0;
@@ -1329,7 +1344,9 @@ export function AdminDashboardPage() {
     callFailed,
     callFailureRate,
     callSuccessRate,
+    hasCallStatsData,
     queueBacklogTotal,
+    hasQueueBacklogData,
     opsQaSummary,
     providerReadinessTotals,
     providerReadinessPercent,
@@ -1626,7 +1643,11 @@ export function AdminDashboardPage() {
         isDashboardDegraded={isDashboardDegraded}
         syncModeLabel={syncModeLabel}
         openIncidentCount={openIncidentCount}
+        hasIncidentData={hasIncidentData}
         queueBacklogTotal={queueBacklogTotal}
+        hasQueueBacklogData={hasQueueBacklogData}
+        hasSuccessfulPoll={lastSuccessfulPollAt !== null}
+        pollFreshnessLabel={pollFreshnessLabel}
         lastSuccessfulPollLabel={lastSuccessfulPollLabel}
         visibleModulesCount={visibleModules.length}
         sessionRole={sessionRole}

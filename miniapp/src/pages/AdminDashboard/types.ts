@@ -277,7 +277,9 @@ export interface DashboardVm {
   callFailed: number;
   callFailureRate: number;
   callSuccessRate: number;
+  hasCallStatsData: boolean;
   queueBacklogTotal: number;
+  hasQueueBacklogData: boolean;
   opsQaSummary: OpsQaSummary | null;
   providerReadinessTotals: ProviderReadinessTotals;
   providerReadinessPercent: number;
