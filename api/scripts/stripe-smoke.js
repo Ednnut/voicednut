@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { StripePaymentService } = require("../services/stripePaymentService");
+const { StripePaymentService } = require("../integrations/payments/stripePaymentService");
 
 function boolFrom(value) {
   return ["1", "true", "yes", "on"].includes(String(value || "").toLowerCase());

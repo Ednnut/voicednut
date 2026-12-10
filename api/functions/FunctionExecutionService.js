@@ -1,5 +1,5 @@
-const { attachConnectorMetadataToTools } = require("./connectorRegistry");
-const { getProviderToolCallingMode } = require("../adapters/providerFlowPolicy");
+const { attachConnectorMetadataToTools } = require("./ConnectorRegistry");
+const { getProviderToolCallingMode } = require("../providers/providerFlowPolicy");
 
 const SPEKO_INITIAL_TOOL_SET = new Set([
   "kb_search",

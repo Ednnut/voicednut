@@ -1,7 +1,7 @@
 require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
-const { isSpekoWebhookSecret } = require("./adapters/spekoWebhookSecurity");
+const { isSpekoWebhookSecret } = require("./providers/telephony/spekoWebhookSecurity");
 
 const isProduction = process.env.NODE_ENV === "production";
 

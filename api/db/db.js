@@ -4246,13 +4246,20 @@ class EnhancedDatabase {
 
     async listSpekoWebhookInbox(payload = {}) {
         const status = String(payload.status || '').trim();
+        const requestId = String(payload.request_id || '').trim().slice(0, 80);
         const limit = Math.max(1, Math.min(Number(payload.limit) || 50, 200));
         const params = [];
         let where = '';
+        const clauses = [];
         if (['pending','processing','retry','processed','dead_letter'].includes(status)) {
-            where = 'WHERE status=?';
+            clauses.push('status=?');
             params.push(status);
         }
+        if (requestId) {
+            clauses.push('request_id=?');
+            params.push(requestId);
+        }
+        if (clauses.length) where = `WHERE ${clauses.join(' AND ')}`;
         params.push(limit);
         return new Promise((resolve, reject) => this.db.all(
             `SELECT event_id,event_type,session_id,request_id,sequence_number,status,attempts,next_attempt_at,
@@ -4382,6 +4389,18 @@ class EnhancedDatabase {
             webhook_events: webhookRows,
             webhook_event_count: Number(webhookCountRow.count) || 0,
         };
+    }
+
+    async getSpekoWebhookInboxEvent(eventId) {
+        const key = String(eventId || '').trim().slice(0, 512);
+        if (!key) return null;
+        return new Promise((resolve, reject) => this.db.get(
+            `SELECT event_id,event_type,session_id,request_id,sequence_number,status,attempts,
+                    next_attempt_at,last_error_code,received_at,processed_at,updated_at
+             FROM speko_webhook_inbox WHERE event_id=?`,
+            [key],
+            (err, row) => err ? reject(err) : resolve(row || null),
+        ));
     }
 
     async replaySpekoWebhookInboxEvent(eventId) {

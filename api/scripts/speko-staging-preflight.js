@@ -2,11 +2,11 @@
 
 "use strict";
 
-const { isE164 } = require("../adapters/spekoVoiceAdapter");
+const { isE164 } = require("../providers/telephony/spekoVoiceAdapter");
 const {
   isSpekoWebhookSecret,
   isSpekoAgentToolWebhookSecret,
-} = require("../adapters/spekoWebhookSecurity");
+} = require("../providers/telephony/spekoWebhookSecurity");
 
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const MAX_SUMMARY_CHECKS = 50;
@@ -81,6 +81,7 @@ function buildSpekoStagingPreflight(options = {}) {
 
   checks.push(check("api_process_reachability", "skip", "not checked by this zero-network command"));
   const readOnlyRequired = new Set(["process_environment", "workspace_environment", "api_key", "agent_id", "admin_api_token", "api_base_url", "voicednut_staging_api_origin"]);
+  if (speko.inboundEnabled === true) readOnlyRequired.add("inbound_number_config");
   const readOnlyReady = checks.filter((item) => readOnlyRequired.has(item.name)).every((item) => item.status === "pass");
   const number = String(env.SPEKO_STAGING_TEST_NUMBER || "").trim();
   checks.push(check("staging_test_number", number && isE164(number) ? "pass" : "skip", number && isE164(number) ? "E.164 test destination configured; value redacted" : "optional; needed only for an explicitly approved PSTN scenario"));
@@ -182,6 +183,53 @@ function boundedChecks(items, project) {
 
 function summarizeReadOnlyResponse(name, response, body, agentId) {
   const summary = { name, status: "fail", http_status: Number(response.status) || 0 };
+  if (name === "agent_tool_evidence") {
+    const evidence = body?.evidence;
+    if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+      return { ...summary, code: "read_only_response_unexpected" };
+    }
+    summary.catalog_status = ["verified", "partial", "unknown"].includes(evidence.status)
+      ? evidence.status
+      : "unknown";
+    summary.simulation_mode = ["safe", "unsafe", "unknown"].includes(evidence.simulation_mode)
+      ? evidence.simulation_mode
+      : "unknown";
+    summary.evidence_age_seconds = Number.isSafeInteger(evidence.age_seconds) && evidence.age_seconds >= 0
+      ? evidence.age_seconds
+      : null;
+    summary.missing_tool_count = Array.isArray(evidence.missing_tools) ? Math.min(evidence.missing_tools.length, 24) : 0;
+    summary.unavailable_tool_count = Array.isArray(evidence.unavailable_tools) ? Math.min(evidence.unavailable_tools.length, 24) : 0;
+    summary.evaluation_allowed = evidence.evaluation_allowed === true;
+    if (response.ok && body.success === true && summary.evaluation_allowed &&
+        summary.catalog_status === "verified" && summary.simulation_mode === "safe") {
+      summary.status = "pass";
+      return summary;
+    }
+    summary.code = summary.simulation_mode === "unsafe"
+      ? "evaluation_simulation_not_safe"
+      : "agent_tool_evidence_not_ready";
+    return summary;
+  }
+  if (name === "inbound_assignment") {
+    const evidence = body?.provider_assignment;
+    if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+      return { ...summary, code: "read_only_response_unexpected" };
+    }
+    summary.provider_assignment = ["verified", "failed", "unknown"].includes(evidence.status)
+      ? evidence.status
+      : "unknown";
+    summary.local_route_configured = body.local_route_configured === true;
+    summary.evidence_age_seconds = Number.isSafeInteger(evidence.age_seconds) && evidence.age_seconds >= 0
+      ? evidence.age_seconds
+      : null;
+    if (response.ok && body.success === true && summary.provider_assignment === "verified" &&
+        summary.local_route_configured) {
+      summary.status = "pass";
+      return summary;
+    }
+    summary.code = "inbound_assignment_not_verified";
+    return summary;
+  }
   if (!response.ok || !body || typeof body !== "object" || Array.isArray(body) || body.success !== true) {
     if (sanitizeCode(body?.error || body?.code)) summary.code = sanitizeCode(body.error || body.code);
     else summary.code = "read_only_response_unexpected";
@@ -251,8 +299,8 @@ async function runReadOnlyStagingChecks(options = {}) {
   const adminApiToken = String(options.adminApiToken || env.ADMIN_API_TOKEN || env.API_SECRET || "").trim();
   const agentId = String(speko.agentId || "").trim();
   const report = buildSpekoStagingPreflight({ env, speko, server, adminApiToken });
-  if (String(env.NODE_ENV || "").toLowerCase() === "production" ||
-      String(env.SPEKO_WORKSPACE_ENV || "").toLowerCase() !== "staging" ||
+  if (String(env.NODE_ENV || "").trim().toLowerCase() === "production" ||
+      String(env.SPEKO_WORKSPACE_ENV || "").trim().toLowerCase() !== "staging" ||
       !report.read_only_config_prerequisites_met || !apiOrigin || !adminApiToken || !agentId) {
     const error = new Error("Speko staging read-only checks are blocked by configuration");
     error.code = "speko_staging_preflight_blocked";
@@ -274,6 +322,10 @@ async function runReadOnlyStagingChecks(options = {}) {
     ["tts_voice_catalog", "/admin/speko/tts/voice-catalog"],
     ["call_preflight", `/admin/speko/call-preflight?agent_id=${encodeURIComponent(agentId)}${speko.agentVersion ? `&agent_version=${encodeURIComponent(String(speko.agentVersion))}` : ""}`],
     ["agent_tool_runtime", `/admin/call-tools?provider=speko&agent_id=${encodeURIComponent(agentId)}`],
+    ["agent_tool_evidence", "/admin/speko/tool-readiness"],
+    ...(speko.inboundEnabled === true
+      ? [["inbound_assignment", "/admin/speko/inbound-readiness"]]
+      : []),
   ];
   const results = [];
   for (const [name, path] of paths) {

@@ -9,6 +9,7 @@ const {
 const { normalizeSpekoAgentCatalog, normalizeSpekoVoiceCatalog } = require('../utils/callProviderCatalogs');
 const { preflightWithSpekoAgentRecovery } = require('../utils/spekoAgentRecovery');
 const { buildOutboundCallPayload } = require('../utils/callPayload');
+const { assertSpekoExclusivePayload } = require('../utils/callProviderInvariant');
 const { buildOutboundCallHeaders, submitCallAfterAttemptGuard } = require('../utils/callAttemptGuard');
 const { formatSpekoModelCatalogStatus } = require('../utils/providerReadiness');
 const { sanitizeRecipientName, buildPersonalizedFirstMessage } = require('../utils/callGreeting');
@@ -1066,6 +1067,11 @@ async function callFlow(conversation, ctx) {
       provider: providerSnapshot,
     });
     outboundPayload = payload;
+    assertSpekoExclusivePayload({
+      exclusiveMode: providerSnapshot === 'speko',
+      providerSnapshot,
+      payloadProvider: outboundPayload.preferred_provider,
+    });
 
     payload.business_id = payload.business_id || config.defaultBusinessId;
     payload.purpose = payload.purpose || config.defaultPurpose;
@@ -1412,6 +1418,11 @@ async function callFlow(conversation, ctx) {
       providerError.userMessage = providerError.message;
       throw providerError;
     }
+    assertSpekoExclusivePayload({
+      exclusiveMode: providerSnapshot === 'speko',
+      providerSnapshot: providerBeforeSubmit,
+      payloadProvider: outboundPayload?.preferred_provider,
+    });
 
     const payloadForLog = { ...payload };
     if (payloadForLog.prompt) {

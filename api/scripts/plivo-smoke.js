@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 const fetch = require("node-fetch");
-const PlivoVoiceAdapter = require("../adapters/PlivoVoiceAdapter");
+const PlivoVoiceAdapter = require("../providers/telephony/PlivoVoiceAdapter");
 
 function boolFrom(value, fallback = false) {
   if (value === undefined || value === null || value === "") return fallback;

@@ -418,6 +418,8 @@ const {
   handleProviderSwitch,
   renderProviderMenu,
   renderProviderConfirm,
+  showSpekoToolReadiness,
+  showSpekoInboundAssignment,
   spekoSupportReferenceFlow,
 } = require("./commands/provider");
 const {
@@ -854,6 +856,18 @@ bot.on("callback_query:data", async (ctx) => {
         await ctx.reply(httpClient.getUserMessage(error, "Speko usage is unavailable right now."));
         finishMetric("error", { route: "speko_usage" });
       }
+      return;
+    }
+
+    if (action === "SPEKO_TOOL_READINESS") {
+      await showSpekoToolReadiness(ctx);
+      finishMetric("ok", { route: "speko_tool_readiness" });
+      return;
+    }
+
+    if (action === "SPEKO_INBOUND_EVIDENCE") {
+      await showSpekoInboundAssignment(ctx);
+      finishMetric("ok", { route: "speko_inbound_assignment" });
       return;
     }
 

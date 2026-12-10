@@ -124,8 +124,8 @@ Inspect these modules if they still exist, plus their imports and callers:
 - `api/functions/DynamicFunctionEngine.js`
 - `api/functions/Dating.js`
 - `api/functions/FlowMetadata.js`
-- `api/functions/connectorRegistry.js`
-- `api/functions/connectorPacks.js`
+- `api/functions/ConnectorRegistry.js`
+- `api/functions/ConnectorPacks.js`
 - `api/app.js`
 
 Trace actual execution paths where applicable:
@@ -171,61 +171,7 @@ After establishing the baseline, continue with the next safe implementation task
 
 ## 5. Official backend target architecture
 
-The following is Voicednut's **official target directory architecture** for future backend work. It is a migration target, not a demand to restructure the repository immediately. The listed top-level API paths are authoritative; their responsibilities and the established provider, integration, and test subdirectories below are part of the target. Existing files may remain at their current paths until a migration increment is explicitly planned and recorded in [`docs/architecture/IMPLEMENTATION_ROADMAP.md`](architecture/IMPLEMENTATION_ROADMAP.md).
-
-```text
-api/
-  app.js
-  core/
-  providers/
-    stt/
-    tts/
-    llm/
-    realtime/
-    telephony/
-  gateway/
-  agents/
-  functions/
-  knowledge/
-  evaluation/
-  observability/
-  integrations/
-    sms/
-    whatsapp/
-    email/
-    crm/
-    calendar/
-  mcp/
-  routes/
-  tests/
-    providers/
-    agents/
-    connectors/
-    security/
-    integration/
-```
-
-### Target module responsibilities and boundaries
-
-- **`api/app.js`** remains the process entry point and composition root: construct dependencies, register middleware/routes, and start the current API process. Move business and realtime execution out incrementally; do not turn this into a second implementation of those modules.
-- **`api/core/`** owns shared runtime primitives: agent registry/version coordination, sessions, voice orchestration, event dispatch, policy/security decisions, and the single tool-execution gateway. Persistence and shared configuration/security utilities currently outside the target directories are transitional core concerns. The core gateway authorizes execution; `functions/` defines and implements callable capabilities. There must not be parallel authorization/execution gateways.
-- **`api/providers/`** owns provider contracts, capability discovery, registry/routing, provider-specific clients/adapters, preflight, and normalized provider behavior. Keep the named `stt/`, `tts/`, `llm/`, `realtime/`, and `telephony/` boundaries distinct; telephony is not an STT/TTS provider.
-- **`api/gateway/`** owns voice transport/session lifecycle and adaptation between media/call events and provider capabilities. Gateway adapters translate session/media semantics; provider implementations remain in `providers/`.
-- **`api/agents/`** owns customer/operator agent configuration use cases, prompt/persona management, immutable versions, validation, and deployment lifecycle. Shared registry/version coordination primitives belong in `core/`; agent product behavior belongs here.
-- **`api/functions/`** owns dynamic function definitions, connector catalogs/packs, profile/flow capabilities, and callable implementations. Registration here does not itself grant permission to execute; `core/` enforces authorization and policy.
-- **`api/knowledge/`** owns organization-scoped document ingestion, indexing, retrieval, and knowledge-base assignment. Existing persona/profile documents are not automatically knowledge bases.
-- **`api/evaluation/`** owns simulations, test suites, evaluations, regression runs, and post-call quality assessment. It consumes call/runtime events but does not own provider execution or general call lifecycle.
-- **`api/observability/`** owns operational call monitoring, metrics, audit events, diagnostics, and provider/customer cost tracking. It records lifecycle evidence; it does not become the call or payment execution service.
-- **`api/integrations/`** owns channel and external-system clients under the listed `sms/`, `whatsapp/`, `email/`, `crm/`, and `calendar/` subdirectories. Existing payment-provider/link code has no specified dedicated subdirectory yet; keep it in its current location until its target placement is decided rather than creating an unapproved parallel billing system.
-- **`api/mcp/`** is reserved for a future, narrowly authorized MCP surface that reuses the public API and core authorization/tool gateway. No MCP server is implied by the directory name.
-- **`api/routes/`** owns HTTP/WebSocket-facing request parsing, validation, authentication/authorization middleware composition, and response mapping. Domain services remain in their owning modules; a route must not duplicate business rules.
-- **`api/tests/`** owns backend tests grouped by the listed provider, agent, connector, security, and integration boundaries. Tests must retain safe mocks and must not make paid provider calls by default.
-
-### Migration policy
-
-All future backend implementation must respect these boundaries. First map and test the current behavior, then move/extract one independently verifiable slice at a time. Preserve API contracts, database schema/migration behavior, provider semantics, authorization and webhook checks, Telegram/operator access, and test coverage. Do not create empty placeholders, introduce dependencies, or delete/rename/move source files merely to make the tree look complete. Keep the monolith in one process unless measured operational evidence justifies a separately deployed service.
-
-The existing [`api/functions/Dating.js`](../api/functions/Dating.js) file is real and currently supplies relationship/profile flow behavior used by the runtime; it is not evidence that a new dating product module is intended. Do not silently rename it. Before any later file move or rename, confirm whether the target should retain the legacy `Dating.js` name or adopt a neutral profile/persona name; until then, preserve the module and its existing imports.
+The official target tree, module responsibilities, and migration rules are maintained in [`docs/directory.md`](directory.md). Treat that document as a migration target, not an instruction to restructure the repository in one operation. Release 1 and its outstanding staging voice acceptance gate take precedence over structural work; after the gate, favor one small, test-covered call-path extraction into `api/core/`. Do not create empty placeholders or move directories wholesale.
 
 ## 6. Agent registry, configuration, personas, and versions
 

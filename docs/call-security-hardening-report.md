@@ -41,18 +41,18 @@ The bot's Axios HMAC interceptor is attached to API origins in [bot.js](../bot/b
 1. JSON/urlencoded body parsing (including raw-body capture), request ID, and route telemetry.
 2. Global HMAC verification for non-bypassed paths. `/outbound-call` is not an HMAC-bypassed path.
 3. API rate-limit middleware.
-4. The mounted route registered by [registerCallRoutes](../api/services/callRoutes.js): `requireOutboundAuthorization`, then `createOutboundCallHandler`.
+4. The mounted route registered by [registerCallRoutes](../api/routes/calls.js): `requireOutboundAuthorization`, then `createOutboundCallHandler`.
 5. Request validation, then `placeOutboundCall`; provider execution is downstream of every preceding guard.
 
 [verifyHmacSignature](../api/app.js) accepts the configured timestamp/signature HMAC. [requireOutboundAuthorization](../api/app.js) requires that global HMAC when an HMAC secret is configured; the shared admin-token fallback is used only when HMAC is not configured. A valid admin token by itself does not bypass an enabled HMAC requirement. The handler validates destination and script fields before calling `placeOutboundCall`.
 
-The Speko execution adapter is [SpekoVoiceAdapter](../api/adapters/spekoVoiceAdapter.js). These tests do not call it or any other provider. Existing provider recovery, webhook, idempotency, and adapter contract tests were rerun as part of the full API suite.
+The Speko execution adapter is [SpekoVoiceAdapter](../api/providers/telephony/spekoVoiceAdapter.js). These tests do not call it or any other provider. Existing provider recovery, webhook, idempotency, and adapter contract tests were rerun as part of the full API suite.
 
 ## Tests added
 
 ### Mounted HTTP authentication
 
-[outboundCallAuth.integration.test.js](../api/__tests__/outboundCallAuth.integration.test.js) uses Supertest against the real exported Express `app`, with temporary in-process config and a provider adapter spy. Six tests cover:
+[outboundCallAuth.integration.test.js](../api/tests/security/outboundCallAuth.integration.test.js) uses Supertest against the real exported Express `app`, with temporary in-process config and a provider adapter spy. Six tests cover:
 
 - Missing and invalid HMAC credentials are rejected with 401 before the route handler.
 - Valid HMAC passes the mounted middleware and reaches route validation (400 for the deliberately empty payload).
@@ -100,7 +100,7 @@ The first full-flow test exposed a real defect in [callFlow](../bot/commands/cal
 | `npm test` (`api/`) | **394 passing** |
 | `npm test` (`bot/`) | **43 checks passed**: 36 existing operational checks + 7 new call-flow scenarios |
 | `node --check commands/call.js && node --check tests/callCommand.test.js` (`bot/`) | **Passed** |
-| `node --check __tests__/outboundCallAuth.integration.test.js` (`api/`) | **Passed** |
+| `node --check tests/security/outboundCallAuth.integration.test.js` (`api/`) | **Passed** |
 | `git diff --check` (repository root) | **Passed** |
 
 The API and bot package manifests do not define lint or build scripts, so no package lint/build command applies to this backend/bot-only change. No test or report claims a successful live call.
@@ -114,7 +114,7 @@ This task does not verify real audio ingress/egress, speech recognition, LLM/TTS
 ## Files changed in this hardening increment
 
 - `.gitignore` — narrow exceptions so this report and the new bot test can be tracked while other ignored bot test files remain ignored.
-- `api/__tests__/outboundCallAuth.integration.test.js` — mounted HTTP authentication tests.
+- `api/tests/security/outboundCallAuth.integration.test.js` — mounted HTTP authentication tests.
 - `bot/commands/call.js` — minimal provider-independent summary scope correction.
 - `bot/package.json` — include the new call workflow test in `npm test`.
 - `bot/tests/callCommand.test.js` — isolated Telegram command/conversation workflow tests.

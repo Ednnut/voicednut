@@ -11,6 +11,8 @@ const {
     getProviderReadiness,
     formatSpekoReadiness,
     formatSpekoInboundReadiness,
+    formatSpekoToolReadiness,
+    formatSpekoInboundAssignment,
 } = require('../utils/providerReadiness');
 
 const ADMIN_HEADER_NAME = 'x-admin-token';
@@ -104,6 +106,8 @@ function buildProviderKeyboard(ctx, activeProvider = '', supportedProviders = []
         }
     });
     keyboard.row().text('🔄 Refresh', buildCallbackData(ctx, 'PROVIDER_STATUS'));
+    keyboard.row().text('🧪 Staging tool evidence', buildCallbackData(ctx, 'SPEKO_TOOL_READINESS'));
+    keyboard.row().text('📞 Staging inbound assignment', buildCallbackData(ctx, 'SPEKO_INBOUND_EVIDENCE'));
     keyboard.row().text('🔎 Lookup support reference', buildCallbackData(ctx, 'SPEKO_SUPPORT_LOOKUP'));
     keyboard.row().text('⬅️ Main Menu', buildCallbackData(ctx, 'MENU'));
     return keyboard;
@@ -155,6 +159,56 @@ async function spekoSupportReferenceFlow(conversation, ctx) {
             await ctx.reply('❌ Invalid support reference.');
         } else {
             await ctx.reply('⚠️ Support lookup is temporarily unavailable. Please try again later.');
+        }
+    }
+}
+
+async function showSpekoToolReadiness(ctx) {
+    try {
+        const access = await getAccessProfile(ctx);
+        if (!access?.isAuthorized || !access?.isAdmin) {
+            await ctx.reply('❌ Access denied. Staging evidence is available to administrators only.');
+            return;
+        }
+        const response = await httpClient.get(
+            ctx,
+            `${config.apiUrl}/admin/speko/tool-readiness`,
+            {
+                timeout: 15000,
+                headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+            },
+        );
+        await ctx.reply(formatSpekoToolReadiness(response?.data || {}));
+    } catch (error) {
+        if (error.response?.data?.evidence) {
+            await ctx.reply(formatSpekoToolReadiness(error.response.data));
+        } else {
+            await ctx.reply('⚠️ Staging tool evidence is unavailable. No provider or agent changes were made.');
+        }
+    }
+}
+
+async function showSpekoInboundAssignment(ctx) {
+    try {
+        const access = await getAccessProfile(ctx);
+        if (!access?.isAuthorized || !access?.isAdmin) {
+            await ctx.reply('❌ Access denied. Staging evidence is available to administrators only.');
+            return;
+        }
+        const response = await httpClient.get(
+            ctx,
+            `${config.apiUrl}/admin/speko/inbound-readiness`,
+            {
+                timeout: 15000,
+                headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+            },
+        );
+        await ctx.reply(formatSpekoInboundAssignment(response?.data || {}));
+    } catch (error) {
+        if (error.response?.data?.provider_assignment) {
+            await ctx.reply(formatSpekoInboundAssignment(error.response.data));
+        } else {
+            await ctx.reply('⚠️ Staging inbound assignment is unavailable. No number or agent changes were made.');
         }
     }
 }
@@ -387,6 +441,8 @@ module.exports.renderProviderMenu = renderProviderMenu;
 module.exports.renderProviderConfirm = renderProviderConfirm;
 module.exports.buildProviderKeyboard = buildProviderKeyboard;
 module.exports.spekoSupportReferenceFlow = spekoSupportReferenceFlow;
+module.exports.showSpekoToolReadiness = showSpekoToolReadiness;
+module.exports.showSpekoInboundAssignment = showSpekoInboundAssignment;
 module.exports.buildCallReadinessMap = buildCallReadinessMap;
 module.exports.getProviderReadiness = getProviderReadiness;
 module.exports.buildProviderConfirmKeyboard = buildProviderConfirmKeyboard;

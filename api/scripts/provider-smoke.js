@@ -3,14 +3,14 @@
 const twilio = require("twilio");
 const { Vonage } = require("@vonage/server-sdk");
 const config = require("../config");
-const { __testables: smsTestables } = require("../routes/sms");
-const PlivoVoiceAdapter = require("../adapters/PlivoVoiceAdapter");
-const VonageVoiceAdapter = require("../adapters/VonageVoiceAdapter");
+const { __testables: smsTestables } = require("../integrations/sms/EnhancedSmsService");
+const PlivoVoiceAdapter = require("../providers/telephony/PlivoVoiceAdapter");
+const VonageVoiceAdapter = require("../providers/telephony/VonageVoiceAdapter");
 const {
   resolvePaymentExecutionMode,
   buildCanonicalCallStatusEvent,
-} = require("../adapters/providerFlowPolicy");
-const { buildProviderCallbackUrls } = require("../adapters/providerPreflight");
+} = require("../providers/providerFlowPolicy");
+const { buildProviderCallbackUrls } = require("../providers/providerPreflight");
 
 const { TwilioSmsAdapter, PlivoSmsAdapter, VonageSmsAdapter } = smsTestables || {};
 

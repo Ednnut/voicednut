@@ -12,27 +12,36 @@ const compression = require("compression");
 const rateLimit = require("express-rate-limit");
 const sqlite3 = require("sqlite3").verbose();
 
-const { EnhancedGptService } = require("./routes/gpt");
-const { StreamService } = require("./routes/stream");
-const { TranscriptionService } = require("./routes/transcription");
-const { TextToSpeechService } = require("./routes/tts");
-const { VoiceAgentBridge } = require("./routes/voiceAgentBridge");
-const { recordingService } = require("./routes/recording");
-const { EnhancedSmsService } = require("./routes/sms.js");
-const { EmailService } = require("./routes/email");
-const { createTwilioGatherHandler } = require("./routes/gather");
-const { registerCallRoutes } = require("./services/callRoutes");
-const { registerStatusRoutes } = require("./services/statusRoutes");
-const { registerWebhookRoutes } = require("./services/webhookRoutes");
-const { createCustomerAccountRouter } = require("./services/customerAccountRoutes");
-const { createDatabaseRateLimiter } = require("./services/databaseRateLimit");
-const { buildCallJobDlqDiagnostic } = require("./services/callJobDiagnostics");
-const { buildSpekoReleaseReadiness } = require("./services/spekoReleaseReadiness");
-const { buildSpekoInboundReadiness } = require("./services/spekoInboundReadiness");
-const { buildSpekoAgentToolRuntimeReadiness } = require("./services/spekoAgentToolReadiness");
-const { createSpekoSupportReferenceLookupHandler } = require("./services/spekoSupportReference");
+const { EnhancedGptService } = require("./gateway/EnhancedGptService");
+const { StreamService } = require("./gateway/StreamService");
+const { TranscriptionService } = require("./gateway/TranscriptionService");
+const { TextToSpeechService } = require("./gateway/TextToSpeechService");
+const { VoiceAgentBridge } = require("./gateway/VoiceAgentBridge");
+const { recordingService } = require("./gateway/recordingService");
+const { EnhancedSmsService } = require("./integrations/sms/EnhancedSmsService");
+const { EmailService } = require("./integrations/email/EmailService");
+const { createTwilioGatherHandler } = require("./gateway/twilioGatherHandler");
+const { registerCallRoutes } = require("./routes/calls");
+const { registerStatusRoutes } = require("./routes/statusRoutes");
+const { registerWebhookRoutes } = require("./routes/webhookRoutes");
+const { registerSpekoReadinessRoutes } = require("./routes/providers");
+const { createCustomerAccountRouter } = require("./routes/customerAccountRoutes");
+const { createDatabaseRateLimiter } = require("./middleware/databaseRateLimit");
+const { buildCallJobDlqDiagnostic } = require("./observability/callJobDiagnostics");
+const { buildSpekoReleaseReadiness } = require("./observability/spekoReleaseReadiness");
+const {
+  buildSpekoInboundAssignmentEvidence,
+  buildSpekoInboundReadiness,
+} = require("./observability/spekoInboundReadiness");
+const { buildSpekoAgentToolRuntimeReadiness } = require("./observability/spekoAgentToolReadiness");
+const { buildSpekoCapabilityEvidenceLedger } = require("./observability/spekoCapabilityEvidenceLedger");
+const { buildSpekoWebhookTriage, isReplaySafeEventType } = require("./observability/spekoWebhookTriage");
+const { buildSpekoAgentToolEvidence } = require("./observability/spekoAgentToolEvidence");
+const { buildSpekoRolloutGate } = require("./observability/spekoRolloutGate");
+const { assertSpekoExclusiveCallProvider } = require("./providers/providerExclusivePolicy");
+const { createSpekoSupportReferenceLookupHandler } = require("./observability/spekoSupportReference");
 const Database = require("./db/db");
-const { webhookService } = require("./routes/status");
+const { webhookService } = require("./gateway/statusWebhookService");
 const twilioSignature = require("./middleware/twilioSignature");
 const DynamicFunctionEngine = require("./functions/DynamicFunctionEngine");
 const { createDigitCollectionService } = require("./functions/Digit");
@@ -41,11 +50,11 @@ const {
   attachConnectorMetadataToTools,
   routeToolsByIntent,
   evaluateConnectorApprovalPolicy,
-} = require("./functions/connectorRegistry");
+} = require("./functions/ConnectorRegistry");
 const {
   connectorPackTools,
   buildConnectorPackImplementations,
-} = require("./functions/connectorPacks");
+} = require("./functions/ConnectorPacks");
 const {
   FunctionExecutionService,
   getProviderFunctionManifest,
@@ -54,7 +63,7 @@ const {
   createPersistedCallToolAuthorizer,
   createDenyAllFunctionSystem,
   isCustomerOwnedCall,
-} = require("./functions/callToolAuthorization");
+} = require("./core/callToolAuthorization");
 const {
   PROFILE_TYPES,
   PROFILE_FLOW_TYPES,
@@ -102,7 +111,7 @@ const {
   setStoredSmsProvider,
   setStoredEmailProvider,
   normalizeProvider,
-} = require("./adapters/providerState");
+} = require("./providers/providerState");
 const {
   normalizeProviderName,
   resolveProviderExecutionOrder,
@@ -113,12 +122,12 @@ const {
   providerSupportsCapability,
   toCanonicalCallStatus,
   notificationTypeForCallStatus,
-} = require("./adapters/providerFlowPolicy");
+} = require("./providers/providerFlowPolicy");
 const {
   runProviderPreflight,
   assertProviderPreflight,
   ProviderPreflightError,
-} = require("./adapters/providerPreflight");
+} = require("./providers/providerPreflight");
 const {
   MiniAppAuthError,
   parseInitData,
@@ -126,17 +135,15 @@ const {
   validateInitData,
   createMiniAppSessionToken,
   verifyMiniAppSessionToken,
-} = require("./services/miniappAuth");
-const {
-  PlivoVoiceAdapter,
-  VonageVoiceAdapter,
-} = require("./adapters");
-const { SpekoVoiceAdapter, isE164 } = require("./adapters/spekoVoiceAdapter");
-const { SpekoCallControlService } = require("./adapters/spekoCallControlService");
+} = require("./middleware/miniappAuth");
+const PlivoVoiceAdapter = require("./providers/telephony/PlivoVoiceAdapter");
+const VonageVoiceAdapter = require("./providers/telephony/VonageVoiceAdapter");
+const { SpekoVoiceAdapter, isE164 } = require("./providers/telephony/spekoVoiceAdapter");
+const { SpekoCallControlService } = require("./providers/telephony/spekoCallControlService");
 const {
   isSpekoWebhookSecret,
   verifySpekoWebhook,
-} = require("./adapters/spekoWebhookSecurity");
+} = require("./providers/telephony/spekoWebhookSecurity");
 const { v4: uuidv4 } = require("uuid");
 const { WaveFile } = require("wavefile");
 const { runWithTimeout: runOperationWithTimeout } = require("./utils/asyncControl");
@@ -144,25 +151,25 @@ const { sanitizeVoiceOutputText } = require("./utils/voiceOutputGuard");
 const {
   executeDeepgramVoiceAgentRuntimePreflight,
   shouldRunDeepgramVoiceAgentPreflight,
-} = require("./services/deepgramVoiceAgentPreflight");
+} = require("./providers/stt/deepgramVoiceAgentPreflight");
 const {
   normalizeVoiceProfileKey,
   selectDeepgramVoiceModel,
   fetchDeepgramTtsModels,
   buildDeepgramVoiceModelCatalog,
-} = require("./services/deepgramVoiceModels");
+} = require("./providers/stt/deepgramVoiceModels");
 const {
   runCallCanarySweep,
   evaluateCallCanarySloGuardrail,
-} = require("./services/callCanary");
-const { runPostCallQaEvaluation } = require("./services/postCallQaService");
-const { PostCallAutomationService } = require("./services/postCallAutomationService");
+} = require("./observability/callCanary");
+const { runPostCallQaEvaluation } = require("./evaluation/postCallQaService");
+const { PostCallAutomationService } = require("./integrations/postCallAutomation/postCallAutomationService");
 const {
   buildCallCompletionAutomationPayload,
   runPostCallAutomationTrigger,
-} = require("./services/postCallAutomationTriggers");
-const { CrmContactSyncService } = require("./services/crmContactSyncService");
-const { assertWebhookAuthConfiguration } = require("./services/webhookAuthConfig");
+} = require("./integrations/postCallAutomation/postCallAutomationTriggers");
+const { CrmContactSyncService } = require("./integrations/crm/crmContactSyncService");
+const { assertWebhookAuthConfiguration } = require("./middleware/webhookAuthConfig");
 const {
   VOICE_RUNTIME_CONTROL_SETTING_KEY,
   clampCanaryPercent: clampVoiceRuntimeCanaryPercent,
@@ -175,7 +182,7 @@ const {
   summarizeVoiceAgentAutoCanaryEvents,
   evaluateVoiceAgentAutoCanaryDecision,
   applyVoiceRuntimeControlMutation,
-} = require("./services/voiceRuntimeControl");
+} = require("./core/voiceRuntimeControl");
 
 const isProduction = process.env.NODE_ENV === "production";
 const appVersion = (() => {
@@ -22557,18 +22564,33 @@ app.get("/admin/provider", requireAdminToken, async (req, res) => {
       buildPublicHttpUrl("/webhook/speko/tools"),
     runtimeAvailable: Boolean(db?.getSpekoCallBySessionId && db?.reserveProviderEventIdempotency),
   });
-  const spekoReleaseReadiness = buildSpekoReleaseReadiness({
+  const spekoCapabilityEvidence = buildSpekoCapabilityEvidenceLedger({
+    outbound_voice: {
+      status: "configuration_only",
+      source: "offline_configuration",
+      checked_at: null,
+      reason: "check_not_run",
+    },
+  });
+  const releaseReadinessOptions = {
     configured: spekoReady,
     agentToolsEnabled: config.speko?.agentToolsEnabled === true,
     agentToolRuntime: spekoToolRuntimeReadiness,
     operations: spekoOperationalSummary,
     reconciler: getSpekoCallReconcilerStatus(),
+    capabilityEvidence: spekoCapabilityEvidence,
+  };
+  const readinessSnapshot = buildSpekoReleaseReadiness(releaseReadinessOptions);
+  const spekoReleaseReadiness = buildSpekoReleaseReadiness({
+    ...releaseReadinessOptions,
+    rolloutGate: buildSpekoRolloutGate({ readiness: readinessSnapshot }),
   });
   const spekoInboundReadiness = buildSpekoInboundReadiness({
     providerEnabled: config.speko?.enabled === true,
     inboundEnabled: config.speko?.inboundEnabled === true,
     agentConfigured: Boolean(String(config.speko?.agentId || "").trim()),
     numberConfigured: Boolean(String(config.speko?.inboundPhoneNumber || "").trim()),
+    routeConfigured: Boolean(resolveInboundRoute(config.speko?.inboundPhoneNumber)),
   });
 
   res.json({
@@ -22590,6 +22612,7 @@ app.get("/admin/provider", requireAdminToken, async (req, res) => {
       },
     },
     speko_release_readiness: spekoReleaseReadiness,
+    speko_capability_evidence: spekoCapabilityEvidence,
     speko_inbound_readiness: spekoInboundReadiness,
     vonage_dtmf_ready: config.vonage?.dtmfWebhookEnabled === true,
     keypad_guard_enabled: config.keypadGuard?.enabled === true,
@@ -23419,9 +23442,11 @@ app.get("/admin/speko/webhook-inbox", requireAdminToken, async (req, res) => {
     const rows = await db.listSpekoWebhookInbox({
       status: req.query?.status,
       limit: req.query?.limit,
+      request_id: req.query?.support_reference,
     });
+    const triageRows = rows.map(buildSpekoWebhookTriage).filter(Boolean).slice(0, 200);
     res.set("Cache-Control", "no-store");
-    return res.json({ success: true, rows });
+    return res.json({ success: true, rows: triageRows });
   } catch (error) {
     console.error("Failed to list Speko webhook inbox:", { code: error?.code || "speko_webhook_inbox_unavailable" });
     return res.status(503).json({ success: false, error: "speko_webhook_inbox_unavailable" });
@@ -23440,6 +23465,16 @@ app.post("/admin/speko/webhook-inbox/:eventId/replay", requireAdminToken, async 
     return res.status(400).json({ success: false, error: "invalid_speko_event_id" });
   }
   try {
+    const event = await db?.getSpekoWebhookInboxEvent?.(eventId);
+    if (!event) return res.status(404).json({ success: false, error: "speko_webhook_inbox_event_not_replayable" });
+    const triage = buildSpekoWebhookTriage(event);
+    if (!triage?.replay_eligible || !isReplaySafeEventType(triage.event_type)) {
+      return res.status(409).json({
+        success: false,
+        error: "speko_webhook_replay_requires_review",
+        replay_action: triage?.replay_action || "review_only",
+      });
+    }
     const replayed = await db?.replaySpekoWebhookInboxEvent?.(eventId);
     if (!replayed) return res.status(404).json({ success: false, error: "speko_webhook_inbox_event_not_replayable" });
     return res.status(202).json({ success: true, event_id: eventId, status: "pending" });
@@ -23633,6 +23668,21 @@ app.get("/admin/call-tools", requireAdminToken, async (req, res) => {
       approval_required: tool.function?.connector?.approval?.required === true,
     })),
   });
+});
+
+registerSpekoReadinessRoutes(app, {
+  requireAdminToken,
+  config,
+  getDb: () => db,
+  buildSpekoAgentToolEvidence,
+  buildSpekoAgentToolRuntimeReadiness,
+  buildSpekoInboundAssignmentEvidence,
+  buildPublicHttpUrl,
+  getProviderFunctionManifest,
+  connectorPackTools,
+  getSpekoVoiceAdapter,
+  isE164,
+  resolveInboundRoute,
 });
 
 app.post("/admin/speko/agents", requireAdminToken, async (req, res) => {
@@ -24255,7 +24305,14 @@ app.post("/admin/provider", requireAdminToken, async (req, res) => {
       error: "Unsupported provider channel",
     });
   }
-  if (channel === PROVIDER_CHANNELS.CALL && config.speko?.exclusiveMode === true && provider !== "speko") {
+  try {
+    assertSpekoExclusiveCallProvider({
+      exclusiveMode: channel === PROVIDER_CHANNELS.CALL && config.speko?.exclusiveMode === true,
+      requestedProvider: provider,
+      activeProvider: channel === PROVIDER_CHANNELS.CALL ? currentProvider : null,
+    });
+  } catch (error) {
+    if (error.code !== "speko_exclusive_mode_enabled") throw error;
     return res.status(409).json({
       success: false,
       error: "speko_exclusive_mode_enabled",
@@ -27483,12 +27540,11 @@ async function placeOutboundCall(
   const readiness = getProviderReadiness();
   const preferredProvider =
     keypadOverride?.provider || requestedProvider || currentProvider;
-  if (config.speko?.exclusiveMode === true && preferredProvider !== "speko") {
-    const error = new Error("Speko exclusive mode is enabled; voice calls cannot use another provider.");
-    error.code = "speko_exclusive_mode_enabled";
-    error.status = 409;
-    throw error;
-  }
+  assertSpekoExclusiveCallProvider({
+    exclusiveMode: config.speko?.exclusiveMode === true,
+    requestedProvider: preferredProvider,
+    activeProvider: currentProvider,
+  });
   const paymentRequested = normalizeBooleanFlag(
     hasPayloadField("payment_enabled")
       ? payment_enabled

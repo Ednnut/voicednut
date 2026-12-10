@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { resolvePaymentExecutionMode } = require('../adapters/providerFlowPolicy');
+const { resolvePaymentExecutionMode } = require('../providers/providerFlowPolicy');
 const { buildPublicHttpUrl } = require('../utils/publicUrls');
 
 const DIGIT_WORD_MAP = {

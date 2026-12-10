@@ -233,7 +233,9 @@ Provider activation is fail-closed for `twilio`, `plivo`, and `vonage` on `call`
 - `POST /admin/provider` now runs provider preflight before activation.
 - On preflight failure, activation is blocked and the currently active provider remains in place.
 - `GET /admin/provider/preflight` runs read-only preflight checks and returns a detailed report.
-- `GET /admin/provider` includes `speko_release_readiness`, a report-only aggregate of configuration, pending Speko idempotency attempts, webhook inbox backlog/dead letters, reconciler state, 24-hour webhook sequence-gap observations/reconciliation failures, and tool callback runtime configuration checks. Selected-agent tool availability, simulation mode, and live-provider/tool-mode evidence remain unknown. It also includes `speko_inbound_readiness`, which reports local inbound configuration checks while keeping provider number-to-agent assignment unknown. Neither report promotes local counts or configuration to live verification; the Telegram provider status flow displays the bounded evidence summary.
+- `GET /admin/provider` includes `speko_release_readiness`, a report-only aggregate of configuration, pending Speko idempotency attempts, webhook inbox backlog/dead letters, reconciler state, 24-hour webhook sequence-gap observations/reconciliation failures, capability evidence counts, and migration/compatibility/rollback gates. Failed, stale, and unknown capability evidence block readiness. It also includes `speko_inbound_readiness`, which distinguishes local route configuration from provider assignment.
+- `GET /admin/speko/tool-readiness` and `GET /admin/speko/inbound-readiness` are admin-only, no-store, read-only checks gated to `NODE_ENV !== production` and `SPEKO_WORKSPACE_ENV=staging`. Tool readiness compares the required tool manifest with registered and currently available tools, and inspects each tool's simulation mode without invoking it. A tool with omitted simulation configuration uses the SDK's default behavior, which runs user-started evaluations live; evaluation confirmation is therefore blocked unless every required available tool is explicitly mocked. Phone-number assignment is checked against the provider's read-only phone catalog and the configured agent; the response never includes the number or provider agent ID. A local route mapping and verified provider assignment remain separate facts.
+- Neither the aggregate report nor these staging checks perform evaluations, calls, number/agent mutations, migrations, deployment, or rollback. Failed, unknown, stale, unavailable, or incomplete evidence remains a blocker.
 
 Preflight checks include:
 
@@ -380,8 +382,8 @@ The existing authorized call-details response (`GET /api/calls/:callSid`) also i
 
 The API ships with adaptive persona handling that inspects call metadata (business domain, purpose, channel, urgency, and mood signals) and produces the appropriate system prompt and greeting. Personality and profile logic currently live in:
 
-- `api/functions/PersonalityEngine.js`
-- `api/routes/gpt.js`
+- `api/agents/PersonaManager.js`
+- `api/gateway/EnhancedGptService.js`
 
 Voice calls and SMS conversations automatically fall back to the default adaptive prompt when no persona is supplied, so free-form prompts continue to work as before.
 

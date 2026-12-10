@@ -79,12 +79,12 @@ Set `VITE_API_BASE_URL` (or the existing `VITE_API_BASE`) to the API origin when
 
 ## Validation
 
-The focused tests in `api/__tests__/customerAccountRoutes.test.js` cover registration and email verification, hashed/single-use/expired tokens, password reset and session invalidation, invalid credentials, concurrent registration, configured auth rate limiting, session expiry/revocation, suspension, owner/member roles, workspace membership, cross-tenant agents and calls/transcripts/recording metadata, agent validation, staging-call owner/destination/tool checks, idempotency, durable usage limits, uncertain retry, additive migration compatibility, and operator/customer separation. They use in-memory and temporary SQLite databases with a mocked email queue and make no provider or email network calls.
+The focused tests in [`api/tests/integration/customerAccountRoutes.test.js`](../api/tests/integration/customerAccountRoutes.test.js) cover registration and email verification, hashed/single-use/expired tokens, password reset and session invalidation, invalid credentials, concurrent registration, configured auth rate limiting, session expiry/revocation, suspension, owner/member roles, workspace membership, cross-tenant agents and calls/transcripts/recording metadata, agent validation, staging-call owner/destination/tool checks, idempotency, durable usage limits, uncertain retry, additive migration compatibility, and operator/customer separation. They use in-memory and temporary SQLite databases with a mocked email queue and make no provider or email network calls.
 
 Validation performed for account recovery and existing staging-call/customer workspace behavior:
 
-- Focused customer API integration tests (`npx mocha __tests__/customerAccountRoutes.test.js`): **19 passing**.
-- Customer-auth offline preflight tests (`npx mocha __tests__/customerAuthPreflight.test.js`): **4 passing**.
+- Focused customer API integration tests (`npx mocha tests/integration/customerAccountRoutes.test.js`): **19 passing**.
+- Customer-auth offline preflight tests (`npx mocha tests/security/customerAuthPreflight.test.js`): **4 passing**.
 - Full API suite (`npm test` in `api`): **385 passing**, including the customer-auth preflight, agent revisions, and Speko outbound recovery coverage.
 - Mini App lint (`npm run lint`): **passed**.
 - Mini App TypeScript/production build (`npm run build`): **passed**; Vite reported the existing LiveKit chunk-size warning (>500 kB).

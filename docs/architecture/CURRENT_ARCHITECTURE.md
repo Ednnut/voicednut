@@ -1,10 +1,10 @@
 # Current Architecture
 
-**Snapshot:** 2026-12-03. This document describes the implementation in the current repository working tree, not a deployed environment. It complements the historical baseline in [`../audit-report.md`](../audit-report.md), the phase status in [`./IMPLEMENTATION_ROADMAP.md`](./IMPLEMENTATION_ROADMAP.md), and the customer API detail in [`../customer-accounts.md`](../customer-accounts.md).
+**Snapshot:** 2026-12-10. This document describes the implementation in the current repository working tree, not a deployed environment. It complements the historical baseline in [`../audit-report.md`](../audit-report.md), the phase status in [`./IMPLEMENTATION_ROADMAP.md`](./IMPLEMENTATION_ROADMAP.md), and the customer API detail in [`../customer-accounts.md`](../customer-accounts.md).
 
 ## Runtime composition
 
-- **API:** A single Express/Node.js application centered in [`api/app.js`](../../api/app.js). It owns voice orchestration, telephony/websocket handling, webhook registration, provider selection, the customer API, and several operational services. Call, status, and provider webhook routes are registered through [`api/services/callRoutes.js`](../../api/services/callRoutes.js), [`api/services/statusRoutes.js`](../../api/services/statusRoutes.js), and [`api/services/webhookRoutes.js`](../../api/services/webhookRoutes.js).
+- **API:** A single Express/Node.js application composed in [`api/app.js`](../../api/app.js). Route registrars live in [`api/routes/`](../../api/routes): calls, customer accounts, status, webhooks, and provider staging-readiness. Provider clients/policies are under [`api/providers/`](../../api/providers); speech/media runtime classes are under [`api/gateway/`](../../api/gateway); existing email, SMS, CRM, payment-link, and post-call automation implementations are under [`api/integrations/`](../../api/integrations). The composition root still owns many inline admin, call-script, Mini App, email, and SMS routes and most call/WebSocket orchestration, so the API is reorganized but not yet a thin composition-only entry point.
 - **Persistence:** The API uses SQLite through [`api/db/db.js`](../../api/db/db.js). Schema creation and additive compatibility updates run from `createEnhancedTables()` during database initialization. The Telegram bot has its own process and database module; customer workspaces are not Telegram identities.
 - **Mini App:** A Vite/React application. [`miniapp/src/components/App.tsx`](../../miniapp/src/components/App.tsx) uses `HashRouter`; operator/admin routes and `/customer/*` are separate route surfaces. The customer client is in [`miniapp/src/services/customerAccounts/customerApi.ts`](../../miniapp/src/services/customerAccounts/customerApi.ts), and the customer UI is in [`miniapp/src/pages/CustomerWorkspacePage.tsx`](../../miniapp/src/pages/CustomerWorkspacePage.tsx).
 - **Telegram bot:** A separate Grammy process under [`bot/`](../../bot/). It retains existing operator conversations and workflows and does not authenticate customer accounts.
@@ -25,7 +25,7 @@ The customer namespace is mounted at `/api/customer` and bypasses the internal H
 
 ## Voice and call lifecycle
 
-The API contains existing telephony adapters for Twilio, Plivo, Vonage, and Speko, with provider selection and provider-specific request/webhook logic. `registerCallRoutes()` registers outbound and history routes; `registerWebhookRoutes()` registers provider lifecycle and callback routes with their provider-specific signature validators. The application has an Express WebSocket endpoint at `/connection` for telephony media. Provider-specific runtime handlers pass media into speech services, persist transcript turns, generate assistant turns, synthesize audio, and manage stream/call cleanup. These paths are implemented in the large runtime module [`api/app.js`](../../api/app.js) and should not be mistaken for a provider-neutral gateway service.
+The API contains existing telephony adapters for Twilio, Plivo, Vonage, and Speko, with provider selection and provider-specific request/webhook logic. `registerCallRoutes()` in [`api/routes/calls.js`](../../api/routes/calls.js) registers outbound and history routes; [`api/routes/webhookRoutes.js`](../../api/routes/webhookRoutes.js) registers provider lifecycle and callback routes with their provider-specific signature validators. The read-only staging readiness endpoints are registered from [`api/routes/providers.js`](../../api/routes/providers.js). Speech/media runtime classes now live in [`api/gateway/`](../../api/gateway), while provider implementations live in [`api/providers/`](../../api/providers). The Express WebSocket endpoint and most call orchestration, persistence, runtime wiring, and other route handlers remain in [`api/app.js`](../../api/app.js); a full provider-neutral gateway lifecycle has not been extracted.
 
 The customer staging test-call endpoint is owner-only and disabled unless its staging gates pass. It loads the latest saved agent revision by both agent ID and authenticated workspace, validates an allowlisted destination and idempotency key, reserves a workspace usage attempt with that revision ID, and passes server-derived ownership into the existing `placeOutboundCall()` path. That path persists the call with the trusted organization, agent, and version IDs before provider submission. It uses the configured Speko agent, not a customer-selected provider configuration. A real call, audio exchange, or customer transcript has not been verified in staging.
 
@@ -33,13 +33,35 @@ Existing call records, `call_transcripts`, call-state/runtime-state tables, and 
 
 ## Tool execution and integrations
 
-Operator call tools are generated through [`api/functions/DynamicFunctionEngine.js`](../../api/functions/DynamicFunctionEngine.js) and executed through [`api/functions/FunctionExecutionService.js`](../../api/functions/FunctionExecutionService.js). A persisted-call authorizer checks the stored call before model-originated tool execution. Customer-owned calls fail closed and receive an empty tool/function system; provider-side customer tool execution is not enabled. See [`./TOOL_EXECUTION_SECURITY.md`](./TOOL_EXECUTION_SECURITY.md) for the current security boundary and remaining policy gaps.
+Operator call tools are generated through [`api/functions/DynamicFunctionEngine.js`](../../api/functions/DynamicFunctionEngine.js) and executed through [`api/functions/FunctionExecutionService.js`](../../api/functions/FunctionExecutionService.js). Persisted-call authorization now lives in [`api/core/callToolAuthorization.js`](../../api/core/callToolAuthorization.js); the Speko tool callback is in [`api/functions/spekoAgentToolService.js`](../../api/functions/spekoAgentToolService.js) and is registered through the webhook route module. Customer-owned calls fail closed and receive an empty tool/function system; provider-side customer tool execution is not enabled. See [`./TOOL_EXECUTION_SECURITY.md`](./TOOL_EXECUTION_SECURITY.md) for the current security boundary and remaining policy gaps.
 
-The API also has SMS and email services, CRM/post-call automation, and Stripe, PayPal, and Square payment-link integrations. These are operational integrations, not evidence of Voicednut subscription billing or customer plan enforcement. Customer account emails reuse the existing queued `EmailService`; external delivery has not been tested in this implementation increment.
+The API also has SMS and email services, CRM/post-call automation, and Stripe, PayPal, and Square payment-link integrations under [`api/integrations/`](../../api/integrations). Payments are retained in an additional `integrations/payments/` support boundary because those implementations already exist; they are not evidence of Voicednut subscription billing or customer plan enforcement. Customer account emails reuse the existing queued `EmailService`; external delivery has not been tested in this implementation increment.
+
+## Implemented directory boundaries
+
+```text
+api/
+  agents/PersonaManager.js
+  core/callToolAuthorization.js, voiceRuntimeControl.js
+  providers/providerExclusivePolicy.js, providerFlowPolicy.js, providerPreflight.js,
+           providerState.js, stt/, telephony/
+  gateway/                 # voice/media runtime classes
+  functions/                # dynamic tools, Dating.js, FlowMetadata.js, profiles,
+                             # ConnectorRegistry.js, ConnectorPacks.js
+  evaluation/postCallQaService.js
+  observability/            # call canary/diagnostics and Speko readiness evidence
+  integrations/{crm,email,payments,postCallAutomation,sms}/
+  middleware/                # existing auth, rate-limit, signature middleware
+  routes/                    # route registrars plus thin legacy re-exports
+  db/, scripts/, utils/, config.js, app.js
+  tests/{agents,connectors,database,integration,payments,providers,security,setup}/
+```
+
+The old `api/adapters/` and `api/services/` entry points, old voice-service paths under `api/routes/`, lowercase connector filenames, and `api/functions/PersonalityEngine.js` are compatibility re-exports only. Application and test imports use canonical paths. Telegram consumers of `api/functions/Dating.js` and `api/functions/FlowMetadata.js` remain unchanged. Remove a compatibility entry only after a repository-wide consumer check and a deprecation window show no external imports depend on it.
 
 ## Deployment and evidence
 
-The repository CI workflow validates the Mini App, API, and bot before its configured deployment job. Current local checks report 385 API tests passing, 19 focused customer-account tests passing, four customer-auth preflight tests passing, and Mini App softphone tests, contract validation, lint, and production build passing. The offline customer-auth preflight reports missing local launch configuration; it sends no email. The Mini App build retains an existing warning for the LiveKit bundle exceeding 500 kB. Local tests mock mail and voice providers; no live email, telephony call, deployment, or production database mutation was performed.
+The final local API suite reports **466 passing tests**; the Bot suite passes; and `miniapp`'s `validate:prod` passes its three softphone checks, 10-command-page contract validation, lint, and production build. Vite retains the existing LiveKit chunk-size warning (575.28 kB). This directory migration made no database schema or startup-order changes and performed no live email, telephony call, deployment, or production database mutation. No staging preflight was rerun because no staging configuration change was made.
 
 ## Explicitly incomplete or unverified
 
@@ -49,3 +71,6 @@ The repository CI workflow validates the Mini App, API, and bot before its confi
 - Customer tools remain deny-all. Tenant-owned knowledge, agent tool allowlists, and unified approval/risk policies are not implemented.
 - Customer accounts are separate from operator auth, but the bearer session is stored in browser `sessionStorage`; an XSS in the Mini App could access it.
 - Provider-neutral capabilities, provider deployment and version-aware evaluation, dedicated voice gateway, browser voice, and stable public versioned API remain incomplete.
+- `api/app.js` remains very large and still defines most Mini App/admin, call-script, email, and SMS HTTP handlers alongside process composition and voice lifecycle code. Extracting those route families and their database use cases remains follow-up work; no route behavior was moved without a focused contract test.
+- `api/agents/` currently contains persona/adaptation behavior only. A dedicated customer `AgentService`, prompt manager, immutable provider deployment service, and provider-independent version manager have not been created. `api/core/` has persisted-call authorization and voice runtime controls, but no `AgentRegistry`, `SessionManager`, `VoiceOrchestrator`, or `EventBus` module.
+- No organization-owned knowledge ingestion/retrieval, simulation/test-suite engine, metrics/cost service, MCP server, WhatsApp, or calendar integration exists. Their target directories/modules were not created as placeholders.

@@ -30,8 +30,8 @@ tests/
 **/test/
 **/tests/
 **/__tests__/
-!api/__tests__/
-!api/__tests__/**/*.js
+!api/tests/
+!api/tests/**/*.js
 !bot/tests/
 bot/tests/*
 !bot/tests/callCommand.test.js
@@ -98,6 +98,7 @@ docs/*
 !docs/master-alignment-audit.md
 !docs/call-path-regression-report.md
 !docs/call-security-hardening-report.md
+!docs/directory.md
 !docs/speko-staging-setup.md
 !docs/architecture/
 !docs/architecture/TOOL_EXECUTION_SECURITY.md
