@@ -9,6 +9,7 @@ const {
     parseObjectiveTags,
 } = require('../functions/FlowMetadata');
 const { normalizeRelationshipProfileType } = require('../functions/Dating');
+const { recordTranscriptPersistenceFailure } = require('../observability/callQualityMetrics');
 
 const CALL_STATUS_ORDER = Object.freeze([
     'queued',
@@ -621,6 +622,17 @@ class EnhancedDatabase {
                 PRIMARY KEY (scope, actor_key)
             )`,
 
+            `CREATE TABLE IF NOT EXISTS outbound_call_admissions (
+                idempotency_key TEXT PRIMARY KEY,
+                actor_key TEXT NOT NULL,
+                destination_key TEXT NOT NULL,
+                call_sid TEXT UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'active', 'completed', 'failed')),
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
             // Enhanced user sessions tracking - FIXED: Added UNIQUE constraint
             `CREATE TABLE IF NOT EXISTS user_sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1105,6 +1117,9 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_call_job_dlq_status ON call_job_dlq(status)',
             'CREATE INDEX IF NOT EXISTS idx_call_job_dlq_created_at ON call_job_dlq(created_at)',
             'CREATE INDEX IF NOT EXISTS idx_outbound_rate_limits_updated_at ON outbound_rate_limits(updated_at)',
+            'CREATE INDEX IF NOT EXISTS idx_outbound_call_admissions_actor_created ON outbound_call_admissions(actor_key, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_outbound_call_admissions_destination_created ON outbound_call_admissions(destination_key, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_outbound_call_admissions_call_sid ON outbound_call_admissions(call_sid)',
             
             // Health indexes
             'CREATE INDEX IF NOT EXISTS idx_health_service ON service_health_logs(service_name)',
@@ -2831,7 +2846,13 @@ class EnhancedDatabase {
                 insertIntoTable('transcripts')
             ]).then((results) => {
                 resolve(results[0]); // Return the first table's lastID
-            }).catch(reject);
+            }).catch((error) => {
+                void recordTranscriptPersistenceFailure(this, {
+                    callSid: call_sid,
+                    speaker,
+                });
+                reject(error);
+            });
         });
     }
 
@@ -5774,6 +5795,89 @@ class EnhancedDatabase {
         });
     }
 
+    async getCallQualityMetricsSummary(hours = 24) {
+        const periodHours = Number.isFinite(Number(hours))
+            ? Math.min(720, Math.max(1, Math.floor(Number(hours))))
+            : 24;
+        return new Promise((resolve, reject) => {
+            this.db.all(`
+                SELECT metric_type, metric_value, metric_data
+                FROM call_metrics
+                WHERE metric_type IN ('first_assistant_audio_ms', 'transcript_persistence_failure')
+                  AND timestamp >= datetime('now', ?)
+                ORDER BY timestamp DESC
+                LIMIT 10000
+            `, [`-${periodHours} hours`], (err, rows) => {
+                if (err) return reject(err);
+                const firstAudioMs = [];
+                let transcriptPersistenceFailures = 0;
+                const dimensions = new Map();
+                for (const row of Array.isArray(rows) ? rows : []) {
+                    let data = {};
+                    try {
+                        data = row.metric_data ? JSON.parse(row.metric_data) : {};
+                    } catch (_) {
+                        data = {};
+                    }
+                    if (row.metric_type === 'first_assistant_audio_ms') {
+                        const value = Number(row.metric_value);
+                        if (!Number.isFinite(value) || value < 0) continue;
+                        firstAudioMs.push(value);
+                        const provider = String(data.provider || 'unknown').slice(0, 32);
+                        const direction = data.direction === 'inbound' ? 'inbound' : 'outbound';
+                        const runtime = String(data.runtime || 'unknown').slice(0, 32);
+                        const threshold = Number(data.threshold_ms);
+                        const key = `${provider}|${direction}|${runtime}`;
+                        const aggregate = dimensions.get(key) || {
+                            provider,
+                            direction,
+                            runtime,
+                            count: 0,
+                            total_ms: 0,
+                            max_ms: 0,
+                            slo_threshold_ms: Number.isFinite(threshold) && threshold > 0 ? threshold : null,
+                            slo_breaches: 0,
+                        };
+                        aggregate.count += 1;
+                        aggregate.total_ms += value;
+                        aggregate.max_ms = Math.max(aggregate.max_ms, value);
+                        if (Number.isFinite(threshold) && threshold > 0) {
+                            aggregate.slo_threshold_ms = threshold;
+                            if (value > threshold) aggregate.slo_breaches += 1;
+                        }
+                        dimensions.set(key, aggregate);
+                    } else if (row.metric_type === 'transcript_persistence_failure') {
+                        transcriptPersistenceFailures += Math.max(0, Number(row.metric_value) || 0);
+                    }
+                }
+                firstAudioMs.sort((left, right) => left - right);
+                const percentile95 = firstAudioMs.length
+                    ? firstAudioMs[Math.min(firstAudioMs.length - 1, Math.ceil(firstAudioMs.length * 0.95) - 1)]
+                    : null;
+                resolve({
+                    period_hours: periodHours,
+                    first_assistant_audio: {
+                        samples: firstAudioMs.length,
+                        average_ms: firstAudioMs.length
+                            ? Number((firstAudioMs.reduce((sum, value) => sum + value, 0) / firstAudioMs.length).toFixed(1))
+                            : null,
+                        p95_ms: percentile95 === null ? null : Number(percentile95.toFixed(1)),
+                        max_ms: firstAudioMs.length ? Number(firstAudioMs[firstAudioMs.length - 1].toFixed(1)) : null,
+                        by_provider: [...dimensions.values()].map((entry) => {
+                            const { total_ms: totalMs, ...safeEntry } = entry;
+                            return {
+                                ...safeEntry,
+                                average_ms: Number((totalMs / entry.count).toFixed(1)),
+                                max_ms: Number(entry.max_ms.toFixed(1)),
+                            };
+                        }),
+                    },
+                    transcript_persistence_failures: transcriptPersistenceFailures,
+                });
+            });
+        });
+    }
+
     async createCallJob(job_type, payload = {}, run_at = null) {
         const scheduled = run_at || new Date().toISOString();
         return new Promise((resolve, reject) => {
@@ -7253,23 +7357,35 @@ class EnhancedDatabase {
         };
     }
 
-    // Get enhanced call transcripts (supports both table names)
-    async getCallTranscripts(call_sid) {
+    // Get call transcripts from the legacy or enhanced table. Optional pagination
+    // keeps API detail requests bounded while retaining the all-rows default for
+    // existing internal processing and QA callers.
+    async getCallTranscripts(call_sid, options = {}) {
+        const limitRaw = Number(options?.limit);
+        const offsetRaw = Number(options?.offset);
+        const limit = Number.isFinite(limitRaw) && limitRaw > 0
+            ? Math.min(1000, Math.floor(limitRaw))
+            : null;
+        const offset = Number.isFinite(offsetRaw) && offsetRaw > 0
+            ? Math.min(1000000, Math.floor(offsetRaw))
+            : 0;
         return new Promise((resolve, reject) => {
             const selectFrom = (tableName) => `
                 SELECT * FROM ${tableName}
                 WHERE call_sid = ?
-                ORDER BY interaction_count ASC, timestamp ASC
+                ORDER BY interaction_count ASC, timestamp ASC, id ASC
+                ${limit ? "LIMIT ? OFFSET ?" : ""}
             `;
-            const sqlLegacy = selectFrom("transcripts");
-            const sqlEnhanced = selectFrom("call_transcripts");
-
-            this.db.all(sqlLegacy, [call_sid], (legacyErr, legacyRows) => {
+            const queryRows = (tableName, callback) => {
+                const params = limit ? [call_sid, limit, offset] : [call_sid];
+                this.db.all(selectFrom(tableName), params, callback);
+            };
+            queryRows("transcripts", (legacyErr, legacyRows) => {
                 if (!legacyErr && Array.isArray(legacyRows) && legacyRows.length > 0) {
                     resolve(legacyRows);
                     return;
                 }
-                this.db.all(sqlEnhanced, [call_sid], (enhancedErr, enhancedRows) => {
+                queryRows("call_transcripts", (enhancedErr, enhancedRows) => {
                     if (enhancedErr) {
                         if (!legacyErr) {
                             resolve(Array.isArray(legacyRows) ? legacyRows : []);
@@ -7282,6 +7398,27 @@ class EnhancedDatabase {
                 });
             });
         });
+    }
+
+    async getCallTranscriptCount(call_sid) {
+        const countFrom = (tableName) => new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT COUNT(*) AS count FROM ${tableName} WHERE call_sid = ?`,
+                [call_sid],
+                (err, row) => err ? reject(err) : resolve(Number(row?.count) || 0),
+            );
+        });
+        try {
+            const legacyCount = await countFrom("transcripts");
+            if (legacyCount > 0) return legacyCount;
+            return await countFrom("call_transcripts");
+        } catch (legacyError) {
+            try {
+                return await countFrom("call_transcripts");
+            } catch (_) {
+                throw legacyError;
+            }
+        }
     }
 
     // Get enhanced calls with comprehensive metrics
@@ -8450,6 +8587,144 @@ class EnhancedDatabase {
                } else {
                    resolve(true);
                }
+           });
+       });
+   }
+
+   async reserveOutboundCallAdmission(payload = {}) {
+       const idempotencyKey = String(payload.idempotency_key || '').trim();
+       const actorKey = String(payload.actor_key || '').trim();
+       const destinationKey = String(payload.destination_key || '').trim();
+       const dailyLimit = Math.floor(Number(payload.daily_limit));
+       const concurrencyLimit = Math.floor(Number(payload.concurrency_limit));
+       const cooldownMs = Math.max(0, Math.min(7 * 24 * 60 * 60 * 1000, Math.floor(Number(payload.destination_cooldown_ms) || 0)));
+       if (
+           !idempotencyKey || idempotencyKey.length > 200 ||
+           !/^[a-f0-9]{64}$/i.test(actorKey) ||
+           !/^[a-f0-9]{64}$/i.test(destinationKey) ||
+           !Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 10000 ||
+           !Number.isInteger(concurrencyLimit) || concurrencyLimit < 1 || concurrencyLimit > 100
+       ) {
+           throw new Error('outbound_call_admission_invalid');
+       }
+       const existingAdmission = await new Promise((resolve, reject) => {
+           this.db.get(
+               'SELECT actor_key, destination_key FROM outbound_call_admissions WHERE idempotency_key = ? LIMIT 1',
+               [idempotencyKey],
+               (err, row) => err ? reject(err) : resolve(row || null),
+           );
+       });
+       if (existingAdmission) {
+           if (existingAdmission.actor_key !== actorKey || existingAdmission.destination_key !== destinationKey) {
+               return { reserved: false, reason: 'duplicate_attempt' };
+           }
+           return { reserved: true, reused: true };
+       }
+       const cooldownSeconds = Math.ceil(cooldownMs / 1000);
+       const activePredicate = `(
+           a.status = 'pending' OR (
+               a.status = 'active' AND (
+                   a.call_sid IS NULL OR
+                   lower(COALESCE(c.status, c.twilio_status, 'unknown')) NOT IN
+                       ('completed', 'failed', 'busy', 'no-answer', 'no_answer', 'canceled', 'cancelled')
+               )
+           )
+       )`;
+       const insertSql = `
+           INSERT OR IGNORE INTO outbound_call_admissions (
+               idempotency_key, actor_key, destination_key, status
+           )
+           SELECT ?, ?, ?, 'pending'
+           WHERE (
+               SELECT COUNT(*) FROM outbound_call_admissions
+               WHERE actor_key = ? AND created_at >= datetime('now', 'start of day')
+                 AND status != 'failed'
+           ) < ?
+             AND (
+               SELECT COUNT(*)
+               FROM outbound_call_admissions a
+               LEFT JOIN calls c ON c.call_sid = a.call_sid
+               WHERE a.actor_key = ? AND ${activePredicate}
+           ) < ?
+             AND (
+               ? <= 0 OR NOT EXISTS (
+                   SELECT 1 FROM outbound_call_admissions
+                   WHERE destination_key = ? AND status != 'failed'
+                     AND created_at >= datetime('now', ?)
+               )
+           )
+       `;
+       const changes = await new Promise((resolve, reject) => {
+           this.db.run(insertSql, [
+               idempotencyKey,
+               actorKey,
+               destinationKey,
+               actorKey,
+               dailyLimit,
+               actorKey,
+               concurrencyLimit,
+               cooldownSeconds,
+               destinationKey,
+               `-${cooldownSeconds} seconds`,
+           ], function(err) {
+               if (err) reject(err);
+               else resolve(this.changes || 0);
+           });
+       });
+       if (changes > 0) return { reserved: true };
+
+       const counts = await new Promise((resolve, reject) => {
+           this.db.get(`
+               SELECT
+                   (SELECT COUNT(*) FROM outbound_call_admissions
+                    WHERE actor_key = ? AND created_at >= datetime('now', 'start of day')
+                      AND status != 'failed') AS daily_count,
+                   (SELECT COUNT(*) FROM outbound_call_admissions a
+                    LEFT JOIN calls c ON c.call_sid = a.call_sid
+                    WHERE a.actor_key = ? AND ${activePredicate}) AS active_count,
+                   (SELECT COUNT(*) FROM outbound_call_admissions
+                    WHERE destination_key = ? AND status != 'failed'
+                      AND created_at >= datetime('now', ?)) AS destination_count
+           `, [actorKey, actorKey, destinationKey, `-${cooldownSeconds} seconds`], (err, row) => {
+               if (err) reject(err);
+               else resolve(row || {});
+           });
+       });
+       const reason = Number(counts.daily_count) >= dailyLimit
+           ? 'daily_limit'
+           : Number(counts.active_count) >= concurrencyLimit
+               ? 'concurrency_limit'
+               : cooldownSeconds > 0 && Number(counts.destination_count) > 0
+                   ? 'destination_cooldown'
+                   : 'duplicate_attempt';
+       return {
+           reserved: false,
+           reason,
+           daily_count: Number(counts.daily_count) || 0,
+           active_count: Number(counts.active_count) || 0,
+           retry_after_seconds: reason === 'destination_cooldown'
+               ? cooldownSeconds
+               : reason === 'daily_limit'
+                   ? Math.max(1, Math.ceil((new Date().setUTCHours(24, 0, 0, 0) - Date.now()) / 1000))
+                   : 60,
+       };
+   }
+
+   async completeOutboundCallAdmission(payload = {}) {
+       const idempotencyKey = String(payload.idempotency_key || '').trim();
+       if (!idempotencyKey) return 0;
+       const status = ['pending', 'active', 'completed', 'failed'].includes(String(payload.status || '').toLowerCase())
+           ? String(payload.status || '').toLowerCase()
+           : 'pending';
+       const callSid = String(payload.call_sid || '').trim() || null;
+       return new Promise((resolve, reject) => {
+           this.db.run(`
+               UPDATE outbound_call_admissions
+               SET call_sid = COALESCE(?, call_sid), status = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE idempotency_key = ?
+           `, [callSid, status, idempotencyKey], function(err) {
+               if (err) reject(err);
+               else resolve(this.changes || 0);
            });
        });
    }

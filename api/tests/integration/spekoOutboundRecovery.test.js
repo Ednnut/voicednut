@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const Database = require("../../db/db");
 
 const config = require("../../config");
@@ -356,6 +357,35 @@ describe("Speko outbound call recovery", () => {
     assert.equal(createdState.request_id, "original-support-ref");
   });
 
+  it("blocks non-allowlisted Speko staging destinations before reserving or dialing", async () => {
+    const priorNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "test";
+    config.speko.workspaceEnvironment = "staging";
+    config.speko.stagingTestNumber = "+12015550123";
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const payload = outboundPayload("staging-destination-guard-test");
+    payload.number = "+12015550999";
+
+    try {
+      await assert.rejects(
+        __testables.placeOutboundCall(payload, "api.example.test"),
+        (error) => error.code === "speko_staging_destination_not_allowed",
+      );
+      const row = await new Promise((resolve, reject) => {
+        db.db.get(
+          "SELECT COUNT(*) AS count FROM outbound_call_idempotency",
+          (error, result) => error ? reject(error) : resolve(result),
+        );
+      });
+      assert.equal(adapter.state.dialCount, 0);
+      assert.equal(row.count, 0);
+    } finally {
+      if (priorNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = priorNodeEnv;
+    }
+  });
+
   it("rejects a changed payload under an uncertain attempt key before reconciliation or redial", async () => {
     const adapter = fakeAdapter({ uncertainFirst: true });
     __testables.setSpekoVoiceAdapterForTests(adapter);
@@ -481,6 +511,54 @@ describe("Speko outbound call recovery", () => {
     releaseDial();
     await firstAttempt;
     assert.equal(adapter.state.dialCount, 1);
+  });
+
+  it("scopes an outbound idempotency key to each Telegram operator", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const firstPayload = outboundPayload("same-key-different-operators");
+    firstPayload.user_chat_id = "operator-one";
+    const secondPayload = {
+      ...outboundPayload("same-key-different-operators"),
+      user_chat_id: "operator-two",
+      number: "+12015550124",
+    };
+
+    const first = await __testables.placeOutboundCall(firstPayload, "api.example.test");
+    const second = await __testables.placeOutboundCall(secondPayload, "api.example.test");
+
+    assert.notEqual(first.callId, second.callId);
+    assert.equal(adapter.state.dialCount, 2);
+    assert.equal(await db.getOutboundCallIdempotency("same-key-different-operators"), null);
+    assert.ok(first.callId.startsWith("speko_"));
+    assert.ok(second.callId.startsWith("speko_"));
+  });
+
+  it("blocks provider submission when the durable operator daily call limit is reached", async () => {
+    const priorLimits = { ...config.outboundLimits.calls };
+    Object.assign(config.outboundLimits.calls, {
+      perOperatorDaily: 1,
+      maxConcurrentPerOperator: 10,
+      destinationCooldownMs: 0,
+    });
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const firstPayload = outboundPayload("operator-daily-limit-first");
+    firstPayload.user_chat_id = "daily-limit-operator";
+    const blockedPayload = outboundPayload("operator-daily-limit-second");
+    blockedPayload.user_chat_id = "daily-limit-operator";
+    blockedPayload.number = "+12015550124";
+
+    try {
+      await __testables.placeOutboundCall(firstPayload, "api.example.test");
+      await assert.rejects(
+        __testables.placeOutboundCall(blockedPayload, "api.example.test"),
+        { code: "outbound_call_limit_exceeded", status: 429 },
+      );
+      assert.equal(adapter.state.dialCount, 1);
+    } finally {
+      Object.assign(config.outboundLimits.calls, priorLimits);
+    }
   });
 
   it("reconciles when idempotency-result persistence fails after provider acceptance", async () => {
@@ -708,7 +786,14 @@ describe("Speko outbound call recovery", () => {
       customer_agent_version_id: "customer-agent-version-test",
       customer_user_id: "customer-user-test",
     };
-    const payload = outboundPayload("customer-outbound-runtime-1");
+    const customerProviderKey = `customer_${crypto.createHash("sha256")
+      .update(`${ownership.organization_id}:customer-outbound-runtime-1`)
+      .digest("hex")}`;
+    const expectedCallSid = `speko_${crypto.createHash("sha256")
+      .update(customerProviderKey)
+      .digest("hex")
+      .slice(0, 32)}`;
+    const payload = outboundPayload(customerProviderKey);
     const result = await __testables.placeOutboundCall(
       payload,
       "api.example.test",
@@ -717,6 +802,7 @@ describe("Speko outbound call recovery", () => {
     );
 
     assert.equal(result.provider, "speko");
+    assert.equal(result.callId, expectedCallSid, "tenant-scoped customer call identity must remain stable");
     assert.deepEqual(result.functionSystem.functions, []);
     assert.deepEqual(result.functionSystem.tools, []);
     assert.equal(adapter.state.callOptions.systemPrompt, payload.prompt);

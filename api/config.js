@@ -792,6 +792,9 @@ const callJobDlqMaxReplays = Number(
 const callSloFirstMediaMs = Number(
   readEnv("CALL_SLO_FIRST_MEDIA_MS") || "4000",
 );
+const callSloFirstAssistantAudioMs = Number(
+  readEnv("CALL_SLO_FIRST_ASSISTANT_AUDIO_MS") || "12000",
+);
 const callSloAnswerDelayMs = Number(
   readEnv("CALL_SLO_ANSWER_DELAY_MS") || "12000",
 );
@@ -1196,6 +1199,15 @@ const emailOutboundGlobalRateLimit = Number(
 const outboundHandlerTimeoutMs = Number(
   readEnv("OUTBOUND_HANDLER_TIMEOUT_MS") || "30000",
 );
+const operatorCallDailyLimit = Number(
+  readEnv("OUTBOUND_CALL_OPERATOR_DAILY_LIMIT") || "40",
+);
+const operatorCallConcurrencyLimit = Number(
+  readEnv("OUTBOUND_CALL_OPERATOR_CONCURRENCY_LIMIT") || "3",
+);
+const outboundDestinationCooldownMs = Number(
+  readEnv("OUTBOUND_CALL_DESTINATION_COOLDOWN_MS") || "600000",
+);
 const emailUnsubscribeUrl =
   readEnv("EMAIL_UNSUBSCRIBE_URL") ||
   (publicHttpBaseUrl ? `${publicHttpBaseUrl}/webhook/email-unsubscribe` : "");
@@ -1267,6 +1279,10 @@ module.exports = {
     inboundEnabled: spekoInboundEnabled,
     callControlEnabled: spekoCallControlEnabled,
     runMode: spekoRunMode,
+    workspaceEnvironment: String(readEnv("SPEKO_WORKSPACE_ENV") || "")
+      .trim()
+      .toLowerCase(),
+    stagingTestNumber: String(readEnv("SPEKO_STAGING_TEST_NUMBER") || "").trim(),
     s2sModel: spekoS2sModel,
     agentToolsEnabled:
       String(readEnv("SPEKO_AGENT_TOOLS_ENABLED") || "false").toLowerCase() === "true",
@@ -1819,6 +1835,17 @@ module.exports = {
     handlerTimeoutMs: Number.isFinite(outboundHandlerTimeoutMs)
       ? outboundHandlerTimeoutMs
       : 30000,
+    calls: {
+      perOperatorDaily: Number.isFinite(operatorCallDailyLimit)
+        ? Math.max(1, Math.min(10000, Math.floor(operatorCallDailyLimit)))
+        : 40,
+      maxConcurrentPerOperator: Number.isFinite(operatorCallConcurrencyLimit)
+        ? Math.max(1, Math.min(100, Math.floor(operatorCallConcurrencyLimit)))
+        : 3,
+      destinationCooldownMs: Number.isFinite(outboundDestinationCooldownMs)
+        ? Math.max(0, Math.min(7 * 24 * 60 * 60 * 1000, Math.floor(outboundDestinationCooldownMs)))
+        : 600000,
+    },
     sms: {
       perUser: Number.isFinite(smsOutboundUserRateLimit)
         ? smsOutboundUserRateLimit
@@ -1892,6 +1919,7 @@ module.exports = {
   },
   callSlo: {
     firstMediaMs: callSloFirstMediaMs,
+    firstAssistantAudioMs: callSloFirstAssistantAudioMs,
     answerDelayMs: callSloAnswerDelayMs,
     sttFailureThreshold: callSloSttFailures,
   },

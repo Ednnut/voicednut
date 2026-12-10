@@ -39,6 +39,17 @@ const { buildSpekoWebhookTriage, isReplaySafeEventType } = require("./observabil
 const { buildSpekoAgentToolEvidence } = require("./observability/spekoAgentToolEvidence");
 const { buildSpekoRolloutGate } = require("./observability/spekoRolloutGate");
 const { assertSpekoExclusiveCallProvider } = require("./providers/providerExclusivePolicy");
+const { assertOutboundCallDestination } = require("./core/callDestinationPolicy");
+const {
+  completeOutboundCallAdmission: finalizeOutboundCallAdmission,
+  createOutboundCallAdmissionContext,
+  reserveOutboundCallAdmission: reserveOutboundCallAdmissionPolicy,
+} = require("./core/outboundCallAdmission");
+const {
+  getOutboundCallIdempotencyScope,
+  scopeOutboundCallIdempotencyKey,
+} = require("./utils/outboundCallIdempotency");
+const { recordFirstAssistantAudioMetric } = require("./observability/callQualityMetrics");
 const { createSpekoSupportReferenceLookupHandler } = require("./observability/spekoSupportReference");
 const Database = require("./db/db");
 const { webhookService } = require("./gateway/statusWebhookService");
@@ -288,6 +299,8 @@ const sttFallbackCalls = new Set();
 const streamTimeoutCalls = new Set();
 const inboundRateBuckets = new Map();
 const streamStartTimes = new Map();
+const firstAssistantAudioTiming = new Map();
+const firstAssistantAudioRecorded = new Set();
 const sttFailureCounts = new Map();
 const activeStreamConnections = new Map();
 const streamStartSeen = new Map(); // callSid -> streamSid (dedupe starts)
@@ -5335,6 +5348,38 @@ function clearFirstMediaWatchdog(callSid) {
     clearTimeout(timer);
     streamFirstMediaTimers.delete(callSid);
   }
+}
+
+function beginFirstAssistantAudioTiming(callSid, callConfig) {
+  if (!callSid) return;
+  firstAssistantAudioTiming.set(callSid, {
+    startedAtMs: Date.now(),
+    provider: normalizeProviderName(callConfig?.provider || currentProvider) || "unknown",
+    direction: callConfig?.inbound === true ? "inbound" : "outbound",
+  });
+  firstAssistantAudioRecorded.delete(callSid);
+}
+
+function recordFirstAssistantAudio(callSid, runtime) {
+  if (!callSid || firstAssistantAudioRecorded.has(callSid)) return;
+  const timing = firstAssistantAudioTiming.get(callSid);
+  if (!timing || !Number.isFinite(timing.startedAtMs)) return;
+  firstAssistantAudioRecorded.add(callSid);
+  const elapsedMs = Math.max(0, Date.now() - timing.startedAtMs);
+  void recordFirstAssistantAudioMetric(db, {
+    callSid,
+    elapsedMs,
+    thresholdMs: config.callSlo?.firstAssistantAudioMs,
+    provider: timing.provider,
+    direction: timing.direction,
+    runtime,
+  }).catch(() => {});
+}
+
+function clearFirstAssistantAudioTiming(callSid) {
+  if (!callSid) return;
+  firstAssistantAudioTiming.delete(callSid);
+  firstAssistantAudioRecorded.delete(callSid);
 }
 
 function markStreamMediaSeen(callSid) {
@@ -15640,6 +15685,7 @@ app.ws("/connection", (ws, req) => {
               inbound: isInbound,
             },
           );
+          beginFirstAssistantAudioTiming(callSid, callConfig);
           const runtimeRestore = await restoreCallRuntimeState(
             callSid,
             callConfig,
@@ -15808,6 +15854,7 @@ app.ws("/connection", (ws, req) => {
               voiceAgentBridge.on("audio", ({ base64, bytes }) => {
                 clearVoiceAgentNoAudioTimer();
                 voiceAgentLastAudioAt = Date.now();
+                recordFirstAssistantAudio(callSid, "voice_agent");
                 const level = estimateAudioLevelFromBase64(base64);
                 webhookService
                   .setLiveCallPhase(callSid, "agent_speaking", {
@@ -16728,6 +16775,7 @@ app.ws("/connection", (ws, req) => {
               callFunctionExecutionServices.delete(sid);
               callDirections.delete(sid);
               activeStreamConnections.delete(sid);
+              clearFirstAssistantAudioTiming(sid);
             }
           }
         } else if (event === "media") {
@@ -16890,6 +16938,7 @@ app.ws("/connection", (ws, req) => {
           clearFirstMediaWatchdog(callSid);
           streamFirstMediaSeen.delete(callSid);
           streamStartTimes.delete(callSid);
+          clearFirstAssistantAudioTiming(callSid);
           if (pendingStreams.has(callSid)) {
             clearTimeout(pendingStreams.get(callSid));
             pendingStreams.delete(callSid);
@@ -17188,6 +17237,7 @@ app.ws("/connection", (ws, req) => {
     });
 
     ttsService.on("speech", (responseIndex, audio, label, icount) => {
+      recordFirstAssistantAudio(callSid, "tts");
       const level = estimateAudioLevelFromBase64(audio);
       webhookService
         .setLiveCallPhase(callSid, "agent_speaking", { level })
@@ -17248,6 +17298,7 @@ app.ws("/connection", (ws, req) => {
       sttFallbackCalls.delete(callSid);
       streamTimeoutCalls.delete(callSid);
       streamStartTimes.delete(callSid);
+      clearFirstAssistantAudioTiming(callSid);
       sttFailureCounts.delete(callSid);
       if (callSid && activeStreamConnections.get(callSid)?.ws === ws) {
         activeStreamConnections.delete(callSid);
@@ -17358,6 +17409,7 @@ app.ws("/vonage/stream", async (ws, req) => {
     callConfigurations.set(callSid, callConfig);
     callDirections.set(callSid, isInboundCall ? "inbound" : "outbound");
     streamStartTimes.set(callSid, Date.now());
+    beginFirstAssistantAudioTiming(callSid, callConfig);
     streamFirstMediaSeen.delete(callSid);
     clearFirstMediaWatchdog(callSid);
     scheduleFirstMediaWatchdog(
@@ -17610,6 +17662,7 @@ app.ws("/vonage/stream", async (ws, req) => {
     });
 
     ttsService.on("speech", (responseIndex, audio) => {
+      recordFirstAssistantAudio(callSid, "tts");
       const level = estimateAudioLevelFromBase64(audio);
       webhookService
         .setLiveCallPhase(callSid, "agent_speaking", { level })
@@ -17833,6 +17886,7 @@ app.ws("/vonage/stream", async (ws, req) => {
       clearFirstMediaWatchdog(callSid);
       streamFirstMediaSeen.delete(callSid);
       streamStartTimes.delete(callSid);
+      clearFirstAssistantAudioTiming(callSid);
       try {
         const session = activeCalls.get(callSid);
         if (session?.startTime) {
@@ -18023,6 +18077,7 @@ app.ws("/plivo/stream", async (ws, req) => {
     callConfig.provider = "plivo";
     callConfigurations.set(callSid, callConfig);
     streamStartTimes.set(callSid, Date.now());
+    beginFirstAssistantAudioTiming(callSid, callConfig);
     streamFirstMediaSeen.delete(callSid);
     clearFirstMediaWatchdog(callSid);
     scheduleFirstMediaWatchdog(
@@ -18297,6 +18352,7 @@ app.ws("/plivo/stream", async (ws, req) => {
       });
     });
     ttsService.on("speech", (responseIndex, audio) => {
+      recordFirstAssistantAudio(callSid, "tts");
       const level = estimateAudioLevelFromBase64(audio);
       webhookService
         .setLiveCallPhase(callSid, "agent_speaking", { level })
@@ -18365,6 +18421,7 @@ app.ws("/plivo/stream", async (ws, req) => {
       transcriptionService.close();
       clearFirstMediaWatchdog(callSid);
       streamStartTimes.delete(callSid);
+      clearFirstAssistantAudioTiming(callSid);
       streamFirstMediaSeen.delete(callSid);
       streamLastMediaAt.delete(callSid);
       sttLastFrameAt.delete(callSid);
@@ -24691,7 +24748,12 @@ app.get("/admin/call-jobs/dlq/summary", requireAdminToken, async (req, res) => {
           const payload = typeof entry?.payload === "string" ? JSON.parse(entry.payload) : entry?.payload;
           const key = normalizeOutboundIdempotencyKey(payload?.idempotency_key);
           if (!key) return row;
-          const reservation = await db.getOutboundCallIdempotency(key);
+          const storageKey = scopeOutboundCallIdempotencyKey(
+            key,
+            getOutboundCallIdempotencyScope(payload),
+          );
+          const reservation = await db.getOutboundCallIdempotency(storageKey) ||
+            (storageKey !== key ? await db.getOutboundCallIdempotency(key) : null);
           const provider = String(reservation?.provider || "").trim().toLowerCase();
           return provider ? { ...row, provider } : row;
         } catch {
@@ -24768,11 +24830,17 @@ app.post("/admin/call-jobs/dlq/:id/reconcile/speko", requireAdminToken, async (r
     if (!idempotencyKey) {
       return res.status(409).json({ success: false, error: "No valid idempotency key is available" });
     }
-    const reservation = await db.getOutboundCallIdempotency(idempotencyKey);
+    const idempotencyScope = getOutboundCallIdempotencyScope(jobPayload);
+    let storageKey = scopeOutboundCallIdempotencyKey(idempotencyKey, idempotencyScope);
+    let reservation = await db.getOutboundCallIdempotency(storageKey);
+    if (!reservation && storageKey !== idempotencyKey) {
+      reservation = await db.getOutboundCallIdempotency(idempotencyKey);
+      if (reservation) storageKey = idempotencyKey;
+    }
     if (String(reservation?.provider || "").toLowerCase() !== "speko") {
       return res.status(409).json({ success: false, error: "The idempotency record is not for Speko" });
     }
-    const callId = `speko_${crypto.createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 32)}`;
+    const callId = `speko_${crypto.createHash("sha256").update(storageKey).digest("hex").slice(0, 32)}`;
     const session = await getSpekoVoiceAdapter().findCallByInternalId(callId);
     const outcome = session ? "provider_operation_found" : "not_found_still_uncertain";
     let resolution = null;
@@ -27130,27 +27198,96 @@ function buildOutboundCallIdempotencyRequestHash(payload = {}) {
     .digest("hex");
 }
 
-async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = "") {
+async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = "", customerOwnership = null) {
   const idempotencyKey = normalizeOutboundIdempotencyKey(payload.idempotency_key);
   if (!idempotencyKey || !db?.reserveOutboundCallIdempotency) {
     return { enabled: false, idempotencyKey: "", requestHash: "", provider: "" };
   }
+  // Customer staging callers already provide an organization-scoped provider
+  // key and derive the customer call SID from that exact value. Preserve that
+  // established namespace; only add a second scope for operator-supplied keys.
+  const scope = customerOwnership
+    ? ""
+    : getOutboundCallIdempotencyScope(payload, customerOwnership);
+  const storageKey = scopeOutboundCallIdempotencyKey(idempotencyKey, scope);
   const provider =
     normalizeProviderName(preferredProvider) ||
     normalizeProviderName(payload?.preferred_provider || payload?.provider) ||
     normalizeProviderName(currentProvider) ||
     "twilio";
   const requestHash = buildOutboundCallIdempotencyRequestHash(payload);
+  // Prior releases used the raw key globally. Keep uncertain legacy attempts
+  // blocked instead of creating a second provider operation under the scoped key.
+  if (scope && storageKey !== idempotencyKey) {
+    const legacy = await db.getOutboundCallIdempotency(idempotencyKey);
+    if (legacy) {
+      const legacyStatus = String(legacy.status || "pending").trim().toLowerCase();
+      const legacyCallSid = String(legacy.call_sid || "").trim();
+      const legacyCall = legacyCallSid && typeof db.getCall === "function"
+        ? await db.getCall(legacyCallSid).catch(() => null)
+        : null;
+      const currentOwner = String(payload?.user_chat_id || "").trim();
+      const legacyOwner = String(legacyCall?.user_chat_id || "").trim();
+      if (!legacyCallSid || !legacyCall || !legacyOwner) {
+        const pendingError = new Error("A legacy call attempt must be reconciled before this key can be used");
+        pendingError.code = "idempotency_in_progress";
+        pendingError.status = 409;
+        throw pendingError;
+      }
+      if (legacyOwner === currentOwner) {
+        if (legacyStatus === "pending") {
+          const pendingError = new Error("The legacy call attempt is still pending reconciliation");
+          pendingError.code = "idempotency_in_progress";
+          pendingError.status = 409;
+          pendingError.uncertain = true;
+          throw pendingError;
+        }
+        if (legacyStatus === "failed") {
+          const failedError = new Error("The legacy call attempt recorded a definite failure");
+          failedError.code = "idempotency_failed";
+          failedError.status = 409;
+          failedError.uncertain = false;
+          throw failedError;
+        }
+        if (legacyStatus !== "completed" || String(legacy.request_hash || "") !== requestHash) {
+          const conflictError = new Error("Idempotency key reuse with different payload");
+          conflictError.code = "idempotency_conflict";
+          conflictError.status = 409;
+          throw conflictError;
+        }
+        let legacyResponse = null;
+        try {
+          legacyResponse = legacy.response_payload ? JSON.parse(legacy.response_payload) : null;
+        } catch (_) {
+          legacyResponse = null;
+        }
+        return {
+          enabled: true,
+          idempotencyKey,
+          requestHash,
+          provider: String(legacy.provider || provider).toLowerCase(),
+          replay: {
+            callId: legacyCallSid,
+            callStatus: String(legacyResponse?.call_status || legacyCall.status || "queued"),
+            provider: String(legacyResponse?.provider || legacy.provider || provider).toLowerCase(),
+            providerMetadata: legacyResponse?.provider_metadata && typeof legacyResponse.provider_metadata === "object"
+              ? legacyResponse.provider_metadata
+              : {},
+          },
+        };
+      }
+    }
+  }
   const reservation = await db.reserveOutboundCallIdempotency({
-    idempotency_key: idempotencyKey,
+    idempotency_key: storageKey,
     provider,
     request_hash: requestHash,
   });
   if (reservation?.reserved) {
-    return { enabled: true, idempotencyKey, requestHash, provider };
+    return { enabled: true, idempotencyKey: storageKey, requestHash, provider, reserved: true };
   }
 
-  const existing = await db.getOutboundCallIdempotency(idempotencyKey);
+  const existing = await db.getOutboundCallIdempotency(storageKey);
   if (existing) {
     const existingProvider = normalizeProviderName(existing.provider);
     if (existingProvider && existingProvider !== provider) {
@@ -27206,7 +27343,7 @@ async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = 
         ) {
           return {
             enabled: true,
-            idempotencyKey,
+            idempotencyKey: storageKey,
             requestHash,
             provider: "speko",
             retryPending: true,
@@ -27216,7 +27353,7 @@ async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = 
       }
       return {
         enabled: true,
-        idempotencyKey,
+        idempotencyKey: storageKey,
         requestHash,
         provider: String(existing.provider || provider).trim().toLowerCase(),
         replay: {
@@ -27231,7 +27368,7 @@ async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = 
     if (existingStatus === "pending" && existing.provider === "speko") {
       return {
         enabled: true,
-        idempotencyKey,
+        idempotencyKey: storageKey,
         requestHash,
         provider: "speko",
         retryPending: true,
@@ -27648,6 +27785,13 @@ async function placeOutboundCall(
   if (!attemptProviders.length) {
     throw new Error("No eligible outbound call providers are currently available");
   }
+  assertOutboundCallDestination({
+    provider: providerPlan.selected_provider || preferredProvider || currentProvider,
+    workspaceEnvironment: config.speko?.workspaceEnvironment,
+    nodeEnvironment: process.env.NODE_ENV,
+    destination: number,
+    stagingTestNumber: config.speko?.stagingTestNumber,
+  });
   if (
     providerPlan.selected_provider === "speko" &&
     !normalizedOutboundIdempotencyKey
@@ -27668,7 +27812,21 @@ async function placeOutboundCall(
       idempotency_key: normalizedOutboundIdempotencyKey,
     },
     providerPlan.selected_provider || preferredProvider || currentProvider,
+    trustedCustomerOwnership,
   );
+  const providerIdempotencyKey = outboundIdempotencyContext?.enabled
+    ? outboundIdempotencyContext.idempotencyKey
+    : normalizedOutboundIdempotencyKey;
+  const callAdmissionContext = createOutboundCallAdmissionContext({
+    payload: payloadObject,
+    customerOwnership: trustedCustomerOwnership,
+    idempotencyKey: outboundIdempotencyContext?.enabled
+      ? outboundIdempotencyContext.idempotencyKey
+      : "",
+  });
+  const callLimits = config.outboundLimits?.calls || {};
+  let callAdmissionReserved = false;
+  let callAdmissionChecked = false;
   if (outboundIdempotencyContext?.retryPending) {
     if (!readiness.speko) {
       const error = new Error(
@@ -27718,10 +27876,10 @@ async function placeOutboundCall(
     callStatus = outboundIdempotencyContext.replay.callStatus || "queued";
     providerMetadata =
       outboundIdempotencyContext.replay.providerMetadata || {};
-    if (!providerMetadata.idempotency_key && normalizedOutboundIdempotencyKey) {
+    if (!providerMetadata.idempotency_key && providerIdempotencyKey) {
       providerMetadata = {
         ...providerMetadata,
-        idempotency_key: normalizedOutboundIdempotencyKey,
+        idempotency_key: providerIdempotencyKey,
       };
     }
     idempotentReplay = true;
@@ -27731,6 +27889,16 @@ async function placeOutboundCall(
         providerMetadata.vonage_uuid,
         "idempotent_replay",
       );
+    }
+    if (typeof db?.completeOutboundCallAdmission === "function") {
+      await finalizeOutboundCallAdmission({
+        database: db,
+        context: callAdmissionContext,
+        callSid: callId,
+        callStatus,
+      }).catch((error) => console.warn("Outbound call admission replay finalization failed:", {
+        code: error?.code || "call_admission_finalize_failed",
+      }));
     }
     const replayProvider =
       normalizeProviderName(outboundIdempotencyContext.replay.provider) ||
@@ -27758,6 +27926,31 @@ async function placeOutboundCall(
   for (let providerIndex = 0; providerIndex < attemptProviders.length; providerIndex += 1) {
     const provider = attemptProviders[providerIndex];
     try {
+      if (
+        !callAdmissionChecked &&
+        typeof db?.reserveOutboundCallAdmission === "function" &&
+        (outboundIdempotencyContext?.reserved === true ||
+          outboundIdempotencyContext?.retryPending === true ||
+          !outboundIdempotencyContext?.enabled)
+      ) {
+        callAdmissionChecked = true;
+        let admission;
+        try {
+          admission = await reserveOutboundCallAdmissionPolicy({
+            database: db,
+            limits: callLimits,
+            context: callAdmissionContext,
+          });
+        } catch (cause) {
+          await completeOutboundCallIdempotency(
+            outboundIdempotencyContext,
+            "failed",
+            { provider, errorMessage: cause?.code || "outbound_call_admission_unavailable" },
+          ).catch(() => {});
+          throw cause;
+        }
+        callAdmissionReserved = admission?.reserved === true;
+      }
       recordProviderFlowMetric("outbound_call_attempt", {
         channel: "call",
         flow: keypadRequired ? "digit_capture" : "outbound_voice",
@@ -27820,7 +28013,7 @@ async function placeOutboundCall(
           plivo_request_uuid: response?.request_uuid || null,
           answer_url: answerUrl || null,
           event_url: eventUrl || null,
-          idempotency_key: normalizedOutboundIdempotencyKey || null,
+          idempotency_key: providerIdempotencyKey || null,
         };
         if (plivoUuid) {
           rememberPlivoCallMapping(callId, plivoUuid, "outbound_create");
@@ -27870,7 +28063,7 @@ async function placeOutboundCall(
           vonage_uuid: vonageUuid || null,
           answer_url: answerUrl || null,
           event_url: eventUrl || null,
-          idempotency_key: normalizedOutboundIdempotencyKey || null,
+          idempotency_key: providerIdempotencyKey || null,
         };
         if (vonageUuid) {
           rememberVonageCallMapping(callId, vonageUuid, "outbound_create");
@@ -27879,7 +28072,7 @@ async function placeOutboundCall(
       } else if (provider === "speko") {
         callId = `speko_${crypto
           .createHash("sha256")
-          .update(normalizedOutboundIdempotencyKey)
+          .update(providerIdempotencyKey)
           .digest("hex")
           .slice(0, 32)}`;
         if (trustedCustomerOwnership) {
@@ -27911,7 +28104,7 @@ async function placeOutboundCall(
           firstMessage: effectiveFirstMessage,
           agentId: payloadObject.speko_agent_id,
           spekoOptions,
-          idempotencyKey: normalizedOutboundIdempotencyKey,
+          idempotencyKey: providerIdempotencyKey,
           reconcile: outboundIdempotencyContext?.retryPending === true,
           retryWindowStartedAt: outboundIdempotencyContext?.retryWindowStartedAt || null,
         });
@@ -27922,7 +28115,7 @@ async function placeOutboundCall(
           speko_session_id: response.sessionId,
           speko_call_control_id: response.raw?.callControlId || null,
           speko_provider_status: response.status,
-          idempotency_key: normalizedOutboundIdempotencyKey,
+          idempotency_key: providerIdempotencyKey,
           agent_version: response.raw?.agentVersion || config.speko.agentVersion || null,
           reconciled_after_uncertain_outcome: response.recovered === true,
           ...(sessionSupportReference ? { request_id: sessionSupportReference } : {}),
@@ -27957,6 +28150,16 @@ async function placeOutboundCall(
         }
         throw error;
       }
+      if (callAdmissionReserved && typeof db?.completeOutboundCallAdmission === "function") {
+        await finalizeOutboundCallAdmission({
+          database: db,
+          context: callAdmissionContext,
+          callSid: callId,
+          callStatus,
+        }).catch((error) => console.warn("Outbound call admission finalization failed:", {
+          code: error?.code || "call_admission_finalize_failed",
+        }));
+      }
       recordProviderSuccess(provider);
       recordProviderFlowMetric("outbound_call_success", {
         channel: "call",
@@ -27969,7 +28172,9 @@ async function placeOutboundCall(
     } catch (error) {
       if (
         error?.code === "idempotency_conflict" ||
-        error?.code === "idempotency_in_progress"
+        error?.code === "idempotency_in_progress" ||
+        error?.code === "outbound_call_limit_exceeded" ||
+        error?.code === "outbound_call_admission_unavailable"
       ) {
         throw error;
       }
@@ -28021,6 +28226,13 @@ async function placeOutboundCall(
           lastError?.message || "outbound_call_provider_attempts_exhausted",
       },
     ).catch(() => {});
+    if (callAdmissionReserved && typeof db?.completeOutboundCallAdmission === "function") {
+      await finalizeOutboundCallAdmission({
+        database: db,
+        context: callAdmissionContext,
+        status: "failed",
+      }).catch(() => {});
+    }
     await releaseSpekoAttemptLease();
     throw lastError || new Error("Failed to place outbound call");
   }

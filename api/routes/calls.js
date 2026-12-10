@@ -1,4 +1,5 @@
 const { runPostCallQaEvaluation } = require("../evaluation/postCallQaService");
+const { scopeOutboundCallIdempotencyKey } = require("../utils/outboundCallIdempotency");
 
 function createOutboundCallHandler(ctx = {}) {
   const {
@@ -12,12 +13,135 @@ function createOutboundCallHandler(ctx = {}) {
 
   return async function handleOutboundCall(req, res) {
     try {
-      const number = String(req.body?.number || "").trim();
-      const prompt = String(req.body?.prompt || "").trim();
-      const firstMessage = String(req.body?.first_message || "").trim();
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendApiError(
+          res,
+          400,
+          "validation_error",
+          "A JSON object is required",
+          req.requestId || null,
+        );
+      }
+      let serializedBodyBytes = 0;
+      try {
+        serializedBodyBytes = Buffer.byteLength(JSON.stringify(body), "utf8");
+      } catch (_) {
+        serializedBodyBytes = Number.POSITIVE_INFINITY;
+      }
+      if (serializedBodyBytes > 65536) {
+        return sendApiError(
+          res,
+          413,
+          "request_too_large",
+          "Outbound call request must be 64 KB or smaller",
+          req.requestId || null,
+        );
+      }
+      const optionalTextIsValid = (key, maxLength, allowNumber = false) => {
+        if (body[key] === undefined || body[key] === null) return true;
+        const value = body[key];
+        return (
+          (typeof value === "string" || (allowNumber && typeof value === "number")) &&
+          String(value).length <= maxLength
+        );
+      };
+      const optionalBooleanIsValid = (key) => {
+        if (body[key] === undefined || body[key] === null) return true;
+        if (typeof body[key] === "boolean" || body[key] === 0 || body[key] === 1) return true;
+        return typeof body[key] === "string" &&
+          ["true", "false", "yes", "no", "on", "off", "0", "1"]
+            .includes(body[key].trim().toLowerCase());
+      };
+      const optionalFiniteNumberIsValid = (key, minimum = null, maximum = null) => {
+        if (body[key] === undefined || body[key] === null || body[key] === "") return true;
+        if (!(["number", "string"].includes(typeof body[key]))) return false;
+        const numeric = Number(body[key]);
+        if (!Number.isFinite(numeric)) return false;
+        return (minimum === null || numeric >= minimum) &&
+          (maximum === null || numeric <= maximum);
+      };
+      const optionalPlainObjectIsValid = (key, maxBytes) => {
+        if (body[key] === undefined || body[key] === null) return true;
+        if (typeof body[key] !== "object" || Array.isArray(body[key])) return false;
+        try {
+          return Buffer.byteLength(JSON.stringify(body[key]), "utf8") <= maxBytes;
+        } catch (_) {
+          return false;
+        }
+      };
+      const optionalTextOrObjectIsValid = (key, maxLength, maxBytes) => {
+        if (body[key] === undefined || body[key] === null) return true;
+        if (typeof body[key] === "string") return body[key].length <= maxLength;
+        return optionalPlainObjectIsValid(key, maxBytes);
+      };
+      if (
+        typeof body.number !== "string" ||
+        !optionalTextIsValid("prompt", 12000) ||
+        !optionalTextIsValid("first_message", 1000) ||
+        !optionalTextIsValid("customer_name", 200) ||
+        !optionalTextIsValid("victim_name", 200) ||
+        !optionalTextIsValid("user_chat_id", 128, true) ||
+        !optionalTextIsValid("business_id", 128, true) ||
+        !optionalTextIsValid("script", 128) ||
+        !optionalTextIsValid("script_version", 32, true) ||
+        !optionalTextIsValid("call_profile", 64) ||
+        !optionalTextIsValid("profile", 64) ||
+        !optionalTextIsValid("profile_lock_mode", 32) ||
+        !optionalTextIsValid("purpose", 128) ||
+        !optionalTextIsValid("preferred_provider", 32) ||
+        !optionalTextIsValid("call_provider", 32) ||
+        !optionalTextIsValid("emotion", 64) ||
+        !optionalTextIsValid("urgency", 64) ||
+        !optionalTextIsValid("technical_level", 64) ||
+        !optionalTextIsValid("voice_model", 128) ||
+        !optionalTextIsValid("collection_profile", 64) ||
+        !optionalTextIsValid("collection_expected_length", 32, true) ||
+        !optionalTextIsValid("profile_confidence_gate", 32) ||
+        !optionalTextIsValid("payment_connector", 32) ||
+        !optionalTextIsValid("payment_currency", 8) ||
+        !optionalTextIsValid("payment_description", 500) ||
+        !optionalTextIsValid("payment_start_message", 1000) ||
+        !optionalTextIsValid("payment_success_message", 1000) ||
+        !optionalTextIsValid("payment_failure_message", 1000) ||
+        !optionalTextIsValid("payment_retry_message", 1000) ||
+        !optionalTextIsValid("speko_agent_id", 128) ||
+        !optionalTextIsValid("speko_agent_version", 32, true) ||
+        !optionalTextIsValid("preferred_provider", 32) ||
+        !optionalTextIsValid("call_provider", 32) ||
+        !optionalTextIsValid("idempotency_key", 160) ||
+        !optionalBooleanIsValid("auto_attach_profile") ||
+        !optionalBooleanIsValid("conversation_profile_lock") ||
+        !optionalBooleanIsValid("profile_lock") ||
+        !optionalBooleanIsValid("payment_enabled") ||
+        !optionalBooleanIsValid("collection_mask_for_gpt") ||
+        !optionalBooleanIsValid("collection_speak_confirmation") ||
+        !optionalFiniteNumberIsValid("collection_timeout_s", 1, 3600) ||
+        !optionalFiniteNumberIsValid("collection_max_retries", 0, 20) ||
+        !optionalFiniteNumberIsValid("payment_amount", 0, 10000000) ||
+        !optionalPlainObjectIsValid("attached_profile", 8192) ||
+        !optionalTextOrObjectIsValid("conversation_profile", 64, 8192) ||
+        !optionalPlainObjectIsValid("payment_policy", 8192) ||
+        !optionalPlainObjectIsValid("speko_options", 16384) ||
+        (body.script_id !== undefined && body.script_id !== null &&
+          (!(["string", "number"].includes(typeof body.script_id)) ||
+            !/^\d{1,16}$/.test(String(body.script_id).trim()) ||
+            Number(body.script_id) < 1))
+      ) {
+        return sendApiError(
+          res,
+          400,
+          "validation_error",
+          "Outbound call fields have invalid types or exceed their allowed lengths",
+          req.requestId || null,
+        );
+      }
+      const number = body.number.trim();
+      const prompt = String(body.prompt || "").trim();
+      const firstMessage = String(body.first_message || "").trim();
       const scriptId =
-        req.body?.script_id !== undefined && req.body?.script_id !== null
-          ? String(req.body.script_id).trim()
+        body.script_id !== undefined && body.script_id !== null
+          ? String(body.script_id).trim()
           : "";
       const hasInlineScript = Boolean(prompt && firstMessage);
       const hasTemplateScript = Boolean(scriptId);
@@ -39,28 +163,43 @@ function createOutboundCallHandler(ctx = {}) {
           req.requestId || null,
         );
       }
-      if ((prompt && prompt.length > 12000) || (firstMessage && firstMessage.length > 1000)) {
+
+      const bodyIdempotencyKey = body.idempotency_key == null
+        ? ""
+        : String(body.idempotency_key).trim();
+      const headerIdempotencyKey = req.headers?.["idempotency-key"] == null
+        ? ""
+        : String(req.headers["idempotency-key"]).trim();
+      if (
+        (bodyIdempotencyKey && !/^[A-Za-z0-9._:-]{8,160}$/.test(bodyIdempotencyKey)) ||
+        (headerIdempotencyKey && !/^[A-Za-z0-9._:-]{8,160}$/.test(headerIdempotencyKey))
+      ) {
         return sendApiError(
           res,
           400,
-          "validation_error",
-          "prompt or first_message is too long",
+          "invalid_idempotency_key",
+          "Idempotency key must be 8–160 characters using letters, digits, dot, underscore, colon, or hyphen",
+          req.requestId || null,
+        );
+      }
+      if (bodyIdempotencyKey && headerIdempotencyKey && bodyIdempotencyKey !== headerIdempotencyKey) {
+        return sendApiError(
+          res,
+          400,
+          "idempotency_key_mismatch",
+          "Body and Idempotency-Key header values must match",
           req.requestId || null,
         );
       }
 
       const resolvedCustomerName =
-        req.body?.customer_name ?? req.body?.victim_name ?? null;
+        body.customer_name ?? body.victim_name ?? null;
       const payload = {
         number,
         prompt,
         first_message: firstMessage,
-        idempotency_key:
-          req.body?.idempotency_key ||
-          req.headers?.["idempotency-key"] ||
-          req.headers?.["Idempotency-Key"] ||
-          null,
-        user_chat_id: req.body?.user_chat_id,
+        idempotency_key: bodyIdempotencyKey || headerIdempotencyKey || null,
+        user_chat_id: body.user_chat_id,
         customer_name: resolvedCustomerName,
         business_id: req.body?.business_id,
         script: req.body?.script,
@@ -108,25 +247,44 @@ function createOutboundCallHandler(ctx = {}) {
 
       const host = resolveHost(req) || config.server?.hostname;
       const result = await placeOutboundCall(payload, host, req.requestId || null);
+      const callId = typeof result?.callId === "string" ? result.callId.trim() : "";
+      if (!callId || callId.length > 128 || /\s/.test(callId)) {
+        return sendApiError(
+          res,
+          503,
+          "outbound_call_outcome_unknown",
+          "The provider result did not include a verifiable call identifier; reconcile this attempt before retrying",
+          req.requestId || null,
+          { uncertain: true },
+        );
+      }
+      const functionSystem = result?.functionSystem && typeof result.functionSystem === "object"
+        ? result.functionSystem
+        : {};
+      const generatedFunctions = Array.isArray(functionSystem.functions)
+        ? functionSystem.functions
+        : [];
 
       return res.json({
         success: true,
-        call_sid: result.callId,
+        call_sid: callId,
         to: payload.number,
-        status: result.callStatus,
-        deduped: result.idempotentReplay === true,
-        warnings: Array.isArray(result.warnings) ? result.warnings : [],
+        status: result?.callStatus || "unknown",
+        deduped: result?.idempotentReplay === true,
+        warnings: Array.isArray(result?.warnings) ? result.warnings : [],
         provider:
-          result.provider ||
+          result?.provider ||
           (typeof getCurrentProvider === "function"
             ? getCurrentProvider()
             : "twilio"),
-        request_id: result.requestId || req.requestId || null,
-        business_context: result.functionSystem.context,
-        generated_functions: result.functionSystem.functions.length,
-        function_types: result.functionSystem.functions.map(
-          (f) => f.function.name,
-        ),
+        request_id: result?.requestId || req.requestId || null,
+        business_context: functionSystem.context && typeof functionSystem.context === "object"
+          ? functionSystem.context
+          : null,
+        generated_functions: generatedFunctions.length,
+        function_types: generatedFunctions
+          .map((entry) => String(entry?.function?.name || "").trim())
+          .filter(Boolean),
         enhanced_webhooks: true,
       });
     } catch (error) {
@@ -144,6 +302,8 @@ function createOutboundCallHandler(ctx = {}) {
         "idempotency_in_progress",
         "idempotency_key_in_progress",
       ].includes(error?.code);
+      const outboundCallLimitExceeded = error?.code === "outbound_call_limit_exceeded";
+      const outboundAdmissionUnavailable = error?.code === "outbound_call_admission_unavailable";
       const retryAfterSeconds = error?.retryAfterSeconds !== null &&
         error?.retryAfterSeconds !== undefined &&
         Number.isFinite(Number(error.retryAfterSeconds))
@@ -171,6 +331,8 @@ function createOutboundCallHandler(ctx = {}) {
         message.includes("Invalid phone number format");
       const knownPreflightFailure =
         idempotencyFailed ||
+        outboundCallLimitExceeded ||
+        outboundAdmissionUnavailable ||
         spekoPreflightError ||
         spekoIdempotencyRequired ||
         isValidation;
@@ -184,6 +346,8 @@ function createOutboundCallHandler(ctx = {}) {
         status = 409;
       } else if (Number(error?.status) === 429) {
         status = 429;
+      } else if (outboundAdmissionUnavailable) {
+        status = 503;
       } else if (outboundPersistenceFailed || outboundOutcomeUnknown) {
         status = 503;
       } else if (
@@ -215,6 +379,10 @@ function createOutboundCallHandler(ctx = {}) {
         code = "idempotency_failed";
       } else if (idempotencyInProgress) {
         code = "idempotency_in_progress";
+      } else if (outboundCallLimitExceeded) {
+        code = "outbound_call_limit_exceeded";
+      } else if (outboundAdmissionUnavailable) {
+        code = "outbound_call_admission_unavailable";
       } else if (spekoOutcomeUnknown) {
         code = "speko_outcome_unknown";
       } else if (outboundOutcomeUnknown) {
@@ -678,13 +846,37 @@ function createGetCallDetailsHandler(ctx = {}) {
         }
       }
 
-      const transcripts = await db.getCallTranscripts(callSid);
+      const transcriptLimitRaw = Number(req.query?.transcript_limit);
+      const transcriptLimit = Number.isFinite(transcriptLimitRaw)
+        ? Math.max(1, Math.min(500, Math.floor(transcriptLimitRaw)))
+        : 200;
+      const transcriptOffsetRaw = Number(req.query?.transcript_offset);
+      const transcriptOffset = Number.isFinite(transcriptOffsetRaw)
+        ? Math.max(0, Math.min(1000000, Math.floor(transcriptOffsetRaw)))
+        : 0;
+      const transcriptsWithLookahead = await db.getCallTranscripts(callSid, {
+        limit: transcriptLimit + 1,
+        offset: transcriptOffset,
+      });
+      const transcriptPage = Array.isArray(transcriptsWithLookahead)
+        ? transcriptsWithLookahead.slice(0, transcriptLimit)
+        : [];
+      const transcriptHasMore = Array.isArray(transcriptsWithLookahead) &&
+        transcriptsWithLookahead.length > transcriptLimit;
+      let totalTranscriptCount = null;
+      if (typeof db.getCallTranscriptCount === "function") {
+        try {
+          totalTranscriptCount = await db.getCallTranscriptCount(callSid);
+        } catch (_) {
+          totalTranscriptCount = null;
+        }
+      }
       const digitService =
         typeof ctx.getDigitService === "function"
           ? ctx.getDigitService()
           : ctx.digitService;
       const exposeRawDigits = Boolean(requesterChatId);
-      const responseTranscripts = (Array.isArray(transcripts) ? transcripts : []).map(
+      const responseTranscripts = transcriptPage.map(
         (entry) => ({
           ...entry,
           message: exposeRawDigits
@@ -696,11 +888,15 @@ function createGetCallDetailsHandler(ctx = {}) {
         const transcriptEntries = responseTranscripts.filter(
           (entry) => String(entry?.message || "").trim().length > 0,
         ).length;
-        const transcriptCountKnown = Array.isArray(transcripts);
+        const transcriptCountKnown = Number.isSafeInteger(totalTranscriptCount) || Array.isArray(transcriptsWithLookahead);
         spekoFeatures = spekoFeatures || {};
         spekoFeatures.transcription = {
-          status: transcriptEntries > 0 ? "observed" : transcriptCountKnown ? "not_observed" : "unknown",
-          transcript_entries: transcriptCountKnown ? transcriptEntries : null,
+          status: (Number(totalTranscriptCount) || transcriptEntries) > 0 ? "observed" : transcriptCountKnown ? "not_observed" : "unknown",
+          transcript_entries: transcriptCountKnown
+            ? Number.isSafeInteger(totalTranscriptCount)
+              ? totalTranscriptCount
+              : transcriptEntries
+            : null,
         };
         spekoFeatures.amd = {
           status: "unknown",
@@ -748,9 +944,29 @@ function createGetCallDetailsHandler(ctx = {}) {
         console.error("Error parsing adaptation data:", e);
       }
 
+      const statusTimeline = typeof db.getCallStates === "function"
+        ? await db.getCallStates(callSid, { limit: 100 }).catch(() => [])
+        : [];
+      const dedupedStatusTimeline = [];
+      const timelineKeys = new Set();
+      for (const entry of Array.isArray(statusTimeline) ? statusTimeline : []) {
+        const state = String(entry?.state || entry?.status || "").trim().slice(0, 80);
+        const timestamp = String(entry?.timestamp || entry?.created_at || "").trim().slice(0, 40);
+        if (!state) continue;
+        const key = `${state}\u0000${timestamp}`;
+        if (timelineKeys.has(key)) continue;
+        timelineKeys.add(key);
+        dedupedStatusTimeline.push({
+          state,
+          status: String(entry?.data?.status || entry?.data?.call_status || entry?.status || "").trim().slice(0, 40) || null,
+          timestamp: timestamp || null,
+          provider: String(entry?.data?.provider || entry?.provider || "").trim().slice(0, 32) || null,
+        });
+      }
       const webhookNotifications = await new Promise((resolve, reject) => {
         db.db.all(
-          `SELECT * FROM webhook_notifications WHERE call_sid = ? ORDER BY created_at DESC`,
+          `SELECT id, notification_type, status, attempts, created_at, updated_at
+           FROM webhook_notifications WHERE call_sid = ? ORDER BY created_at DESC LIMIT 100`,
           [callSid],
           (err, rows) => {
             if (err) reject(err);
@@ -762,7 +978,22 @@ function createGetCallDetailsHandler(ctx = {}) {
       return res.json({
         call: normalizedCall,
         transcripts: responseTranscripts,
-        transcript_count: responseTranscripts.length,
+        transcript_count: Number.isSafeInteger(totalTranscriptCount)
+          ? totalTranscriptCount
+          : responseTranscripts.length,
+        transcript_pagination: {
+          limit: transcriptLimit,
+          offset: transcriptOffset,
+          has_more: transcriptHasMore || (
+            Number.isSafeInteger(totalTranscriptCount) &&
+            transcriptOffset + responseTranscripts.length < totalTranscriptCount
+          ),
+          next_offset: transcriptHasMore || (
+            Number.isSafeInteger(totalTranscriptCount) &&
+            transcriptOffset + responseTranscripts.length < totalTranscriptCount
+          ) ? transcriptOffset + responseTranscripts.length : null,
+        },
+        status_timeline: dedupedStatusTimeline,
         speko_report: spekoReport,
         speko_features: spekoFeatures,
         qa: qaReport,
@@ -840,7 +1071,23 @@ function createGetOutboundIdempotencyHandler(ctx = {}) {
       return res.status(503).json({ error: "call_store_unavailable" });
     }
     try {
-      const record = await db.getOutboundCallIdempotency(key);
+      const requesterChatId = getRequesterChatId(req);
+      const storageKey = requesterChatId
+        ? scopeOutboundCallIdempotencyKey(key, `operator:${requesterChatId}`)
+        : key;
+      let record = await db.getOutboundCallIdempotency(storageKey);
+      // Read legacy unscoped attempts only when a persisted call proves that
+      // the requested chat owns it. Pending legacy records remain undisclosed.
+      if (!record && requesterChatId) {
+        const legacy = await db.getOutboundCallIdempotency(key);
+        const legacyCallSid = String(legacy?.call_sid || "").trim();
+        const legacyCall = legacyCallSid && typeof db.getCall === "function"
+          ? await db.getCall(legacyCallSid)
+          : null;
+        if (legacyCall && String(legacyCall.user_chat_id || "") === requesterChatId) {
+          record = legacy;
+        }
+      }
       if (!record) return res.status(404).json({ error: "call_attempt_not_found" });
       const callSid = String(record.call_sid || "").trim();
       let callStatus = null;
@@ -1152,6 +1399,9 @@ function createGetQaSummaryHandler(ctx = {}) {
         topFindingsLimit,
         lowScoreLimit,
       });
+      const callQualityMetrics = typeof db.getCallQualityMetricsSummary === "function"
+        ? await db.getCallQualityMetricsSummary(hours).catch(() => null)
+        : null;
       const qaConfig = ctx.config?.postCallQa || {};
       const normalizeThreshold = (value) => {
         const numeric = Number(value);
@@ -1178,6 +1428,7 @@ function createGetQaSummaryHandler(ctx = {}) {
       }
       const enrichedSummary = {
         ...(summary && typeof summary === "object" ? summary : {}),
+        ...(callQualityMetrics ? { call_quality_slos: callQualityMetrics } : {}),
         profile_thresholds: profileThresholds,
         updated_at: new Date().toISOString(),
       };

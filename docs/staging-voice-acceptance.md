@@ -43,7 +43,7 @@ The chosen scenario is **outbound only**. Speko inbound is disabled by default a
 
 Set values only in the staging secret store/runtime environment. Do not paste secret values or phone numbers into this report, tickets, or logs.
 
-See [speko-staging-setup.md](./speko-staging-setup.md) for the full variable-by-variable setup, safe verification, persistence, and rollback checklist. The offline preflight’s `SPEKO_STAGING_TEST_NUMBER` check validates only E.164 formatting; it is not an enforced destination allowlist.
+See [speko-staging-setup.md](./speko-staging-setup.md) for the full variable-by-variable setup, safe verification, persistence, and rollback checklist. For a confirmed staging workspace, the offline preflight requires `SPEKO_STAGING_TEST_NUMBER` to be E.164 and the API enforces it as an exact outbound destination allowlist. This control does not authorize a real PSTN call; the approved staging agent, tester-controlled destination, and explicit call approval remain separate gates.
 
 ### Required for the selected outbound call
 
@@ -56,7 +56,7 @@ See [speko-staging-setup.md](./speko-staging-setup.md) for the full variable-by-
 - [ ] `PUBLIC_HTTP_BASE_URL=https://<staging-api-origin>` and `PUBLIC_WS_BASE_URL=wss://<staging-ws-origin>`; configure `SERVER` only if needed for existing fallback URL generation. The current zero-network staging preflight requires valid HTTPS and WSS origins, even though Speko owns media for this provider path.
 - [ ] Public provider webhook target `https://<staging-api-origin>/webhook/speko`, subscribed to call status, report, analysis, and recording lifecycle events. Configure the signature secret at the provider. Inbound `call.pre_call` is unnecessary for this outbound-only run.
 - [ ] `SPEKO_STAGING_API_BASE_URL=https://<staging-api-origin>` and `ADMIN_API_TOKEN` (or the existing `API_SECRET` path) for the guarded read-only preflight endpoints. Configure `API_SECRET` for bot-to-API HMAC.
-- [ ] A staging destination number under tester control, entered only at execution time. Set `SPEKO_STAGING_TEST_NUMBER` if useful for the offline preflight report; that variable only labels configuration and does not authorize a call.
+- [ ] A staging destination number under tester control, set as `SPEKO_STAGING_TEST_NUMBER` in the staging secret store. The API restricts staging Speko outbound requests to this exact E.164 number; the value is never printed by preflight. This is an allowlist, not authorization to place a call.
 - [ ] A conservative `SPEKO_MAX_DURATION_SECONDS` and a positive `SPEKO_MONTHLY_SPEND_LIMIT_USD` appropriate to the single test. Provider budget monitoring is best-effort, so it is not a substitute for operator monitoring.
 - [ ] Agent has no write-capable tool integrations for this test. Keep `SPEKO_AGENT_TOOLS_ENABLED=false`, `SPEKO_CALL_CONTROL_ENABLED=false`, and inbound disabled unless those features are independently in scope.
 - [ ] API staging runtime is non-production, backed by a staging database, publicly reachable over HTTPS, and has an operator watching API/readiness logs. Confirm it is not sharing production DBs or provider routing.
@@ -78,13 +78,13 @@ The current Codespaces process has no `api/.env` or `bot/.env`; presence-only in
 
    It must report `read_only_config_prerequisites_met: true`; confirm `workspace_environment` is only marked staging-attested after a human has verified the account. The command makes zero network requests and never dials.
 
-3. **Not part of this task:** do not run the opt-in read-only network check. The current assessment is limited to the offline preflight. Any later network check needs its own explicit authorization and target review:
+3. **Deferred until staging configuration is present:** the current assessment cannot run the opt-in read-only network check because the required staging credentials and origins are missing. Once configured and pointed at the verified staging API origin, run the already-requested GET-only check:
 
    ```bash
    npm run preflight:speko-staging --prefix api -- --read-only-network
    ```
 
-   This contacts only the configured staging API’s fixed admin endpoints. It does not dial, mutate agent/number state, or run provider evaluations. Confirm agent presence, API call preflight, and runtime readiness if the agent-tool callback is intentionally enabled.
+   This contacts only the configured staging API’s fixed admin endpoints. It does not dial, mutate agent/number state, or run provider evaluations, and does not require PSTN-call approval. Confirm agent presence, API call preflight, and runtime readiness if the agent-tool callback is intentionally enabled.
 
 4. Verify the signed Speko webhook is configured to the staging endpoint and the deployed API uses the matching secret. Existing regression tests prove local signature behavior but do not verify a provider-console webhook delivery. Do not send a hand-crafted webhook to production or disable signature validation.
 5. **Before the call, obtain explicit operator approval for one PSTN staging call** to the named test number. Approval should specify the staging workspace, caller ID, destination, approximate duration, and cost cap. No approval was available during this audit, so this procedure stopped before dialing.

@@ -10,7 +10,7 @@ const { normalizeSpekoAgentCatalog, normalizeSpekoVoiceCatalog } = require('../u
 const { preflightWithSpekoAgentRecovery } = require('../utils/spekoAgentRecovery');
 const { buildOutboundCallPayload } = require('../utils/callPayload');
 const { assertSpekoExclusivePayload } = require('../utils/callProviderInvariant');
-const { buildOutboundCallHeaders, submitCallAfterAttemptGuard } = require('../utils/callAttemptGuard');
+const { buildOutboundCallHeaders, pollOutboundCallAttempt, submitCallAfterAttemptGuard } = require('../utils/callAttemptGuard');
 const { formatSpekoModelCatalogStatus } = require('../utils/providerReadiness');
 const { sanitizeRecipientName, buildPersonalizedFirstMessage } = require('../utils/callGreeting');
 const { getPendingCallAttempt, savePendingCallAttempt, clearPendingCallAttempt, resolvePendingCallAttempt } = require('../db/db');
@@ -858,16 +858,27 @@ async function callFlow(conversation, ctx) {
           return;
         }
         try {
-          const lookup = await httpClient.get(ctx, `${config.apiUrl}/api/call-attempts/${encodeURIComponent(key)}`, { timeout: 10000 });
+          const query = new URLSearchParams({ telegram_chat_id: String(ctx.from?.id || '') });
+          const polled = await pollOutboundCallAttempt({
+            lookup: () => httpClient.get(
+              ctx,
+              `${config.apiUrl}/api/call-attempts/${encodeURIComponent(key)}?${query.toString()}`,
+              { timeout: 10000, retry: { retries: 0 } },
+            ),
+          });
           ensureActive();
-          const result = lookup?.data || {};
+          const result = polled?.result || {};
           if (result.attempt_status === 'completed' && result.call_sid) {
             await clearPendingCallAttempt(ctx.from?.id);
             if (ctx.session) delete ctx.session.pendingCallAttempt;
             await ctx.reply(`✅ The API confirms call ${escapeMarkdown(result.call_sid)} was accepted${result.call_status ? ` (status: ${escapeMarkdown(result.call_status)})` : ''}. No new call was started.`);
+          } else if (result.attempt_status === 'failed') {
+            await clearPendingCallAttempt(ctx.from?.id);
+            if (ctx.session) delete ctx.session.pendingCallAttempt;
+            await ctx.reply('✅ The API confirms this attempt failed before a call was accepted. No call is active; you may start a new, explicit attempt.');
           } else {
             const safeStatus = escapeMarkdown(result.attempt_status || 'unknown');
-            await notifyCallError(ctx, `The API reports this attempt as ${safeStatus}${result.call_sid ? ` for call ${escapeMarkdown(result.call_sid)}` : ''}. Keep it blocked until the provider outcome is confirmed.`, pendingAttempt.request_id);
+            await notifyCallError(ctx, `The API reports this attempt as ${safeStatus}${result.call_sid ? ` for call ${escapeMarkdown(result.call_sid)}` : ''} after ${polled.attempts} read-only checks. Keep it blocked until the provider outcome is confirmed.`, pendingAttempt.request_id);
           }
         } catch (lookupError) {
           ensureActive();
@@ -1191,6 +1202,7 @@ async function callFlow(conversation, ctx) {
     const activeProvider = providerSnapshot;
     let sharedToolSummary = 'Unavailable';
     let modelCatalogSummary = null;
+    let providerPreflightSummary = 'Not checked';
     try {
       const toolQuery = new URLSearchParams({ provider: String(activeProvider || '') });
       if (activeProvider === 'speko' && payload.speko_agent_id) {
@@ -1280,6 +1292,7 @@ async function callFlow(conversation, ctx) {
           await ctx.reply(`⚠️ Speko call preflight failed. No call was submitted.${summary ? `\n${summary}` : ''}`);
           return;
         }
+        providerPreflightSummary = 'Ready (Speko agent and destination checks passed)';
       } catch (error) {
         if (error instanceof OperationCancelledError) throw error;
         ensureActive();
@@ -1290,6 +1303,45 @@ async function callFlow(conversation, ctx) {
           `• ${escapeMarkdown(String(check.key || 'setup'))}: ${escapeMarkdown(String(check.code || 'not_ready'))}`,
         ).join('\n');
         await ctx.reply(`⚠️ Speko setup could not be verified. No call was submitted.${summary ? `\n${summary}` : ''}`);
+        return;
+      }
+    } else {
+      try {
+        const query = new URLSearchParams({
+          channel: 'call',
+          provider: String(activeProvider || '').trim().toLowerCase(),
+          network: '1',
+          reachability: '1',
+          timeout_ms: '7000',
+        });
+        const response = await httpClient.get(
+          ctx,
+          `${scriptsApiBase}/admin/provider/preflight?${query.toString()}`,
+          { timeout: 12000, retry: { retries: 0 } },
+        );
+        ensureActive();
+        const preflight = response?.data || {};
+        if (preflight.success !== true) {
+          const checks = Array.isArray(preflight.report?.checks) ? preflight.report.checks : [];
+          const failedChecks = checks.filter((check) => String(check?.status || '').toLowerCase() === 'fail');
+          const summary = failedChecks.map((check) =>
+            `• ${escapeMarkdown(String(check.key || 'provider_setup'))}: ${escapeMarkdown(String(check.reason || check.suggestedFix || 'not_ready').slice(0, 160))}`,
+          ).join('\n');
+          await ctx.reply(`⚠️ ${toTitleCase(activeProvider)} call preflight failed. No call was submitted.${summary ? `\n${summary}` : ''}`);
+          return;
+        }
+        providerPreflightSummary = 'Ready (credentials, webhook routing, and reachability checked)';
+      } catch (error) {
+        if (error instanceof OperationCancelledError) throw error;
+        ensureActive();
+        const report = error?.response?.data?.report;
+        const failedChecks = Array.isArray(report?.checks)
+          ? report.checks.filter((check) => String(check?.status || '').toLowerCase() === 'fail')
+          : [];
+        const summary = failedChecks.map((check) =>
+          `• ${escapeMarkdown(String(check.key || 'provider_setup'))}: ${escapeMarkdown(String(check.reason || check.suggestedFix || 'not_ready').slice(0, 160))}`,
+        ).join('\n');
+        await ctx.reply(`⚠️ ${toTitleCase(activeProvider)} setup could not be verified. No call was submitted.${summary ? `\n${summary}` : ''}`);
         return;
       }
     }
@@ -1318,6 +1370,7 @@ async function callFlow(conversation, ctx) {
         : null,
       payload.purpose ? buildLine('🎯', 'Purpose', escapeMarkdown(payload.purpose)) : null,
       buildLine('📡', 'Provider', escapeMarkdown(providerLabel)),
+      buildLine('🧪', 'Preflight', escapeMarkdown(providerPreflightSummary)),
       buildLine('🧰', 'Shared tools', escapeMarkdown(sharedToolSummary)),
       modelCatalogSummary
         ? buildLine('🧪', 'Model compatibility', escapeMarkdown(modelCatalogSummary))

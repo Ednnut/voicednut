@@ -6,6 +6,10 @@ Use the repository's existing architecture, naming, error handling, and tests. I
 
 Use the matching skill in `.agents/skills/` for substantial code changes, code explanations, bug reviews, debugging, or repetitive engineering workflows. Keep simple edits simple. Skills are shared with Cline through `.cline/skills/`.
 
+## Copilot sessions
+
+Before creating or starting another Copilot session, list all available sessions with archived sessions included and no filters, then show that full list to the user. If session listing is unavailable, explain that before starting another session.
+
 ## Project boundaries
 
 - Preserve existing Telegram commands, callbacks, conversations, provider integrations, and API contracts unless the request explicitly changes them.
