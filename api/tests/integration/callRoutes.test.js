@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const sqlite3 = require("sqlite3").verbose();
 const { __testables } = require("../../routes/calls");
+const { scopeOutboundCallIdempotencyKey } = require("../../utils/outboundCallIdempotency");
 
 function response() {
   return {
@@ -124,6 +125,34 @@ describe("outbound call attempt lookup", () => {
     assert.equal(res.statusCode, 400);
     assert.deepEqual(res.body, { error: "invalid_idempotency_key" });
   });
+
+  it("scopes call-attempt lookups to the requesting Telegram operator", async () => {
+    const expectedStorageKey = scopeOutboundCallIdempotencyKey(
+      "attempt-key-123",
+      "operator:owner-1",
+    );
+    const lookedUp = [];
+    const handler = __testables.createGetOutboundIdempotencyHandler({
+      db: {
+        async getOutboundCallIdempotency(key) {
+          lookedUp.push(key);
+          return key === expectedStorageKey
+            ? { provider: "twilio", status: "completed", call_sid: "call_scoped_1" }
+            : null;
+        },
+        async getCall() { return { user_chat_id: "owner-1", status: "queued" }; },
+      },
+    });
+    const res = response();
+    await handler({
+      params: { idempotencyKey: "attempt-key-123" },
+      query: { telegram_chat_id: "owner-1" },
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(lookedUp, [expectedStorageKey]);
+    assert.equal(res.body.call_sid, "call_scoped_1");
+  });
 });
 
 describe("outbound idempotency terminal failure response", () => {
@@ -164,7 +193,7 @@ describe("outbound idempotency terminal failure response", () => {
         idempotency_key: "body-attempt-key-123",
         preferred_provider: "speko",
       },
-      headers: { host: "api.example.test", "idempotency-key": "header-attempt-key-123" },
+      headers: { host: "api.example.test", "idempotency-key": "body-attempt-key-123" },
       requestId: "request-call-123",
     }, res);
 
@@ -261,6 +290,131 @@ describe("outbound idempotency terminal failure response", () => {
     assert.equal(submissions, 0);
   });
 
+  it("rejects conflicting body and header idempotency keys before provider submission", async () => {
+    let submissions = 0;
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId) {
+        res.status(status).json({ error: code, message, request_id: requestId });
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => { submissions += 1; },
+      buildErrorDetails: () => ({}),
+    });
+    const res = response();
+
+    await handler({
+      body: {
+        number: "+12015550123",
+        prompt: "Answer the caller's question.",
+        first_message: "Hello there.",
+        idempotency_key: "body-attempt-key-123",
+      },
+      headers: { "idempotency-key": "header-attempt-key-456" },
+    }, res);
+
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.body.error, "idempotency_key_mismatch");
+    assert.equal(submissions, 0);
+  });
+
+  it("rejects malformed outbound field types before provider submission", async () => {
+    let submissions = 0;
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId) {
+        res.status(status).json({ error: code, message, request_id: requestId });
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => { submissions += 1; },
+      buildErrorDetails: () => ({}),
+    });
+    const res = response();
+
+    await handler({
+      body: {
+        number: "+12015550123",
+        prompt: { text: "not a string" },
+        first_message: "Hello there.",
+      },
+      headers: {},
+    }, res);
+
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.body.error, "validation_error");
+    assert.equal(submissions, 0);
+  });
+
+  it("returns an accepted call response when optional function metadata is absent", async () => {
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId, extra = {}) {
+        res.status(status).json({ error: code, message, request_id: requestId, ...extra });
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => ({
+        callId: "call_without_function_metadata",
+        callStatus: "initiated",
+        provider: "twilio",
+      }),
+      buildErrorDetails: () => ({}),
+    });
+    const res = response();
+
+    await handler({
+      body: {
+        number: "+12015550123",
+        prompt: "Answer the caller's question.",
+        first_message: "Hello there.",
+      },
+      headers: {},
+      requestId: "request-without-function-metadata",
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, {
+      success: true,
+      call_sid: "call_without_function_metadata",
+      to: "+12015550123",
+      status: "initiated",
+      deduped: false,
+      warnings: [],
+      provider: "twilio",
+      request_id: "request-without-function-metadata",
+      business_context: null,
+      generated_functions: 0,
+      function_types: [],
+      enhanced_webhooks: true,
+    });
+  });
+
+  it("marks a provider result without a call identifier as uncertain", async () => {
+    const handler = __testables.createOutboundCallHandler({
+      sendApiError(res, status, code, message, requestId, extra = {}) {
+        res.status(status).json({ error: code, message, request_id: requestId, ...extra });
+      },
+      resolveHost: () => "api.example.test",
+      config: { server: { hostname: "api.example.test" } },
+      placeOutboundCall: async () => ({ provider: "twilio", callStatus: "queued" }),
+      buildErrorDetails: () => ({}),
+    });
+    const res = response();
+
+    await handler({
+      body: {
+        number: "+12015550123",
+        prompt: "Answer the caller's question.",
+        first_message: "Hello there.",
+      },
+      headers: {},
+      requestId: "request-without-call-id",
+    }, res);
+
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.body.error, "outbound_call_outcome_unknown");
+    assert.equal(res.body.uncertain, true);
+  });
+
   it("returns an explicit safe 409 for a previously failed attempt", async () => {
     const handler = __testables.createOutboundCallHandler({
       sendApiError(res, status, code, message, requestId, extra = {}) {
@@ -301,6 +455,61 @@ describe("outbound idempotency terminal failure response", () => {
 });
 
 describe("call details Speko report metadata", () => {
+  it("returns bounded transcript pages, stable counts, and a deduplicated status timeline", async () => {
+    let transcriptOptions;
+    const handler = __testables.createGetCallDetailsHandler({
+      isSafeId: () => true,
+      normalizeCallRecordForApi: (call) => ({ ...call }),
+      buildDigitSummary: () => ({ summary: "", count: 0 }),
+      db: {
+        db: { all: (_sql, _params, callback) => callback(null, []) },
+        getCall: async () => ({
+          call_sid: "call_details_paged",
+          provider: "speko",
+          user_chat_id: "owner-1",
+          digit_summary: "none",
+          digit_count: 0,
+        }),
+        getLatestCallState: async (_callSid, state) => state === "call_created"
+          ? { provider: "speko" }
+          : null,
+        getCallDigits: async () => [],
+        getCallTranscripts: async (_callSid, options) => {
+          transcriptOptions = options;
+          return [
+            { speaker: "user", message: "page 1" },
+            { speaker: "ai", message: "page 2" },
+          ];
+        },
+        getCallTranscriptCount: async () => 5,
+        getCallStates: async () => [
+          { state: "call_status", data: { provider: "speko", status: "in-progress" }, timestamp: "2026-12-01T10:00:00Z", sequence_number: 2 },
+          { state: "call_status", data: { provider: "speko", status: "in-progress" }, timestamp: "2026-12-01T10:00:00Z", sequence_number: 1 },
+          { state: "call_created", data: { provider: "speko", status: "initiated" }, timestamp: "2026-12-01T09:59:00Z", sequence_number: 0 },
+        ],
+      },
+    });
+    const res = response();
+    await handler({
+      params: { callSid: "call_details_paged" },
+      query: { transcript_limit: "1", transcript_offset: "1" },
+      headers: { "x-telegram-chat-id": "owner-1" },
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(transcriptOptions, { limit: 2, offset: 1 });
+    assert.equal(res.body.transcripts.length, 1);
+    assert.equal(res.body.transcript_count, 5);
+    assert.deepEqual(res.body.transcript_pagination, {
+      limit: 1,
+      offset: 1,
+      has_more: true,
+      next_offset: 2,
+    });
+    assert.equal(res.body.status_timeline.length, 2);
+    assert.equal(res.body.status_timeline[0].status, "in-progress");
+  });
+
   it("requires the assigned owner identity before returning call details", async () => {
     const handler = __testables.createGetCallDetailsHandler({
       isSafeId: () => true,

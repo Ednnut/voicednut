@@ -340,6 +340,16 @@ async function calllogDetailsFlow(conversation, ctx) {
         }
         lines.push(...featureLines);
         lines.push(...formatCallQaLines(res.data?.qa));
+        const timeline = Array.isArray(res.data?.status_timeline) ? res.data.status_timeline : [];
+        if (timeline.length) {
+            const timelineLines = timeline.slice(0, 5).map((entry) => {
+                const state = String(entry?.state || '').replace(/[\r\n]/g, ' ').slice(0, 60);
+                const status = String(entry?.status || '').replace(/[\r\n]/g, ' ').slice(0, 32);
+                const time = entry?.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : '';
+                return state ? `• ${escapeMarkdown(state)}${status ? `: ${escapeMarkdown(status)}` : ''}${time ? ` · ${escapeMarkdown(time)}` : ''}` : null;
+            }).filter(Boolean);
+            if (timelineLines.length) lines.push(`🧭 *Recent status events*\n${timelineLines.join('\n')}`);
+        }
         const transcripts = Array.isArray(res.data?.transcripts) ? res.data.transcripts : [];
         if (transcripts.length) {
             const preview = transcripts.slice(0, 4).map((entry) => {
@@ -348,7 +358,13 @@ async function calllogDetailsFlow(conversation, ctx) {
                 return message ? `• ${speaker}: ${escapeMarkdown(message.slice(0, 180))}${message.length > 180 ? '…' : ''}` : null;
             }).filter(Boolean);
             if (preview.length) lines.push(`🗣️ *Transcript*\n${preview.join('\n')}`);
-            if (transcripts.length > preview.length) lines.push(`Showing ${preview.length} of ${transcripts.length} transcript entries.`);
+            if (res.data?.transcript_pagination?.has_more) {
+                const total = Number(res.data?.transcript_count);
+                const totalLabel = Number.isSafeInteger(total) ? total : `${transcripts.length}+`;
+                lines.push(`Showing ${preview.length} of ${totalLabel} transcript entries in this bounded page.`);
+            } else if (transcripts.length > preview.length) {
+                lines.push(`Showing ${preview.length} of ${transcripts.length} transcript entries.`);
+            }
         }
         await ctx.reply(section('📄 Call Details', lines), {
             parse_mode: 'Markdown',

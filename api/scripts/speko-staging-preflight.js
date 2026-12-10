@@ -51,6 +51,8 @@ function buildSpekoStagingPreflight(options = {}) {
 
   const production = String(env.NODE_ENV || "").trim().toLowerCase() === "production";
   const stagingAttested = String(env.SPEKO_WORKSPACE_ENV || "").trim().toLowerCase() === "staging";
+  const number = String(env.SPEKO_STAGING_TEST_NUMBER || speko.stagingTestNumber || "").trim();
+  const validStagingTestNumber = Boolean(number && isE164(number));
   const checks = [
     check("process_environment", production ? "fail" : "pass", production ? "NODE_ENV must not be production" : "non-production process"),
     check("workspace_environment", stagingAttested ? "pass" : "fail", stagingAttested ? "staging label is self-attested, not remotely verified" : "set SPEKO_WORKSPACE_ENV=staging only for a non-production workspace"),
@@ -83,8 +85,15 @@ function buildSpekoStagingPreflight(options = {}) {
   const readOnlyRequired = new Set(["process_environment", "workspace_environment", "api_key", "agent_id", "admin_api_token", "api_base_url", "voicednut_staging_api_origin"]);
   if (speko.inboundEnabled === true) readOnlyRequired.add("inbound_number_config");
   const readOnlyReady = checks.filter((item) => readOnlyRequired.has(item.name)).every((item) => item.status === "pass");
-  const number = String(env.SPEKO_STAGING_TEST_NUMBER || "").trim();
-  checks.push(check("staging_test_number", number && isE164(number) ? "pass" : "skip", number && isE164(number) ? "E.164 test destination configured; value redacted" : "optional; needed only for an explicitly approved PSTN scenario"));
+  checks.push(check(
+    "staging_test_number",
+    stagingAttested ? (validStagingTestNumber ? "pass" : "fail") : "skip",
+    validStagingTestNumber
+      ? "E.164 destination allowlist configured; value redacted"
+      : stagingAttested
+        ? "SPEKO_STAGING_TEST_NUMBER must be a valid E.164 destination allowlist before a staging call can be submitted"
+        : "only required when the Speko workspace is explicitly attested as staging",
+  ));
 
   return {
     generated_at: new Date(options.now !== undefined ? options.now : Date.now()).toISOString(),
@@ -102,6 +111,7 @@ function buildSpekoStagingPreflight(options = {}) {
     gates: {
       evaluations: "not_run_until_tool_simulation_and_draft_targeting_are_confirmed",
       pstn_calls: "separate_explicit_approval_required",
+      pstn_destination_allowlist: validStagingTestNumber ? "configured_value_redacted" : "blocked_missing_or_invalid",
       agent_or_number_mutations: "separate_explicit_approval_required",
       production_migrations_and_deployment: "not_performed",
     },

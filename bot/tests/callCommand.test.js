@@ -18,6 +18,10 @@ const config = {
 
 const httpClient = {
   async get(_ctx, url) {
+    if (url.includes('/admin/provider/preflight')) {
+      events.push({ type: 'provider_preflight', url });
+      return { data: activeScenario.preflightResponse || { success: true, report: { checks: [] } } };
+    }
     if (url.includes('/admin/provider')) {
       return { data: { provider: activeScenario.provider || 'twilio' } };
     }
@@ -37,6 +41,9 @@ const httpClient = {
     assert.ok(guardedAttempt, 'attempt record must be persisted before API submission');
     assert.equal(guardedAttempt.idempotency_key, body.idempotency_key);
     if (activeScenario.postError) throw activeScenario.postError;
+    if (typeof activeScenario.routeBridge === 'function') {
+      return { data: await activeScenario.routeBridge(body) };
+    }
     return activeScenario.postResponse || {
       data: { success: true, call_sid: 'call-test-accepted', status: 'queued' },
     };
@@ -229,8 +236,79 @@ async function runTest(name, test) {
     assert.equal(scenario.posts[0].body.number, '+12015550123');
     assert.equal(scenario.posts[0].body.preferred_provider, 'twilio');
     assert.equal(scenario.posts[0].options.retry.retries, 0);
-    assert.equal(events[0].type, 'persist');
-    assert.equal(events[1].type, 'post');
+    assert.ok(events.findIndex((event) => event.type === 'persist') < events.findIndex((event) => event.type === 'post'));
+    assert.equal(pendingAttempts.has('operator-test-user'), false);
+    assert.ok(ctx.replies.some((reply) => reply.includes('Call accepted by Twilio')));
+  });
+
+  await runTest('Telegram /call submits through the mounted API route to one mocked provider dispatch', async () => {
+    const { registerCallRoutes } = require('../../api/routes/calls');
+    const routeHandlers = new Map();
+    const apiEvents = [];
+    let providerSubmissions = 0;
+    const mountedApp = {
+      post(route, ...handlers) {
+        if (route === '/outbound-call') routeHandlers.set(route, handlers);
+      },
+      get() {},
+      patch() {},
+    };
+    registerCallRoutes(mountedApp, {
+      requireOutboundAuthorization(_req, _res, next) {
+        apiEvents.push('authorization');
+        next();
+      },
+      sendApiError(res, status, code, message) {
+        return res.status(status).json({ success: false, code, error: message });
+      },
+      resolveHost: () => 'api.test',
+      config: { server: { hostname: 'api.test' } },
+      getCurrentProvider: () => 'twilio',
+      placeOutboundCall: async (payload) => {
+        providerSubmissions += 1;
+        apiEvents.push('provider_submit');
+        assert.equal(payload.number, '+12015550123');
+        assert.match(payload.prompt, /appointments/i);
+        assert.ok(payload.first_message.length > 0);
+        return {
+          callId: 'call-mounted-api-test',
+          callStatus: 'queued',
+          provider: 'twilio',
+          functionSystem: { context: { industry: 'test', businessType: 'test' }, functions: [] },
+        };
+      },
+    });
+    const handlers = routeHandlers.get('/outbound-call');
+    assert.equal(handlers.length, 2);
+
+    const scenario = makeScenario({
+      routeBridge: async (body) => {
+        const req = { body, headers: {}, requestId: 'bot-route-request' };
+        const res = {
+          statusCode: 200,
+          status(code) { this.statusCode = code; return this; },
+          json(value) { this.body = value; return this; },
+        };
+        let authorized = false;
+        await handlers[0](req, res, () => { authorized = true; });
+        assert.equal(authorized, true);
+        await handlers[1](req, res);
+        if (res.statusCode >= 400) {
+          const error = new Error(res.body?.error || 'API request failed');
+          error.response = { status: res.statusCode, data: res.body };
+          throw error;
+        }
+        return res.body;
+      },
+    });
+    const ctx = makeContext();
+
+    await callCommand.callFlow(makeConversation(ctx), ctx);
+
+    assert.equal(scenario.posts.length, 1);
+    assert.equal(providerSubmissions, 1);
+    assert.deepEqual(apiEvents, ['authorization', 'provider_submit']);
+    assert.ok(events.findIndex((event) => event.type === 'persist') < events.findIndex((event) => event.type === 'post'));
     assert.equal(pendingAttempts.has('operator-test-user'), false);
     assert.ok(ctx.replies.some((reply) => reply.includes('Call accepted by Twilio')));
   });
@@ -313,6 +391,25 @@ async function runTest(name, test) {
     assert.ok(ctx.replies.some((reply) => reply.includes('failed before the API submitted the call')));
   });
 
+  await runTest('non-Speko provider preflight blocks launch when readiness fails', async () => {
+    const scenario = makeScenario({
+      preflightResponse: {
+        success: false,
+        report: {
+          checks: [{ key: 'credentials_auth', status: 'fail', reason: 'provider credentials missing' }],
+        },
+      },
+    });
+    const ctx = makeContext();
+
+    await callCommand.callFlow(makeConversation(ctx), ctx);
+
+    assert.equal(scenario.posts.length, 0);
+    assert.equal(pendingAttempts.has('operator-test-user'), false);
+    assert.ok(events.some((event) => event.type === 'provider_preflight'));
+    assert.ok(ctx.replies.some((reply) => reply.includes('call preflight failed')));
+  });
+
   await runTest('an interrupted submission stays blocked until an administrator confirms API recovery', async () => {
     const scenario = makeScenario();
     const networkError = new Error('connection closed');
@@ -342,6 +439,30 @@ async function runTest(name, test) {
     assert.equal(pendingAttempts.has('operator-test-user'), false);
     assert.ok(events.some((event) => event.type === 'lookup'));
     assert.ok(ctx.replies.some((reply) => reply.includes('API confirms call call-confirmed-by-api was accepted')));
+  });
+
+  await runTest('pending recovery uses bounded lookup polling and never resubmits', async () => {
+    const scenario = makeScenario({
+      access: { isAuthorized: true, isAdmin: true },
+      pendingReview: { id: 'check-api' },
+      lookupResult: { attempt_status: 'pending' },
+    });
+    pendingAttempts.set('operator-test-user', {
+      telegram_id: 'operator-test-user',
+      idempotency_key: 'attempt-pending-poll-123',
+      request_id: 'support-pending-poll',
+      provider: 'twilio',
+    });
+    const ctx = makeContext();
+
+    await callCommand.callFlow(makeConversation(ctx), ctx);
+
+    const lookups = events.filter((event) => event.type === 'lookup');
+    assert.equal(scenario.posts.length, 0);
+    assert.equal(lookups.length, 3);
+    assert.ok(lookups.every((event) => event.url.includes('telegram_chat_id=operator-test-user')));
+    assert.equal(pendingAttempts.has('operator-test-user'), true);
+    assert.ok(ctx.replies.some((reply) => reply.includes('3 read-only checks')));
   });
 })().catch((error) => {
   console.error(error);

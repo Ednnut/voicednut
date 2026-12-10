@@ -212,6 +212,59 @@ describe("Speko agent management routes", () => {
     }
   });
 
+  it("fails inbound readiness closed for provider-agent mismatch or missing local route", async () => {
+    const priorWorkspaceEnv = process.env.SPEKO_WORKSPACE_ENV;
+    const priorNodeEnv = process.env.NODE_ENV;
+    const priorAgentId = config.speko.agentId;
+    const priorInboundEnabled = config.speko.inboundEnabled;
+    const priorInboundPhoneNumber = config.speko.inboundPhoneNumber;
+    const priorInboundRoutes = config.inbound.routes;
+    const reads = [];
+    adapter.listPhoneNumbers = async () => {
+      reads.push("list");
+      return [{ e164: "+12015550123", agentId: "agent_other" }];
+    };
+    config.speko.agentId = "agent_staging";
+    config.speko.inboundEnabled = true;
+    config.speko.inboundPhoneNumber = "+12015550123";
+    config.inbound.routes = { "+12015550123": { label: "staging" } };
+    process.env.NODE_ENV = "test";
+    process.env.SPEKO_WORKSPACE_ENV = "staging";
+    try {
+      const mismatch = await request(app)
+        .get("/admin/speko/inbound-readiness")
+        .set("x-admin-token", adminToken);
+      assert.equal(mismatch.status, 409);
+      assert.equal(mismatch.body.provider_assignment.status, "failed");
+      assert.equal(mismatch.body.provider_assignment.reason, "number_agent_assignment_mismatch");
+      assert.equal(mismatch.body.local_route_configured, true);
+
+      adapter.listPhoneNumbers = async () => {
+        reads.push("list");
+        return [{ e164: "+12015550123", agentId: "agent_staging" }];
+      };
+      config.inbound.routes = {};
+      const missingRoute = await request(app)
+        .get("/admin/speko/inbound-readiness")
+        .set("x-admin-token", adminToken);
+      assert.equal(missingRoute.status, 409);
+      assert.equal(missingRoute.body.provider_assignment.status, "verified");
+      assert.equal(missingRoute.body.local_route_configured, false);
+      assert.equal(missingRoute.body.success, false);
+      assert.deepEqual(reads, ["list", "list"]);
+      assert.doesNotMatch(JSON.stringify([mismatch.body, missingRoute.body]), /12015550123|agent_staging|agent_other/);
+    } finally {
+      config.speko.agentId = priorAgentId;
+      config.speko.inboundEnabled = priorInboundEnabled;
+      config.speko.inboundPhoneNumber = priorInboundPhoneNumber;
+      config.inbound.routes = priorInboundRoutes;
+      if (priorWorkspaceEnv === undefined) delete process.env.SPEKO_WORKSPACE_ENV;
+      else process.env.SPEKO_WORKSPACE_ENV = priorWorkspaceEnv;
+      if (priorNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = priorNodeEnv;
+    }
+  });
+
   it("does not read inbound numbers outside the explicit staging gate", async () => {
     const priorWorkspaceEnv = process.env.SPEKO_WORKSPACE_ENV;
     const priorNodeEnv = process.env.NODE_ENV;

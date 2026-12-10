@@ -66,10 +66,29 @@ describe("offline Speko staging preflight", () => {
       websocket_origin: "wss://voice-staging.example.test",
     });
     assert.equal(report.gates.pstn_calls, "separate_explicit_approval_required");
+    assert.equal(report.gates.pstn_destination_allowlist, "configured_value_redacted");
     assert.equal(report.checks.find((item) => item.name === "agent_tool_callback").status, "pass");
     assert.match(report.checks.find((item) => item.name === "inbound_number_config").reason, /route mapping not checked/);
     assert.match(report.checks.find((item) => item.name === "agent_tool_callback").reason, /reachability and Speko registration are unverified/);
     assert.doesNotMatch(JSON.stringify(report), /secret-api-key|agent_staging_123|webhook-signing-secret|agent-tool-signing-secret|local-admin-token-secret|\+12015550123/);
+  });
+
+  it("requires a valid staging destination allowlist without exposing the number", () => {
+    for (const number of [undefined, "not-a-number"]) {
+      const env = { ...stagingEnv };
+      if (number === undefined) delete env.SPEKO_STAGING_TEST_NUMBER;
+      else env.SPEKO_STAGING_TEST_NUMBER = number;
+      const report = buildSpekoStagingPreflight({
+        env,
+        speko: stagingSpeko,
+        server: stagingServer,
+        adminApiToken: "local-admin-token-secret",
+      });
+
+      assert.equal(report.checks.find((item) => item.name === "staging_test_number").status, "fail");
+      assert.equal(report.gates.pstn_destination_allowlist, "blocked_missing_or_invalid");
+      assert.doesNotMatch(JSON.stringify(report), /\+12015550123|not-a-number/);
+    }
   });
 
   it("refuses production and invalid callback/origin configuration without leaking URLs", () => {
