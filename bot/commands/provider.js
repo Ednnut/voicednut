@@ -4,9 +4,19 @@ const { InlineKeyboard } = require('grammy');
 const { buildLine, section, escapeMarkdown, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
+const { startOperation, ensureOperationActive } = require('../utils/sessionState');
+const { normalizeSupportReference, formatSpekoSupportReference } = require('../utils/spekoSupportReference');
+const {
+    buildCallReadinessMap,
+    getProviderReadiness,
+    formatSpekoReadiness,
+    formatSpekoInboundReadiness,
+    formatSpekoToolReadiness,
+    formatSpekoInboundAssignment,
+} = require('../utils/providerReadiness');
 
 const ADMIN_HEADER_NAME = 'x-admin-token';
-const SUPPORTED_PROVIDERS = ['twilio', 'plivo', 'vonage'];
+const SUPPORTED_PROVIDERS = ['twilio', 'plivo', 'vonage', 'speko'];
 const STATUS_CACHE_TTL_MS = 8000;
 const statusCache = {
     value: null,
@@ -20,31 +30,6 @@ function normalizeProviders(status = {}) {
     const supported = Array.from(new Set(supportedValues.map((item) => String(item).toLowerCase()))).filter(Boolean);
     const active = typeof status.provider === 'string' ? status.provider.toLowerCase() : '';
     return { supported, active };
-}
-
-function buildCallReadinessMap(status = {}) {
-    const callReadiness = status.providers?.call?.readiness || {};
-    return {
-        twilio: typeof callReadiness.twilio === 'boolean' ? callReadiness.twilio : !!status.twilio_ready,
-        plivo: typeof callReadiness.plivo === 'boolean' ? callReadiness.plivo : !!status.plivo_ready,
-        vonage: typeof callReadiness.vonage === 'boolean' ? callReadiness.vonage : !!status.vonage_ready
-    };
-}
-
-function getProviderReadiness(status = {}, channel, provider) {
-    const normalizedProvider = String(provider || '').toLowerCase();
-    const state = status.providers?.[channel] || {};
-    const readiness = state.readiness || {};
-    if (typeof readiness[normalizedProvider] === 'boolean') {
-        return readiness[normalizedProvider];
-    }
-    if (channel === 'call') {
-        const callReadiness = buildCallReadinessMap(status);
-        if (typeof callReadiness[normalizedProvider] === 'boolean') {
-            return callReadiness[normalizedProvider];
-        }
-    }
-    return null;
 }
 
 function readinessBadge(value) {
@@ -96,6 +81,10 @@ function formatProviderStatus(status) {
         buildLine('•', `Email Provider`, emailProvider),
         buildLine('•', `Supported Backbones`, supportedValues.join(', ').toUpperCase())
     ];
+    const spekoEvidence = formatSpekoReadiness(status);
+    if (spekoEvidence) details.push(buildLine('•', 'Speko evidence', spekoEvidence));
+    const spekoInboundEvidence = formatSpekoInboundReadiness(status.speko_inbound_readiness);
+    if (spekoInboundEvidence) details.push(buildLine('•', 'Speko inbound route', spekoInboundEvidence));
     return [
         section('⚙️ Call Provider Settings', details),
         formatReadinessMatrix(status)
@@ -117,8 +106,111 @@ function buildProviderKeyboard(ctx, activeProvider = '', supportedProviders = []
         }
     });
     keyboard.row().text('🔄 Refresh', buildCallbackData(ctx, 'PROVIDER_STATUS'));
+    keyboard.row().text('🧪 Staging tool evidence', buildCallbackData(ctx, 'SPEKO_TOOL_READINESS'));
+    keyboard.row().text('📞 Staging inbound assignment', buildCallbackData(ctx, 'SPEKO_INBOUND_EVIDENCE'));
+    keyboard.row().text('🔎 Lookup support reference', buildCallbackData(ctx, 'SPEKO_SUPPORT_LOOKUP'));
     keyboard.row().text('⬅️ Main Menu', buildCallbackData(ctx, 'MENU'));
     return keyboard;
+}
+
+async function spekoSupportReferenceFlow(conversation, ctx) {
+    const opId = startOperation(ctx, 'speko-support-reference');
+    const ensureActive = () => ensureOperationActive(ctx, opId);
+    try {
+        const access = await getAccessProfile(ctx);
+        ensureActive();
+        if (!access?.isAuthorized || !access?.isAdmin) {
+            await ctx.reply('❌ Access denied. Support reference lookup is available to administrators only.');
+            return;
+        }
+
+        await ctx.reply('Enter the Speko support reference (request ID), or type cancel.');
+        const update = await conversation.wait();
+        ensureActive();
+        const input = update?.message?.text?.trim();
+        if (['cancel', 'exit', 'quit'].includes(String(input || '').toLowerCase())) {
+            await ctx.reply('Lookup cancelled.');
+            return;
+        }
+        const reference = normalizeSupportReference(input);
+        if (!reference) {
+            await ctx.reply('❌ Invalid reference. Use 1–80 letters, numbers, dots, underscores, colons, or hyphens.');
+            return;
+        }
+
+        const response = await httpClient.get(
+            null,
+            `${config.apiUrl}/admin/speko/support-references/${encodeURIComponent(reference)}`,
+            {
+                timeout: 10000,
+                headers: {
+                    [ADMIN_HEADER_NAME]: config.admin.apiToken,
+                    'Content-Type': 'application/json',
+                },
+            },
+        );
+        ensureActive();
+        await ctx.reply(formatSpekoSupportReference(response.data, reference));
+    } catch (error) {
+        if (error?.name === 'OperationCancelledError' || error?.name === 'AbortError') return;
+        if (error.response?.status === 401 || error.response?.status === 403) {
+            await ctx.reply('❌ Access denied.');
+        } else if (error.response?.status === 400) {
+            await ctx.reply('❌ Invalid support reference.');
+        } else {
+            await ctx.reply('⚠️ Support lookup is temporarily unavailable. Please try again later.');
+        }
+    }
+}
+
+async function showSpekoToolReadiness(ctx) {
+    try {
+        const access = await getAccessProfile(ctx);
+        if (!access?.isAuthorized || !access?.isAdmin) {
+            await ctx.reply('❌ Access denied. Staging evidence is available to administrators only.');
+            return;
+        }
+        const response = await httpClient.get(
+            ctx,
+            `${config.apiUrl}/admin/speko/tool-readiness`,
+            {
+                timeout: 15000,
+                headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+            },
+        );
+        await ctx.reply(formatSpekoToolReadiness(response?.data || {}));
+    } catch (error) {
+        if (error.response?.data?.evidence) {
+            await ctx.reply(formatSpekoToolReadiness(error.response.data));
+        } else {
+            await ctx.reply('⚠️ Staging tool evidence is unavailable. No provider or agent changes were made.');
+        }
+    }
+}
+
+async function showSpekoInboundAssignment(ctx) {
+    try {
+        const access = await getAccessProfile(ctx);
+        if (!access?.isAuthorized || !access?.isAdmin) {
+            await ctx.reply('❌ Access denied. Staging evidence is available to administrators only.');
+            return;
+        }
+        const response = await httpClient.get(
+            ctx,
+            `${config.apiUrl}/admin/speko/inbound-readiness`,
+            {
+                timeout: 15000,
+                headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+            },
+        );
+        await ctx.reply(formatSpekoInboundAssignment(response?.data || {}));
+    } catch (error) {
+        if (error.response?.data?.provider_assignment) {
+            await ctx.reply(formatSpekoInboundAssignment(error.response.data));
+        } else {
+            await ctx.reply('⚠️ Staging inbound assignment is unavailable. No number or agent changes were made.');
+        }
+    }
 }
 
 function buildProviderConfirmKeyboard(ctx, provider, canApply) {
@@ -223,21 +315,39 @@ async function renderProviderConfirm(ctx, requestedProvider) {
             return;
         }
 
-        const callReady = getProviderReadiness(status, 'call', normalized);
+        let callReady = getProviderReadiness(status, 'call', normalized);
+        let preflightNotice = null;
+        if (callReady === null) {
+            try {
+                const preflight = await httpClient.get(null, `${config.apiUrl}/admin/provider/preflight`, {
+                    timeout: 20000,
+                    headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+                    params: { channel: 'call', provider: normalized, network: 1 },
+                });
+                callReady = preflight.data?.success === true;
+                preflightNotice = callReady
+                    ? '✅ Live provider preflight passed.'
+                    : '⚠️ Live provider preflight failed. Switching is blocked.';
+            } catch (error) {
+                callReady = false;
+                preflightNotice = '⚠️ Provider readiness is unknown and preflight could not complete. Switching is blocked.';
+            }
+        }
         const smsReady = getProviderReadiness(status, 'sms', normalized);
         const emailReady = getProviderReadiness(status, 'email', normalized);
-        const canApply = callReady !== false;
+        const canApply = callReady === true;
         const lines = [
             buildLine('•', 'Current call provider', active.toUpperCase()),
             buildLine('•', 'Selected provider', normalized.toUpperCase()),
-            buildLine('•', 'Call readiness', callReady === false ? '⚠️ Not ready' : (callReady === true ? '✅ Ready' : '— Unknown')),
+            buildLine('•', 'Call readiness', callReady === false ? '⚠️ Not ready' : '✅ Ready'),
             buildLine('•', 'SMS readiness', smsReady === false ? '⚠️ Not ready' : (smsReady === true ? '✅ Ready' : '— Unknown')),
             buildLine('•', 'Email readiness', emailReady === false ? '⚠️ Not ready' : (emailReady === true ? '✅ Ready' : '— Unknown')),
             '',
+            preflightNotice,
             canApply
                 ? 'Apply switch when ready.'
                 : 'Switch blocked: selected call provider is not ready.'
-        ];
+        ].filter(Boolean);
         const message = section('🛡️ Confirm Provider Switch', lines);
         const keyboard = buildProviderConfirmKeyboard(ctx, normalized, canApply);
         await renderMenu(ctx, message, keyboard, { parseMode: 'Markdown' });
@@ -330,5 +440,11 @@ module.exports.handleProviderSwitch = handleProviderSwitch;
 module.exports.renderProviderMenu = renderProviderMenu;
 module.exports.renderProviderConfirm = renderProviderConfirm;
 module.exports.buildProviderKeyboard = buildProviderKeyboard;
+module.exports.spekoSupportReferenceFlow = spekoSupportReferenceFlow;
+module.exports.showSpekoToolReadiness = showSpekoToolReadiness;
+module.exports.showSpekoInboundAssignment = showSpekoInboundAssignment;
+module.exports.buildCallReadinessMap = buildCallReadinessMap;
+module.exports.getProviderReadiness = getProviderReadiness;
+module.exports.buildProviderConfirmKeyboard = buildProviderConfirmKeyboard;
 module.exports.SUPPORTED_PROVIDERS = SUPPORTED_PROVIDERS;
 module.exports.ADMIN_HEADER_NAME = ADMIN_HEADER_NAME;

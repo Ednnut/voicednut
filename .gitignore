@@ -30,8 +30,11 @@ tests/
 **/test/
 **/tests/
 **/__tests__/
-!api/__tests__/
-!api/__tests__/**/*.js
+!api/tests/
+!api/tests/**/*.js
+!bot/tests/
+bot/tests/*
+!bot/tests/callCommand.test.js
 
 # Local overrides/secrets
 *.local
@@ -60,7 +63,10 @@ bot/db/data.db
 
 # Local Codex runtime marker
 .codex
-
+.cline
+.aws
+.agents
+AGENTS.md
 # Instruction files
 .github/implementation.md
 Implementation.md
@@ -85,4 +91,17 @@ prettier.config.ts
 # documentation files/folders
 docs/*
 **/docs/*
+!docs/staging-voice-acceptance.md
+!docs/audit-report.md
+!docs/customer-accounts.md
+!docs/master.md
+!docs/master-alignment-audit.md
+!docs/call-path-regression-report.md
+!docs/call-security-hardening-report.md
+!docs/directory.md
+!docs/speko-staging-setup.md
+!docs/architecture/
+!docs/architecture/TOOL_EXECUTION_SECURITY.md
+!miniapp/docs/
+!miniapp/docs/**
 .vscode

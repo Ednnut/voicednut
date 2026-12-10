@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 const fetch = require("node-fetch");
-const PlivoVoiceAdapter = require("../adapters/PlivoVoiceAdapter");
+const PlivoVoiceAdapter = require("../providers/telephony/PlivoVoiceAdapter");
 
 function boolFrom(value, fallback = false) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -29,7 +29,9 @@ function normalizeHost(value = "") {
 function buildHttpsUrl(path, override = "") {
   const explicit = String(override || "").trim();
   if (explicit) return explicit;
-  const host = normalizeHost(process.env.SERVER || process.env.PLIVO_SMOKE_SERVER || "");
+  const host = normalizeHost(
+    process.env.PUBLIC_HTTP_BASE_URL || process.env.SERVER || process.env.PLIVO_SMOKE_SERVER || "",
+  );
   return host ? `https://${host}${path}` : "";
 }
 

@@ -1,0 +1,116 @@
+# Implementation roadmap status
+
+**Snapshot: 2026-12-03.** This status file supplements [`../master.md`](../master.md); release labels are sequencing guidance, not launch approval. Continue in small independently testable increments. Do not activate customer calls, billing, or tools until their listed gates pass.
+
+Current source boundaries are summarized in [`./CURRENT_ARCHITECTURE.md`](./CURRENT_ARCHITECTURE.md); the original repository audit is retained as a historical baseline in [`../audit-report.md`](../audit-report.md).
+
+## Master-plan alignment audit
+
+The read-only source and working-tree review is recorded in [`../master-alignment-audit.md`](../master-alignment-audit.md). Its release assessment is **PARTIAL**: the account/workspace foundation and guarded staging-call path exist, but the live staging voice acceptance criterion remains unverified, and paid self-service launch is blocked by missing tenant cost attribution, subscriptions/entitlements, and production readiness evidence. This audit did not rerun tests or perform external operations; historical test counts below are not current validation of the dirty worktree.
+
+**Next smallest safe gate:** the API and bot call-path regression suites now pass on this local candidate tree. The next gate remains the explicitly approved, staging-only single-provider voice acceptance drill described in [`../staging-voice-acceptance.md`](../staging-voice-acceptance.md), but it is not ready to run until the missing non-production credentials/origins and approved staging agent/numbers are supplied and an operator approves one PSTN call. No external operation was performed in this task. Do not move to broader customer calling, tools, billing, or Mini App launch work before staging acceptance evidence and its dependencies are complete.
+
+## API and bot call-path regression verification
+
+**Snapshot: 2026-12-03 — local regression PASS; staging drill NOT READY.** The updated package-defined API suite reports **394 passing tests**; `npm test` in `bot/` completes **43 checks** (36 existing operational checks and 7 new mocked call-workflow scenarios). The new tests exercise the real mounted Express `/outbound-call` authentication chain and the Telegram `/call` command-to-conversation flow without provider network access. Existing tenant tests in the API suite continue to cover cross-workspace agents, calls, transcripts, recordings, and usage. Exact details are in [`../call-security-hardening-report.md`](../call-security-hardening-report.md); the earlier lifecycle trace remains in [`../call-path-regression-report.md`](../call-path-regression-report.md).
+
+Hardening found and corrected a genuine bot blocker: `modelCatalogSummary` was scoped inside the Speko-only branch but referenced by the shared confirmation summary, causing the call flow to throw before submission for every provider. Its declaration now covers the shared summary path. The local environment still lacks the staging workspace label, Speko API key/agent, admin/API credential, staging API origin, public HTTPS/WSS origins, and webhook secret recorded by the prior zero-network preflight; the environment also reports `API_SECRET` missing. Do not treat passing mocks as staging readiness. Keep the acceptance drill gated on verified non-production credentials/configuration, an approved staging agent and test numbers, and explicit operator approval for one PSTN call.
+
+## Speko staging readiness reassessment
+
+**Snapshot: 2026-12-03 — NOT READY for a staging call.** The offline `npm run preflight:speko-staging` run at `2026-12-03T03:38:52.949Z` exited 1. It reported 2 passes (`process_environment`, `api_base_url` syntax only), 8 failures (`workspace_environment`, `api_key`, `agent_id`, `admin_api_token`, `voicednut_staging_api_origin`, `http_callback_origin`, `websocket_origin`, `webhook_secret`), and 4 skips (`inbound_number_config`, `agent_tools`, `api_process_reachability`, `staging_test_number`). It made `network_requests: 0`; no live action, provider mutation, or PSTN call started. The local SQLite file and API/bot `.env` files were absent. This does not establish whether a separately deployed staging environment has durable storage or healthy workers.
+
+The authorized Telegram operator, staging agent/account ownership, destination, provider webhook registration/delivery, durable staging database, inbox processing, and recovery worker health remain unverified. The exact checklist and rollback instructions are in [`../speko-staging-setup.md`](../speko-staging-setup.md); the acceptance report remains PARTIAL and not live-verified in [`../staging-voice-acceptance.md`](../staging-voice-acceptance.md). This assessment made no network request. A real PSTN call still requires separate explicit approval.
+
+**Codespaces/deployment configuration check: 2026-12-03T03:52:32Z.** `CODESPACES=true`, but a process-level, value-redacted environment scan found the Speko/API credentials, staging markers/origins, and Telegram bot/operator settings absent. The `api/.env` and `bot/.env` files were absent. GitHub account/repository Codespaces secrets were not queried, so their saved state is **UNVERIFIED**. The offline preflight was **SKIP** in this check because the requested prerequisite—secrets available in the active Codespace—was unmet. No secret values were read or emitted.
+
+The effective local config defaults select/enable Speko but leave exclusive mode and the agent release gate false and no positive spend cap configured. Inbound, call-control, agent tools, and customer staging calls remain disabled by default. These are local defaults, not staging verification.
+
+Repository deployment inspection found that [`.github/workflows/main.yml`](../../.github/workflows/main.yml) is production-only: pushes to `main` or manual dispatch deploy to EC2 and start the API/bot with `--env production`. It references production deployment secrets `EC2_HOST` and `EC2_SSH_KEY`; these must not be changed or repurposed for staging. No staging deployment job/host or staging GitHub Actions Environment is defined. Codespaces secrets are not deployment secrets. The setup guide now documents GitHub UI steps, the exact app environment variable names, the split `ADMIN_API_TOKEN`/`API_HMAC_SECRET` option, and the separate staging deployment requirement.
+
+## Official backend target architecture and migration register
+
+The official target tree and boundaries remain in [\`../directory.md`](../directory.md). This migration was explicitly authorized as a code-only restructuring while Release 1 staging acceptance remains outstanding. It did not configure staging, run a network preflight, initiate a call, deploy, or change production.
+
+### Directory migration status — 2026-12-10
+
+Existing implementations were moved by responsibility; the source implementations are not duplicated. Application imports now use canonical locations, and compatibility re-exports remain at moved module paths for consumers outside the API. Tests moved to `api/tests/` without assertion changes, and the API test script now discovers `tests/**/*.test.js`. No database schema or migration behavior was changed by these moves, and no dependency was added.
+
+Validation after the moves: **466 API tests passed**, the Bot package suite passed, the API JavaScript syntax sweep passed, and the Mini App `validate:prod` script passed its softphone checks, contract validation, lint, and production build. Vite emitted the existing 575.28 kB LiveKit chunk warning. The API package defines no lint or build script; no production operation was run.
+
+The last recorded offline staging check is still **NOT READY**: local credentials/origins were absent, and an approved staging agent and test number remain prerequisites. This migration did not rerun that check because no staging configuration was supplied. Explicit approval of this code restructuring is not approval for a PSTN call; a real staging call still requires separate explicit approval.
+
+| Target area | Current implementation | Status and remaining boundary |
+| --- | --- | --- |
+| `api/app.js` | [`api/app.js`](../../api/app.js) | Remains the process/composition entry point, but still contains most Mini App/admin, call-script, email/SMS, call lifecycle, and WebSocket handlers. A thin composition root is not yet achieved. |
+| `api/core/` | [`callToolAuthorization.js`](../../api/core/callToolAuthorization.js), [`voiceRuntimeControl.js`](../../api/core/voiceRuntimeControl.js) | Persisted-call tool authorization and voice runtime policy have canonical owners. Agent registry/version management, session manager, event bus, and full voice orchestrator do not exist and were not stubbed. |
+| `api/providers/` | [provider policy/state/preflight](../../api/providers), [telephony adapters](../../api/providers/telephony), [Deepgram STT helpers](../../api/providers/stt) | Existing provider clients, selection, capability policy, and preflight are centralized. Twilio request/media behavior remains embedded in app/gateway integration; TTS/LLM/realtime provider subdirectories are absent because no matching provider implementations were moved into them. |
+| `api/gateway/` | [gateway runtime modules](../../api/gateway) | Existing GPT, stream, transcription, TTS, voice bridge, recording, and Twilio gather/status implementations moved from the misnamed `routes/` folder. Gateway server/session lifecycle and provider-neutral media orchestration remain in `app.js`. |
+| `api/agents/` | [`PersonaManager.js`](../../api/agents/PersonaManager.js) | Existing personality adaptation now has an agent/persona boundary. Customer account/agent request handling remains in [`routes/customerAccountRoutes.js`](../../api/routes/customerAccountRoutes.js) and inline app routes; dedicated AgentService, PromptManager, and provider deployment/version services do not exist. |
+| `api/functions/` | [function and connector modules](../../api/functions) | Dynamic function engine, `Dating.js`, `FlowMetadata.js`, `ConnectorRegistry.js`, `ConnectorPacks.js`, profile packs, and the Speko callback handler remain function-owned. `Dating.js` and `FlowMetadata.js` paths are unchanged for Telegram consumers. |
+| `api/knowledge/` | No organization-owned ingestion/retrieval implementation found. | Provider-managed Speko knowledge-base endpoints remain provider operations; profile packs are not tenant RAG. No placeholder directory or services were created. |
+| `api/evaluation/` | [`postCallQaService.js`](../../api/evaluation/postCallQaService.js) | Existing post-call QA moved here. Simulation engine, version-pinned suites, and regression runner remain unimplemented. Post-call automation remains in integrations. |
+| `api/observability/` | [call diagnostics and Speko readiness evidence](../../api/observability) | Existing call canary/diagnostics and provider release/readiness reports moved here. Dedicated metrics, audit, call-monitor, and cost-attribution services do not exist. |
+| `api/integrations/` | [email, SMS, CRM, payment-link, and post-call automation modules](../../api/integrations) | Existing implementations now have integration ownership. `payments/` and `postCallAutomation/` are justified supporting boundaries beyond the target channel list; no WhatsApp or calendar implementation exists. Payment links are not subscription billing. |
+| `api/mcp/` | No MCP server found. | Intentionally absent; no placeholder created. |
+| `api/routes/` | [call, customer-account, status, webhook, and provider-readiness registrars](../../api/routes) | Existing route registrars moved out of `services/`. Provider staging-readiness is a focused extraction. Most inline route families remain in `app.js`; customer account handlers still include database operations. |
+| `api/tests/` | [categorized API tests](../../api/tests) | Tests are grouped under agents, connectors, database, integration, payments, providers, security, and setup. The configured API test discovery follows this tree. |
+
+### Compatibility and supporting infrastructure
+
+The old `api/adapters/` and `api/services/` modules, old runtime-class paths under `api/routes/`, lowercase connector module names, `api/functions/PersonalityEngine.js`, and `api/functions/callToolAuthorization.js` are thin re-exports to canonical implementations. They contain no duplicate business logic. Remove an alias only after a repository-wide consumer search, an announced deprecation window, and confirmation that supported external consumers have migrated.
+
+The existing supporting boundaries remain: SQLite initialization/queries in [`api/db/db.js`](../../api/db/db.js), environment configuration in [`api/config.js`](../../api/config.js), authentication/rate-limit/signature middleware in [`api/middleware/`](../../api/middleware), shared utilities in [`api/utils/`](../../api/utils), and operational/preflight scripts in [`api/scripts/`](../../api/scripts). The Bot remains a separate process and database; its imports of `Dating.js` and `FlowMetadata.js` remain unchanged.
+
+### Remaining migration work and ordering
+
+1. Release 1 staging voice acceptance remains a release gate for a real call and customer rollout. Supply staging-only credentials/origins and an approved agent/test number, run the read-only preflight, and obtain explicit approval before one PSTN call.
+2. Continue route extraction from `app.js` in independently tested slices. Preserve endpoint paths, order, middleware, response shapes, raw webhook bytes/signatures, tenant predicates, idempotency, and recovery semantics. The remaining route groups are large and tightly coupled to shared mutable runtime state; each needs a focused migration map and contract tests before moving.
+3. Extract call lifecycle/session behavior into `core/` and `gateway/` only after dependencies and mutable-state boundaries are explicit. Do not introduce a parallel orchestration implementation.
+4. Separate existing customer agent use cases from route/database code without weakening workspace predicates or changing publication/test-call gates. Do not create the absent AgentVersionManager or deployment behavior until implementation exists.
+5. Add knowledge, MCP, new channel, simulation, metrics, or billing modules only when their product/security contracts and working implementations exist.
+
+Automated tests validate local code and mocks only. They do not establish staging configuration, provider assignment, real audio exchange, delivery, deployment readiness, or production database safety.
+## Release 1 — Safe customer MVP: PARTIAL
+
+| Workstream | Status | Evidence / remaining gate |
+| --- | --- | --- |
+| Customer accounts, workspace membership, tenant isolation | Implemented; automated negative tests present | [`../customer-accounts.md`](../customer-accounts.md); current API tests include cross-tenant agent, call, transcript, recording-metadata, and usage checks. Email verification and one-time password recovery now exist, but real email delivery and production readiness are unverified. |
+| Customer agent configuration | Implemented for the supported saved fields | [`../customer-accounts.md`](../customer-accounts.md); provider, voice, tools, secrets, and arbitrary URLs are not customer-configurable. |
+| One voice provider path | Staging-only path implemented, live acceptance unverified | [`../staging-voice-acceptance.md`](../staging-voice-acceptance.md); requires staging credentials, allowlisted staging number, an operator-approved real call, audio evidence, and persisted call/transcript evidence. |
+| Call history, transcripts, summaries, recording access | Tenant-scoped endpoints exist; provider-side artifacts are not live-verified for a customer call | Cross-tenant tests exist; staging call evidence remains outstanding. |
+| Customer tool execution authorization | Customer tools remain disabled; model-originated legacy execution now checks persisted ownership | [`TOOL_EXECUTION_SECURITY.md`](./TOOL_EXECUTION_SECURITY.md); tenant knowledge ownership, customer tool allowlists, and unified operator risk/approval controls remain open. |
+| Usage metering, cost attribution, plan limits | Partial | Staging attempts, status, and duration are stored. Speko usage is account-aggregate; the installed SDK's documented per-call details have no per-call cost. Do not invent customer prices or claim hard plan enforcement. A verified provider cost contract or explicit pricing policy is required. |
+| Subscription billing | Not started | Deferred by the prior Day 3 scope; requires verified cost attribution, idempotent ledger semantics, and payment-webhook review first. |
+| Onboarding, production deployment, monitoring, support | Partial / unverified | Operator-facing health and provider readiness exist; customer launch configuration, deployment, alerts, incident runbooks, and live support workflow need review. |
+
+## Releases 2–7
+
+These are deferred behind a safe Release 1 and should be started only when a concrete MVP dependency justifies them.
+
+| Release | Status | Open work |
+| --- | --- | --- |
+| 2 — Agent platform | Partial | Immutable customer-agent revisions, owner rollback, workspace publication markers/history, and snapshot IDs on new staging calls now exist. Publication is metadata only; provider deployment, a controlled runtime release lifecycle, and version-aware evaluation are not established. General customer calls remain unavailable. |
+| 3 — Provider platform | Partial | Multiple existing adapters and provider policies exist; a complete provider-neutral capability/usage contract, safe cross-provider routing, and failover are not established. |
+| 4 — Voice orchestration and gateway | Not started as a customer gateway | Existing runtime is in the API process. Do not split/rewrite it without measured operational need; browser voice and a gateway lifecycle are unverified. |
+| 5 — Knowledge and evaluation | Partial for operator functionality; not customer-ready | Existing operator knowledge and post-call QA paths exist. Organization-owned document ingestion/retrieval, agent assignment, and customer evaluation gates remain absent. |
+| 6 — Operations and communications | Partial | Existing operational telemetry and communication integrations are operator-focused; customer organization/agent analytics and launch support workflows remain open. |
+| 7 — Developer platform | Not started | No stable versioned public REST/OpenAPI contract, SDK, CLI, or MCP authorization surface is established. |
+
+## Completed increments in this continuation
+
+- Added mounted `/outbound-call` HMAC/admin-token authentication integration coverage and mocked Telegram `/call` workflow coverage for authorization, validation, duplicate blocking, definite failures, and interrupted-attempt recovery. Corrected the shared bot summary's provider-independent `modelCatalogSummary` scope defect. Full local API and bot package suites pass; no live provider request or call was made. See [`../call-security-hardening-report.md`](../call-security-hardening-report.md).
+- Recovered legacy calls use persisted workspace/agent ownership to strip customer tool manifests. GPT execution is authorized against the stored call row; the direct Deepgram function callback uses the same fail-closed check. Customer-owned calls still have no available tools.
+- Customer authentication and staging-call IP limits now use the existing `outbound_rate_limits` SQLite counter with a keyed IP digest. This is shared among workers opening the same database file, not among deployments with separate databases.
+- Customer email verification and password recovery use expiring one-time tokens stored as hashes. Registration and login require verified email; verification and reset increment a session version to revoke prior customer sessions. Existing accounts migrated with a null verification timestamp must verify before signing in. Email delivery uses the existing queue and remains unverified outside mocked tests.
+- Added `npm run preflight:customer-auth` as an offline, non-mutating configuration check for customer session secret separation/length, HTTPS customer URL, supported email provider credentials, and exact sender-domain allowlisting. It redacts credentials and never sends email or enables registration; actual delivery, shared limiter topology, and support readiness remain manual release gates.
+- Customer-agent create/edit now appends immutable numbered revisions; an owner can roll back by creating a new revision from a prior snapshot and mark the latest revision as the workspace-published version. Publication events and snapshots are immutable; publication does not deploy provider settings or activate live calling. New staging calls and usage reservations persist the snapshot ID. Existing agents receive a baseline snapshot only, and historical calls remain unversioned.
+- Current validation after the publication increment: full API suite `npm test -- --reporter dot` reports **385 passing**; focused customer-account suite reports **19 passing**, including publication, owner authorization, tenant isolation, and legacy migration coverage; Mini App `npm run validate:prod` passes softphone tests, contract validation, lint, and TypeScript/production build (with the existing >500 kB LiveKit chunk warning). No live call, provider mutation, external message, deployment, or production migration was performed.
+
+## Next safe gates
+
+1. First configure the staging-only Codespaces secrets through the GitHub UI and identify an isolated staging deployment/secret store; do not change the production EC2 workflow. Restart the Codespace, then run only `npm run preflight:speko-staging` offline after the required secrets/settings are available. The latest historical preflight (03:38:52Z) exited 1 with 2 pass / 8 fail / 4 skip; the later 03:52:32Z process scan found the secrets/settings absent and therefore skipped another preflight. See [`../speko-staging-setup.md`](../speko-staging-setup.md). A real call still requires explicit PSTN approval, and preflight success alone is not acceptance.
+2. Verify configured customer email delivery and support operations before enabling broad registration. `npm run preflight:customer-auth` from `api/` currently exits 1: the local environment lacks a unique customer session secret, HTTPS customer URL, SendGrid credential, valid default sender, and exact verified-sender domain; registration is disabled. It made zero network requests and sent zero emails. Configure these only in the intended non-production/staging environment, then perform an explicitly approved delivery check. Existing migrated accounts must be informed that email verification is now required.
+3. Confirm provider-supported per-call usage or obtain an approved price/charge policy before adding cost attribution or plan enforcement. The installed Speko SDK currently documents workspace aggregate cost only.
+4. Before enabling customer tools, define tenant-owned knowledge sources and an explicit per-agent allowlist, then add negative cross-tenant execution tests across every runtime.
+5. Keep billing, general customer call initiation, and production deployment gated until their corresponding security, metering, and operational prerequisites are verified.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { PaypalPaymentService } = require("../services/paypalPaymentService");
+const { PaypalPaymentService } = require("../integrations/payments/paypalPaymentService");
 
 function boolFrom(value) {
   return ["1", "true", "yes", "on"].includes(String(value || "").toLowerCase());

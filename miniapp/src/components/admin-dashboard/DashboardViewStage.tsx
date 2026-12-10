@@ -36,7 +36,11 @@ type DashboardViewStageProps = {
   isDashboardDegraded: boolean;
   syncModeLabel: string;
   openIncidentCount: number;
+  hasIncidentData: boolean;
   queueBacklogTotal: number;
+  hasQueueBacklogData: boolean;
+  hasSuccessfulPoll: boolean;
+  pollFreshnessLabel: string;
   lastSuccessfulPollLabel: string;
   visibleModulesCount: number;
   sessionRole: string;
@@ -86,7 +90,11 @@ export function DashboardViewStage({
   isDashboardDegraded,
   syncModeLabel,
   openIncidentCount,
+  hasIncidentData,
   queueBacklogTotal,
+  hasQueueBacklogData,
+  hasSuccessfulPoll,
+  pollFreshnessLabel,
   lastSuccessfulPollLabel,
   visibleModulesCount,
   sessionRole,
@@ -171,9 +179,12 @@ export function DashboardViewStage({
             <DashboardOverviewMetrics
               isDashboardDegraded={isDashboardDegraded}
               syncModeLabel={syncModeLabel}
+              hasSuccessfulPoll={hasSuccessfulPoll}
+              pollFreshnessLabel={pollFreshnessLabel}
               openIncidentCount={openIncidentCount}
+              hasIncidentData={hasIncidentData}
               queueBacklogTotal={queueBacklogTotal}
-              lastSuccessfulPollLabel={lastSuccessfulPollLabel}
+              hasQueueBacklogData={hasQueueBacklogData}
             />
             <DashboardHomeBriefing
               sessionRole={sessionRole}
@@ -184,7 +195,11 @@ export function DashboardViewStage({
               emailJobs={emailJobs}
               incidentRows={incidentRows}
               openIncidentCount={openIncidentCount}
+              hasIncidentData={hasIncidentData}
               queueBacklogTotal={queueBacklogTotal}
+              hasQueueBacklogData={hasQueueBacklogData}
+              hasSuccessfulPoll={hasSuccessfulPoll}
+              pollFreshnessLabel={pollFreshnessLabel}
               lastSuccessfulPollLabel={lastSuccessfulPollLabel}
             />
             {visibleModulesCount === 0 ? (

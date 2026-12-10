@@ -1,4 +1,4 @@
 module.exports = {
-  PlivoVoiceAdapter: require('./PlivoVoiceAdapter'),
-  VonageVoiceAdapter: require('./VonageVoiceAdapter'),
+  PlivoVoiceAdapter: require('../providers/telephony/PlivoVoiceAdapter'),
+  VonageVoiceAdapter: require('../providers/telephony/VonageVoiceAdapter'),
 };

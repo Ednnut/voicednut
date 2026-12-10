@@ -1569,6 +1569,25 @@
   gap: var(--app-space-2);
 }
 
+.va-home-focus-heading {
+  display: grid;
+  gap: 3px;
+  padding: 2px 2px 0;
+}
+
+.va-home-focus-heading h2 {
+  margin: 0;
+  font-size: 1rem;
+  letter-spacing: 0.01em;
+}
+
+.va-home-focus-heading p {
+  margin: 0;
+  color: var(--tg-theme-hint-color, var(--va-muted));
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .va-home-focus-card {
   --va-card-accent: rgba(96, 149, 241, 0.72);
   position: relative;
@@ -1703,6 +1722,16 @@
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+@media (max-width: 900px) {
+  .va-home-focus-rail {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .va-home-focus-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
 }
 
 .va-home-panel {

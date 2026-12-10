@@ -40,6 +40,7 @@ const {
   finishActionMetric,
 } = require("./utils/actions");
 const { normalizeReply, logCommandError } = require("./utils/ui");
+const { formatSpekoMetricsMessage, formatSpekoUsageMessage } = require("./utils/spekoUsage");
 const {
   getAccessProfile,
   getCapabilityForCommand,
@@ -417,6 +418,9 @@ const {
   handleProviderSwitch,
   renderProviderMenu,
   renderProviderConfirm,
+  showSpekoToolReadiness,
+  showSpekoInboundAssignment,
+  spekoSupportReferenceFlow,
 } = require("./commands/provider");
 const {
   addUserFlow,
@@ -471,6 +475,7 @@ bot.use(wrapConversation(calllogRecentFlow, "calllog-recent-conversation"));
 bot.use(wrapConversation(calllogSearchFlow, "calllog-search-conversation"));
 bot.use(wrapConversation(calllogDetailsFlow, "calllog-details-conversation"));
 bot.use(wrapConversation(calllogEventsFlow, "calllog-events-conversation"));
+bot.use(wrapConversation(spekoSupportReferenceFlow, "speko-support-reference-conversation"));
 bot.use(wrapConversation(scriptsFlow, "scripts-conversation"));
 bot.use(wrapConversation(personaFlow, "persona-conversation"));
 bot.use(wrapConversation(callerFlagAllowFlow, "callerflag-allow-conversation"));
@@ -807,6 +812,84 @@ bot.on("callback_query:data", async (ctx) => {
       return;
     }
 
+    if (action.startsWith("DLQ_RECONCILE:")) {
+      const dlqId = action.slice("DLQ_RECONCILE:".length);
+      if (!/^\d{1,10}$/.test(dlqId) || Number(dlqId) < 1) {
+        await ctx.reply("❌ That dead-letter item is invalid.");
+        finishMetric("invalid");
+        return;
+      }
+      try {
+        const headers = { "x-admin-token": config.admin?.apiToken };
+        const response = await httpClient.post(
+          ctx,
+          `${config.apiUrl}/admin/call-jobs/dlq/${Number(dlqId)}/reconcile/speko`,
+          {},
+          { timeout: 20000, headers },
+        );
+        const result = response?.data || {};
+        const message = result.outcome === "provider_operation_found"
+          ? `🔎 Speko session found for DLQ #${Number(dlqId)}.\nSession: ${String(result.session_id || "unknown")}\nProvider status: ${String(result.provider_status || "unknown")}\nThe job remains held for operator review. Do not replay it.`
+          : `🔎 Speko lookup did not find a matching session for DLQ #${Number(dlqId)}. The outcome remains uncertain. Do not retry or replay the call.`;
+        await ctx.reply(message);
+        finishMetric("ok", { route: "speko_dlq_reconcile", outcome: result.outcome || "unknown" });
+      } catch (error) {
+        await ctx.reply(httpClient.getUserMessage(error, "Speko reconciliation is unavailable; the call outcome remains uncertain."));
+        finishMetric("error", { route: "speko_dlq_reconcile" });
+      }
+      return;
+    }
+
+    if (action === "SPEKO_USAGE") {
+      try {
+        const response = await httpClient.get(
+          ctx,
+          `${config.apiUrl}/admin/speko/usage`,
+          {
+            timeout: 15000,
+            headers: { "x-admin-token": config.admin?.apiToken },
+          },
+        );
+        await ctx.reply(formatSpekoUsageMessage(response?.data || {}));
+        finishMetric("ok", { route: "speko_usage" });
+      } catch (error) {
+        await ctx.reply(httpClient.getUserMessage(error, "Speko usage is unavailable right now."));
+        finishMetric("error", { route: "speko_usage" });
+      }
+      return;
+    }
+
+    if (action === "SPEKO_TOOL_READINESS") {
+      await showSpekoToolReadiness(ctx);
+      finishMetric("ok", { route: "speko_tool_readiness" });
+      return;
+    }
+
+    if (action === "SPEKO_INBOUND_EVIDENCE") {
+      await showSpekoInboundAssignment(ctx);
+      finishMetric("ok", { route: "speko_inbound_assignment" });
+      return;
+    }
+
+    if (action === "SPEKO_METRICS") {
+      try {
+        const response = await httpClient.get(
+          ctx,
+          `${config.apiUrl}/admin/speko/metrics?hours=24`,
+          {
+            timeout: 10000,
+            headers: { "x-admin-token": config.admin?.apiToken },
+          },
+        );
+        await ctx.reply(formatSpekoMetricsMessage(response?.data || {}));
+        finishMetric("ok", { route: "speko_metrics" });
+      } catch (error) {
+        await ctx.reply(httpClient.getUserMessage(error, "Speko activity is unavailable right now."));
+        finishMetric("error", { route: "speko_metrics" });
+      }
+      return;
+    }
+
     if (action.startsWith("PROVIDER_SET:")) {
       const [, provider] = action.split(":");
       await cancelActiveFlow(ctx, `callback:${action}`);
@@ -951,6 +1034,7 @@ bot.on("callback_query:data", async (ctx) => {
       CALLLOG_SEARCH: "calllog-search-conversation",
       CALLLOG_DETAILS: "calllog-details-conversation",
       CALLLOG_EVENTS: "calllog-events-conversation",
+      SPEKO_SUPPORT_LOOKUP: "speko-support-reference-conversation",
       SCRIPTS: "scripts-conversation",
       PERSONA: "persona-conversation",
       CALLER_FLAGS_ALLOW: "callerflag-allow-conversation",

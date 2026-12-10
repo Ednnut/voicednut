@@ -105,7 +105,27 @@ function extractRequestId(error) {
   );
 }
 
+function getRequestId(error) {
+  const value = extractRequestId(error);
+  if (!value) return null;
+  const requestId = String(value).trim().replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 80);
+  return requestId || null;
+}
+
 function mapErrorToUserMessage(error) {
+  const apiCode = String(error?.response?.data?.code || error?.response?.data?.error || '');
+  if (['outbound_call_outcome_unknown', 'speko_outcome_unknown', 'outbound_persistence_failed'].includes(apiCode)) {
+    return 'The call may have been placed, but confirmation is uncertain. Do not retry or create another call until an administrator reconciles the outcome.';
+  }
+  if (apiCode === 'idempotency_conflict') {
+    return 'This call key is already bound to a different request. Check call history before creating a new call.';
+  }
+  if (apiCode === 'idempotency_failed') {
+    return 'This call key has a recorded failure. No new call was submitted. Review call history, then use a new key only for an explicit new attempt.';
+  }
+  if (apiCode === 'idempotency_in_progress') {
+    return 'This call request is still processing. Wait and check call history before creating another call.';
+  }
   const status = error?.response?.status;
   if (status === 401 || status === 403) {
     return 'Not authorized. Check the ADMIN token / API secret.';
@@ -135,7 +155,7 @@ function enrichError(error, context = {}) {
   if (!error || typeof error !== 'object') {
     return error;
   }
-  const requestId = extractRequestId(error);
+  const requestId = getRequestId(error);
   const status = error?.response?.status;
   const method = context.method || error?.config?.method?.toUpperCase() || 'GET';
   const url = sanitizeUrl(context.url || error?.config?.url || '');
@@ -157,23 +177,30 @@ function logError(error, context = {}) {
 
 function getUserMessage(error, fallback = 'API request failed.') {
   if (!error) return fallback;
-  return error.userMessage || mapErrorToUserMessage(error) || fallback;
+  const message = error.userMessage || mapErrorToUserMessage(error) || fallback;
+  const requestId = getRequestId(error);
+  return requestId ? `${message}\nSupport reference: ${requestId}` : message;
+}
+
+function getRetryOptions(method, retry) {
+  return retry === undefined && method === 'post' ? { retries: 0 } : retry;
 }
 
 async function request(method, ctx, url, data, options = {}) {
   const normalized = normalizeOptions(options, url);
   const { retry, ...axiosOptions } = normalized;
+  const retryOptions = getRetryOptions(method, retry);
   try {
     if (method === 'get') {
-      return await withRetry(() => axios.get(url, axiosOptions), retry);
+      return await withRetry(() => axios.get(url, axiosOptions), retryOptions);
     }
     if (method === 'delete') {
-      return await withRetry(() => axios.delete(url, axiosOptions), retry);
+      return await withRetry(() => axios.delete(url, axiosOptions), retryOptions);
     }
     if (method === 'put') {
-      return await withRetry(() => axios.put(url, data, axiosOptions), retry);
+      return await withRetry(() => axios.put(url, data, axiosOptions), retryOptions);
     }
-    return await withRetry(() => axios.post(url, data, axiosOptions), retry);
+    return await withRetry(() => axios.post(url, data, axiosOptions), retryOptions);
   } catch (error) {
     logError(error, { method: method.toUpperCase(), url });
     const enriched = enrichError(error, { method: method.toUpperCase(), url });
@@ -203,6 +230,8 @@ async function del(ctx, url, options = {}) {
 module.exports = {
   withRetry,
   getUserMessage,
+  getRequestId,
+  getRetryOptions,
   mapErrorToUserMessage,
   sanitizeUrl,
   get,

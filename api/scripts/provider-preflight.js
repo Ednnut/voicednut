@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 const fetch = require("node-fetch");
-const { formatPreflightReport } = require("../adapters/providerPreflight");
+const { formatPreflightReport } = require("../providers/providerPreflight");
 
 function parseArgs(argv = []) {
   const result = {};

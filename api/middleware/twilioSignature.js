@@ -1,8 +1,10 @@
 const twilio = require('twilio');
 const config = require('../config');
+const { buildPublicHttpUrl } = require('../utils/publicUrls');
 
 function resolveHostFallback(req) {
   return config.server?.hostname
+    || config.server?.publicHttpBaseUrl
     || req?.headers?.['x-forwarded-host']
     || req?.headers?.host
     || '';
@@ -13,7 +15,7 @@ function getTwilioWebhookUrl(req, resolveHost = resolveHostFallback) {
   if (!host) {
     return null;
   }
-  return `https://${host}${req.originalUrl}`;
+  return buildPublicHttpUrl(req.originalUrl || req.url || req.path || '/', { host });
 }
 
 function validateTwilioRequest(req, options = {}) {
@@ -51,6 +53,7 @@ function requireValidTwilioSignature(req, res, label = '', options = {}) {
 }
 
 module.exports = {
+  getTwilioWebhookUrl,
   validateTwilioRequest,
   warnOnInvalidTwilioSignature,
   requireValidTwilioSignature

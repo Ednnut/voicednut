@@ -1,7 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
-const { resolvePaymentExecutionMode } = require('../adapters/providerFlowPolicy');
+const { resolvePaymentExecutionMode } = require('../providers/providerFlowPolicy');
+const { buildPublicHttpUrl } = require('../utils/publicUrls');
 
 const DIGIT_WORD_MAP = {
   zero: '0',
@@ -253,9 +254,9 @@ const PAYMENT_PROVIDER_ADAPTERS = Object.freeze({
   twilio: {
     id: 'twilio',
     label: 'Twilio Pay',
-    buildStartUrl: (host, callSid, paymentId) => `https://${host}/webhook/twilio-pay/start?callSid=${encodeURIComponent(callSid)}&paymentId=${encodeURIComponent(paymentId)}`,
-    buildCompleteUrl: (host, callSid, paymentId) => `https://${host}/webhook/twilio-pay/complete?callSid=${encodeURIComponent(callSid)}&paymentId=${encodeURIComponent(paymentId)}`,
-    buildStatusUrl: (host, callSid, paymentId) => `https://${host}/webhook/twilio-pay/status?callSid=${encodeURIComponent(callSid)}&paymentId=${encodeURIComponent(paymentId)}`
+    buildStartUrl: (host, callSid, paymentId, config) => `${buildPublicHttpUrl('/webhook/twilio-pay/start', { host, config })}?callSid=${encodeURIComponent(callSid)}&paymentId=${encodeURIComponent(paymentId)}`,
+    buildCompleteUrl: (host, callSid, paymentId, config) => `${buildPublicHttpUrl('/webhook/twilio-pay/complete', { host, config })}?callSid=${encodeURIComponent(callSid)}&paymentId=${encodeURIComponent(paymentId)}`,
+    buildStatusUrl: (host, callSid, paymentId, config) => `${buildPublicHttpUrl('/webhook/twilio-pay/status', { host, config })}?callSid=${encodeURIComponent(callSid)}&paymentId=${encodeURIComponent(paymentId)}`
   }
 });
 const GROUP_MIN_SCORE = 2;
@@ -2416,10 +2417,10 @@ function createDigitCollectionService(options = {}) {
   };
 
   const buildSecureCaptureLink = (callSid, tokenRef = '') => {
-    const host = config?.server?.hostname;
+    const host = config?.server?.hostname || config?.server?.publicHttpBaseUrl;
     if (!host || !tokenRef) return '';
     const encodedRef = encodeURIComponent(tokenRef);
-    return `https://${host}/capture/secure?callSid=${encodeURIComponent(callSid)}&token=${encodedRef}`;
+    return `${buildPublicHttpUrl('/capture/secure', { host, config })}?callSid=${encodeURIComponent(callSid)}&token=${encodedRef}`;
   };
 
   const buildSmsPrompt = (expectation, correlationId = '', secureLink = '') => {
@@ -4240,7 +4241,7 @@ function createDigitCollectionService(options = {}) {
     if (Number.isFinite(Number(expectation?.gather_prompt_seq))) {
       queryParams.set('promptSeq', String(expectation.gather_prompt_seq));
     }
-    const actionUrl = `https://${host}/webhook/twilio-gather?${queryParams.toString()}`;
+    const actionUrl = `${buildPublicHttpUrl('/webhook/twilio-gather', { host, config })}?${queryParams.toString()}`;
     const gatherOptions = {
       input: 'dtmf',
       numDigits: max,
@@ -4869,7 +4870,7 @@ function createDigitCollectionService(options = {}) {
       });
     }
     if (host) {
-      response.redirect({ method: 'POST' }, `https://${host}/incoming?resume=1`);
+      response.redirect({ method: 'POST' }, `${buildPublicHttpUrl('/incoming', { host, config })}?resume=1`);
     } else {
       response.hangup();
     }
@@ -4903,7 +4904,7 @@ function createDigitCollectionService(options = {}) {
       }
     }
     if (host) {
-      response.redirect({ method: 'POST' }, `https://${host}/incoming?resume=1`);
+      response.redirect({ method: 'POST' }, `${buildPublicHttpUrl('/incoming', { host, config })}?resume=1`);
     } else {
       response.hangup();
     }
@@ -5359,7 +5360,7 @@ function createDigitCollectionService(options = {}) {
       };
     }
 
-    const host = config?.server?.hostname;
+    const host = config?.server?.hostname || config?.server?.publicHttpBaseUrl;
     if (!host) {
       return {
         error: 'missing_server_hostname',
@@ -5374,7 +5375,7 @@ function createDigitCollectionService(options = {}) {
         message: 'Twilio credentials are not configured.'
       };
     }
-    const startUrl = paymentAdapter.buildStartUrl(host, callSid, session.payment_id);
+    const startUrl = paymentAdapter.buildStartUrl(host, callSid, session.payment_id, config);
     const client = twilioClient(accountSid, authToken);
     try {
       await client.calls(callSid).update({ url: startUrl, method: 'POST' });
@@ -5546,8 +5547,8 @@ function createDigitCollectionService(options = {}) {
     }
 
     const resolvedPaymentId = String(session.payment_id || options.paymentId || '').trim();
-    const actionUrl = paymentAdapter.buildCompleteUrl(host, callSid, resolvedPaymentId);
-    const statusUrl = paymentAdapter.buildStatusUrl(host, callSid, resolvedPaymentId);
+    const actionUrl = paymentAdapter.buildCompleteUrl(host, callSid, resolvedPaymentId, config);
+    const statusUrl = paymentAdapter.buildStatusUrl(host, callSid, resolvedPaymentId, config);
 
     const response = new VoiceResponse();
     const startMessage = String(session.start_message || '').trim();

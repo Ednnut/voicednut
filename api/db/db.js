@@ -1,4 +1,5 @@
 const sqlite3 = require('sqlite3').verbose();
+const { randomUUID } = require('crypto');
 const path = require('path');
 const {
     buildObjectiveTagsForFlow,
@@ -188,6 +189,8 @@ class EnhancedDatabase {
                 console.log('Connected to enhanced SQLite database');
                 this.applyConnectionPragmas()
                     .then(() => this.createEnhancedTables())
+                    .then(() => this.ensureCallJobDlqResolvedStatus())
+                    .then(() => this.ensureSpekoAuditColumns())
                     .then(() => this.initializeSMSTables())
                     .then(() => this.initializeEmailTables())
                     .then(() => this.initializePostCallAutomationTables())
@@ -205,6 +208,132 @@ class EnhancedDatabase {
 
     async createEnhancedTables() {
         const tables = [
+            // Customer identities and tenant ownership. Legacy/operator records remain unassigned.
+            `CREATE TABLE IF NOT EXISTS customer_users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+                email_verified_at DATETIME,
+                session_version INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_auth_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                purpose TEXT NOT NULL CHECK(purpose IN ('email_verification', 'password_reset')),
+                expires_at INTEGER NOT NULL,
+                consumed_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(user_id) REFERENCES customer_users(id) ON DELETE CASCADE
+            )`,
+            `CREATE TABLE IF NOT EXISTS organizations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+                owner_user_id TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(owner_user_id) REFERENCES customer_users(id)
+            )`,
+            `CREATE TABLE IF NOT EXISTS organization_memberships (
+                organization_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('owner', 'member')),
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(organization_id, user_id),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES customer_users(id) ON DELETE CASCADE
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_session_revocations (
+                jti TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL,
+                revoked_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_agents (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                system_prompt TEXT NOT NULL,
+                first_message TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'active', 'archived')),
+                published_version_id TEXT,
+                published_at DATETIME,
+                published_by TEXT,
+                created_by TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id)
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_versions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                version_number INTEGER NOT NULL CHECK(version_number > 0),
+                name TEXT NOT NULL,
+                description TEXT,
+                system_prompt TEXT NOT NULL,
+                first_message TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                rollback_of_version_id TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(agent_id, version_number),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_versions_no_update
+                BEFORE UPDATE ON customer_agent_versions
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_versions_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_versions_no_delete
+                BEFORE DELETE ON customer_agent_versions
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_versions_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_publications (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                version_id TEXT NOT NULL,
+                published_by TEXT NOT NULL,
+                published_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(agent_id, version_id),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(version_id) REFERENCES customer_agent_versions(id) ON DELETE RESTRICT,
+                FOREIGN KEY(published_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_publications_no_update
+                BEFORE UPDATE ON customer_agent_publications
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_publications_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_publications_no_delete
+                BEFORE DELETE ON customer_agent_publications
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_publications_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS customer_call_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                organization_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                customer_agent_id TEXT NOT NULL,
+                customer_agent_version_id TEXT,
+                idempotency_key_hash TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                call_sid TEXT NOT NULL UNIQUE,
+                provider TEXT NOT NULL DEFAULT 'speko',
+                status TEXT NOT NULL DEFAULT 'reserved'
+                    CHECK(status IN ('reserved', 'submitted', 'uncertain', 'failed', 'completed')),
+                duration_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(organization_id, idempotency_key_hash),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES customer_users(id),
+                FOREIGN KEY(customer_agent_id) REFERENCES customer_agents(id)
+            )`,
+
             // Enhanced calls table with comprehensive tracking
             `CREATE TABLE IF NOT EXISTS calls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -324,6 +453,8 @@ class EnhancedDatabase {
                 version INTEGER DEFAULT 1,
                 business_id TEXT,
                 voice_model TEXT,
+                speko_agent_id TEXT,
+                speko_agent_version INTEGER,
                 objective_tags TEXT,
                 supports_payment INTEGER,
                 supports_digit_capture INTEGER,
@@ -381,6 +512,10 @@ class EnhancedDatabase {
                 sent_at DATETIME,
                 delivery_time_ms INTEGER,
                 telegram_message_id INTEGER,
+                dedupe_key TEXT,
+                lock_token TEXT,
+                locked_at DATETIME,
+                locked_until DATETIME,
                 priority TEXT DEFAULT 'normal' CHECK(priority IN ('low', 'normal', 'high', 'urgent')),
                 FOREIGN KEY(call_sid) REFERENCES calls(call_sid)
             )`,
@@ -450,12 +585,13 @@ class EnhancedDatabase {
                 attempts INTEGER DEFAULT 0,
                 last_error TEXT,
                 dead_letter_reason TEXT,
-                status TEXT DEFAULT 'open' CHECK(status IN ('open', 'replayed')),
+                status TEXT DEFAULT 'open' CHECK(status IN ('open', 'replayed', 'resolved')),
                 replay_count INTEGER DEFAULT 0,
                 last_replay_job_id INTEGER,
                 replayed_at DATETIME,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                resolved_at DATETIME
             )`,
 
             // Operational review cases for non-transfer escalations
@@ -652,6 +788,120 @@ class EnhancedDatabase {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
 
+            `CREATE TABLE IF NOT EXISTS speko_webhook_inbox (
+                event_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                session_id TEXT,
+                request_id TEXT,
+                sequence_number INTEGER,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                lease_until DATETIME,
+                last_error_code TEXT,
+                received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processed_at DATETIME,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_pending
+                ON speko_webhook_inbox(status, next_attempt_at, received_at)`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_session_sequence
+                ON speko_webhook_inbox(session_id, sequence_number)`,
+
+            `CREATE TABLE IF NOT EXISTS speko_call_sequences (
+                call_sid TEXT PRIMARY KEY,
+                sequence_number INTEGER NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS speko_call_sequence_claims (
+                call_sid TEXT PRIMARY KEY,
+                sequence_number INTEGER NOT NULL,
+                event_key TEXT NOT NULL,
+                lease_until DATETIME NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS speko_reconciliation_leases (
+                call_sid TEXT PRIMARY KEY,
+                lease_until DATETIME NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS speko_human_calls (
+                call_id TEXT PRIMARY KEY,
+                direction TEXT,
+                status TEXT,
+                broker_id TEXT,
+                answered_at TEXT,
+                ended_at TEXT,
+                end_reason TEXT,
+                latest_event_at TEXT,
+                latest_event_id TEXT,
+                created_at TEXT,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS speko_human_call_legs (
+                control_id TEXT PRIMARY KEY,
+                call_id TEXT NOT NULL,
+                kind TEXT,
+                direction TEXT,
+                status TEXT,
+                broker_id TEXT,
+                muted INTEGER,
+                on_hold INTEGER,
+                answered_at TEXT,
+                ended_at TEXT,
+                end_reason TEXT,
+                latest_event_at TEXT,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE INDEX IF NOT EXISTS idx_speko_human_legs_call_id
+                ON speko_human_call_legs(call_id)`,
+
+            `CREATE TABLE IF NOT EXISTS speko_human_broker_owners (
+                broker_id TEXT PRIMARY KEY,
+                telegram_user_id TEXT NOT NULL UNIQUE,
+                assigned_by TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS speko_human_call_events (
+                event_id TEXT PRIMARY KEY,
+                call_id TEXT NOT NULL,
+                control_id TEXT,
+                event_type TEXT NOT NULL,
+                occurred_at TEXT,
+                source TEXT NOT NULL,
+                safe_details TEXT,
+                received_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE INDEX IF NOT EXISTS idx_speko_human_events_call_id
+                ON speko_human_call_events(call_id, occurred_at)`,
+
+            `CREATE TABLE IF NOT EXISTS speko_human_call_control_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation TEXT NOT NULL,
+                call_id TEXT,
+                control_id TEXT,
+                scope_id TEXT,
+                status TEXT NOT NULL CHECK(status IN ('started','succeeded','failed')),
+                error_code TEXT,
+                actor_hint TEXT,
+                actor_source TEXT NOT NULL DEFAULT 'shared_admin_token',
+                request_id TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                completed_at DATETIME
+            )`,
+
+            `CREATE INDEX IF NOT EXISTS idx_speko_human_control_audit_created
+                ON speko_human_call_control_audit(created_at)`,
+
             // Outbound call idempotency guard (provider-agnostic)
             `CREATE TABLE IF NOT EXISTS outbound_call_idempotency (
                 idempotency_key TEXT PRIMARY KEY,
@@ -663,6 +913,12 @@ class EnhancedDatabase {
                 error_message TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS outbound_call_attempt_leases (
+                idempotency_key TEXT PRIMARY KEY,
+                lease_until DATETIME NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
 
             // Durable idempotency lock/result store for call-script mutations
@@ -736,7 +992,14 @@ class EnhancedDatabase {
             });
         }
 
-        await this.ensureCallColumns(['digit_summary', 'digit_count', 'last_otp', 'last_otp_masked', 'direction']);
+        await this.ensureCustomerUserColumns();
+
+        await this.ensureCallColumns([
+            'digit_summary', 'digit_count', 'last_otp', 'last_otp_masked', 'direction',
+            'organization_id', 'customer_agent_id', 'customer_agent_version_id',
+        ]);
+        await this.ensureCustomerAgentVersionColumns();
+        await this.ensureCustomerAgentPublishColumns();
         await this.ensureTemplateColumns([
             'version',
             'objective_tags',
@@ -744,6 +1007,8 @@ class EnhancedDatabase {
             'supports_digit_capture',
             'requires_otp',
             'default_profile',
+            'speko_agent_id',
+            'speko_agent_version',
             'expected_length',
             'allow_terminator',
             'terminator_char',
@@ -765,7 +1030,14 @@ class EnhancedDatabase {
             'live_at',
             'live_by'
         ]);
-        await this.ensureNotificationColumns(['last_attempt_at', 'next_attempt_at']);
+        await this.ensureNotificationColumns([
+            'last_attempt_at',
+            'next_attempt_at',
+            'dedupe_key',
+            'lock_token',
+            'locked_at',
+            'locked_until',
+        ]);
         await this.ensureCallQualityReportColumns(['profile']);
 
         // Create comprehensive indexes for optimal performance
@@ -778,6 +1050,14 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_calls_twilio_status ON calls(twilio_status)',
             'CREATE INDEX IF NOT EXISTS idx_calls_direction ON calls(direction)',
             'CREATE INDEX IF NOT EXISTS idx_calls_phone_number ON calls(phone_number)',
+            'CREATE INDEX IF NOT EXISTS idx_calls_organization_created ON calls(organization_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_call_usage_org_created ON customer_call_usage(organization_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agents_organization ON customer_agents(organization_id, status, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agent_versions_org_agent ON customer_agent_versions(organization_id, agent_id, version_number DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agent_publications_org_agent ON customer_agent_publications(organization_id, agent_id, published_at DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_organization_memberships_user ON organization_memberships(user_id, status)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_session_revocations_expiry ON customer_session_revocations(expires_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_auth_tokens_user_purpose ON customer_auth_tokens(user_id, purpose, expires_at)',
             
             // Transcript indexes for both table names
             'CREATE INDEX IF NOT EXISTS idx_transcripts_call_sid ON call_transcripts(call_sid)',
@@ -811,6 +1091,9 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_notifications_chat_id ON webhook_notifications(telegram_chat_id)',
             'CREATE INDEX IF NOT EXISTS idx_notifications_priority ON webhook_notifications(priority)',
             'CREATE INDEX IF NOT EXISTS idx_notifications_next_attempt ON webhook_notifications(next_attempt_at)',
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe_key ON webhook_notifications(dedupe_key) WHERE dedupe_key IS NOT NULL',
+            'CREATE INDEX IF NOT EXISTS idx_notifications_locked_until ON webhook_notifications(locked_until)',
+            'CREATE INDEX IF NOT EXISTS idx_notifications_error_message ON webhook_notifications(error_message)',
             
             // Metrics indexes
             'CREATE INDEX IF NOT EXISTS idx_metrics_date ON notification_metrics(date)',
@@ -888,6 +1171,63 @@ class EnhancedDatabase {
         console.log('✅ Enhanced database tables and indexes created successfully');
     }
 
+    async ensureSpekoAuditColumns() {
+        const columns = await new Promise((resolve, reject) => this.db.all(
+            'PRAGMA table_info(speko_human_call_control_audit)',
+            (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+        if (columns.some((row) => row.name === 'scope_id')) return;
+        await new Promise((resolve, reject) => this.db.run(
+            'ALTER TABLE speko_human_call_control_audit ADD COLUMN scope_id TEXT',
+            (err) => err ? reject(err) : resolve(),
+        ));
+    }
+
+    async ensureCallJobDlqResolvedStatus() {
+        const row = await new Promise((resolve, reject) => this.db.get(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'call_job_dlq'",
+            (err, result) => err ? reject(err) : resolve(result || null),
+        ));
+        if (!row?.sql || /'resolved'/.test(row.sql)) return;
+        const run = (sql) => new Promise((resolve, reject) => this.db.run(sql, (err) => err ? reject(err) : resolve()));
+        let started = false;
+        try {
+            await run('BEGIN IMMEDIATE');
+            started = true;
+            await run('ALTER TABLE call_job_dlq RENAME TO call_job_dlq_legacy');
+            await run(`CREATE TABLE call_job_dlq (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL UNIQUE,
+                job_type TEXT NOT NULL,
+                payload TEXT,
+                attempts INTEGER DEFAULT 0,
+                last_error TEXT,
+                dead_letter_reason TEXT,
+                status TEXT DEFAULT 'open' CHECK(status IN ('open', 'replayed', 'resolved')),
+                replay_count INTEGER DEFAULT 0,
+                last_replay_job_id INTEGER,
+                replayed_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                resolved_at DATETIME
+            )`);
+            await run(`INSERT INTO call_job_dlq (
+                id, job_id, job_type, payload, attempts, last_error, dead_letter_reason,
+                status, replay_count, last_replay_job_id, replayed_at, created_at, updated_at
+            ) SELECT id, job_id, job_type, payload, attempts, last_error, dead_letter_reason,
+                     status, replay_count, last_replay_job_id, replayed_at, created_at, updated_at
+              FROM call_job_dlq_legacy`);
+            await run('DROP TABLE call_job_dlq_legacy');
+            await run('CREATE INDEX IF NOT EXISTS idx_call_job_dlq_status ON call_job_dlq(status)');
+            await run('CREATE INDEX IF NOT EXISTS idx_call_job_dlq_created_at ON call_job_dlq(created_at)');
+            await run('COMMIT');
+            started = false;
+        } catch (error) {
+            if (started) await run('ROLLBACK').catch(() => {});
+            throw error;
+        }
+    }
+
     async ensureCallColumns(columns = []) {
         if (!columns.length) return;
         const existing = await new Promise((resolve, reject) => {
@@ -929,7 +1269,89 @@ class EnhancedDatabase {
                 await addColumn('last_otp_masked', 'TEXT');
             } else if (column === 'direction') {
                 await addColumn('direction', 'TEXT');
+            } else if (column === 'organization_id') {
+                await addColumn('organization_id', 'TEXT');
+            } else if (column === 'customer_agent_id') {
+                await addColumn('customer_agent_id', 'TEXT');
+            } else if (column === 'customer_agent_version_id') {
+                await addColumn('customer_agent_version_id', 'TEXT');
             }
+        }
+    }
+
+    async ensureCustomerAgentVersionColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(customer_call_usage)', (error, rows) => {
+                if (error) reject(error);
+                else resolve(rows || []);
+            });
+        });
+        if (!existing.some((column) => column.name === 'customer_agent_version_id')) {
+            await new Promise((resolve, reject) => {
+                this.db.run('ALTER TABLE customer_call_usage ADD COLUMN customer_agent_version_id TEXT', (error) => error ? reject(error) : resolve());
+            });
+        }
+
+        // Existing mutable agents get a truthful baseline snapshot only. Historical edits and
+        // historical calls are not reconstructed; the latter remain unversioned (NULL).
+        await new Promise((resolve, reject) => {
+            this.db.run(`
+                INSERT OR IGNORE INTO customer_agent_versions (
+                    id, organization_id, agent_id, version_number, name, description,
+                    system_prompt, first_message, created_by, created_at
+                )
+                SELECT lower(hex(randomblob(16))), a.organization_id, a.id, 1,
+                    a.name, a.description, a.system_prompt, a.first_message, a.created_by,
+                    COALESCE(a.updated_at, a.created_at, CURRENT_TIMESTAMP)
+                FROM customer_agents a
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM customer_agent_versions v WHERE v.agent_id = a.id
+                )
+            `, (error) => error ? reject(error) : resolve());
+        });
+    }
+
+    async ensureCustomerAgentPublishColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(customer_agents)', (error, rows) => {
+                if (error) reject(error);
+                else resolve(rows || []);
+            });
+        });
+        const names = new Set(existing.map((column) => column.name));
+        const additions = [
+            ['published_version_id', 'TEXT'],
+            ['published_at', 'DATETIME'],
+            ['published_by', 'TEXT'],
+        ];
+        for (const [name, type] of additions) {
+            if (names.has(name)) continue;
+            await new Promise((resolve, reject) => {
+                this.db.run(`ALTER TABLE customer_agents ADD COLUMN ${name} ${type}`, (error) => error ? reject(error) : resolve());
+            });
+        }
+    }
+
+    async ensureCustomerUserColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(customer_users)', (error, rows) => {
+                if (error) reject(error);
+                else resolve(rows || []);
+            });
+        });
+        const names = new Set(existing.map((row) => row.name));
+        const additions = [
+            ['email_verified_at', 'DATETIME'],
+            ['session_version', 'INTEGER NOT NULL DEFAULT 0'],
+        ];
+        for (const [name, definition] of additions) {
+            if (names.has(name)) continue;
+            await new Promise((resolve, reject) => {
+                this.db.run(`ALTER TABLE customer_users ADD COLUMN ${name} ${definition}`, (error) => {
+                    if (error && !String(error.message || '').includes('duplicate')) reject(error);
+                    else resolve();
+                });
+            });
         }
     }
 
@@ -956,6 +1378,10 @@ class EnhancedDatabase {
                 await addColumn('version', 'INTEGER DEFAULT 1');
             } else if (column === 'objective_tags') {
                 await addColumn('objective_tags', 'TEXT');
+            } else if (column === 'speko_agent_id') {
+                await addColumn('speko_agent_id', 'TEXT');
+            } else if (column === 'speko_agent_version') {
+                await addColumn('speko_agent_version', 'INTEGER');
             } else if (column === 'supports_payment') {
                 await addColumn('supports_payment', 'INTEGER');
             } else if (column === 'supports_digit_capture') {
@@ -1018,16 +1444,21 @@ class EnhancedDatabase {
             user_chat_id, 
             business_context = null,
             generated_functions = null,
-            direction = null
+            direction = null,
+            status = 'initiated',
+            organization_id = null,
+            customer_agent_id = null,
+            customer_agent_version_id = null,
         } = callData;
         
         return new Promise((resolve, reject) => {
             const stmt = this.db.prepare(`
                 INSERT INTO calls (
                     call_sid, phone_number, prompt, first_message, 
-                    user_chat_id, status, business_context, generated_functions, direction
+                    user_chat_id, status, business_context, generated_functions, direction,
+                    organization_id, customer_agent_id, customer_agent_version_id
                 )
-                VALUES (?, ?, ?, ?, ?, 'initiated', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
             
             stmt.run([
@@ -1036,9 +1467,13 @@ class EnhancedDatabase {
                 prompt, 
                 first_message, 
                 user_chat_id, 
+                status,
                 business_context,
                 generated_functions,
-                direction
+                direction,
+                organization_id,
+                customer_agent_id,
+                customer_agent_version_id,
             ], function(err) {
                 if (err) {
                     reject(err);
@@ -1047,6 +1482,131 @@ class EnhancedDatabase {
                 }
             });
             stmt.finalize();
+        });
+    }
+
+    async reserveCustomerCallUsage(payload = {}) {
+        const organizationId = String(payload.organization_id || '').trim();
+        const userId = String(payload.user_id || '').trim();
+        const customerAgentId = String(payload.customer_agent_id || '').trim();
+        const customerAgentVersionId = String(payload.customer_agent_version_id || '').trim() || null;
+        const idempotencyKeyHash = String(payload.idempotency_key_hash || '').trim();
+        const requestHash = String(payload.request_hash || '').trim();
+        const callSid = String(payload.call_sid || '').trim();
+        const dailyLimit = Number(payload.daily_limit);
+        if (
+            !organizationId || !userId || !customerAgentId ||
+            !/^[a-f0-9]{64}$/i.test(idempotencyKeyHash) ||
+            !/^[a-f0-9]{64}$/i.test(requestHash) ||
+            !/^speko_[a-f0-9]{32}$/i.test(callSid) ||
+            !Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 20
+        ) {
+            throw new Error('customer_call_usage_reservation_invalid');
+        }
+
+        const database = this;
+        return new Promise((resolve, reject) => {
+            const sql = `
+                INSERT OR IGNORE INTO customer_call_usage (
+                    organization_id, user_id, customer_agent_id,
+                    customer_agent_version_id, idempotency_key_hash, request_hash, call_sid, provider, status
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, 'speko', 'reserved'
+                WHERE (
+                    SELECT COUNT(*) FROM customer_call_usage
+                    WHERE organization_id = ?
+                      AND created_at >= datetime('now', 'start of day')
+                ) < ?
+            `;
+            this.db.run(sql, [
+                organizationId,
+                userId,
+                customerAgentId,
+                customerAgentVersionId,
+                idempotencyKeyHash,
+                requestHash,
+                callSid,
+                organizationId,
+                dailyLimit,
+            ], function onReservation(insertError) {
+                if (insertError) return reject(insertError);
+                const reserved = (this.changes || 0) > 0;
+                database.db.get(`
+                    SELECT * FROM customer_call_usage
+                    WHERE organization_id = ? AND idempotency_key_hash = ?
+                    LIMIT 1
+                `, [organizationId, idempotencyKeyHash], (lookupError, row) => {
+                    if (lookupError) return reject(lookupError);
+                    resolve({
+                        reserved,
+                        row: row || null,
+                        limitReached: !row,
+                    });
+                });
+            });
+        });
+    }
+
+    async getCustomerCallUsage(organizationId, idempotencyKeyHash) {
+        const normalizedOrganizationId = String(organizationId || '').trim();
+        const normalizedKeyHash = String(idempotencyKeyHash || '').trim();
+        if (!normalizedOrganizationId || !/^[a-f0-9]{64}$/i.test(normalizedKeyHash)) return null;
+        return new Promise((resolve, reject) => {
+            this.db.get(`
+                SELECT * FROM customer_call_usage
+                WHERE organization_id = ? AND idempotency_key_hash = ?
+                LIMIT 1
+            `, [normalizedOrganizationId, normalizedKeyHash], (error, row) => {
+                if (error) reject(error);
+                else resolve(row || null);
+            });
+        });
+    }
+
+    async updateCustomerCallUsageStatus(organizationId, idempotencyKeyHash, status) {
+        const normalizedOrganizationId = String(organizationId || '').trim();
+        const normalizedKeyHash = String(idempotencyKeyHash || '').trim();
+        const allowedStatuses = new Set(['reserved', 'submitted', 'uncertain', 'failed', 'completed']);
+        const normalizedStatus = String(status || '').trim().toLowerCase();
+        if (!normalizedOrganizationId || !/^[a-f0-9]{64}$/i.test(normalizedKeyHash) || !allowedStatuses.has(normalizedStatus)) {
+            throw new Error('customer_call_usage_update_invalid');
+        }
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                UPDATE customer_call_usage
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE organization_id = ? AND idempotency_key_hash = ?
+            `, [normalizedStatus, normalizedOrganizationId, normalizedKeyHash], function(error) {
+                if (error) reject(error);
+                else resolve(this.changes || 0);
+            });
+        });
+    }
+
+    async updateCustomerCallUsageForCall(callSid, callStatus, durationSeconds = null) {
+        const normalizedCallSid = String(callSid || '').trim();
+        const normalizedStatus = String(callStatus || '').trim().toLowerCase().replace(/_/g, '-');
+        if (!normalizedCallSid) return 0;
+        const usageStatus = normalizedStatus === 'completed'
+            ? 'completed'
+            : ['failed', 'busy', 'no-answer', 'voicemail', 'canceled', 'cancelled'].includes(normalizedStatus)
+                ? 'failed'
+                : null;
+        const duration = durationSeconds !== null && durationSeconds !== undefined && durationSeconds !== '' && Number.isFinite(Number(durationSeconds))
+            ? Math.max(0, Math.min(86400, Math.floor(Number(durationSeconds))))
+            : null;
+        if (!usageStatus && duration === null) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                UPDATE customer_call_usage
+                SET status = COALESCE(?, status),
+                    duration_seconds = COALESCE(?, duration_seconds),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE call_sid = ?
+            `, [usageStatus, duration, normalizedCallSid], function(error) {
+                if (error) return reject(error);
+                resolve(this.changes || 0);
+            });
         });
     }
 
@@ -1079,6 +1639,14 @@ class EnhancedDatabase {
                 await addColumn('last_attempt_at', 'DATETIME');
             } else if (column === 'next_attempt_at') {
                 await addColumn('next_attempt_at', 'DATETIME');
+            } else if (column === 'dedupe_key') {
+                await addColumn('dedupe_key', 'TEXT');
+            } else if (column === 'lock_token') {
+                await addColumn('lock_token', 'TEXT');
+            } else if (column === 'locked_at') {
+                await addColumn('locked_at', 'DATETIME');
+            } else if (column === 'locked_until') {
+                await addColumn('locked_until', 'DATETIME');
             }
         }
     }
@@ -1115,6 +1683,7 @@ class EnhancedDatabase {
 
     // Enhanced status update with comprehensive tracking
     async updateCallStatus(call_sid, status, additionalData = {}) {
+        const database = this;
         return new Promise((resolve, reject) => {
             const normalizedStatus = normalizeCallStatusForDb(status);
             const nextStatusRank = getCallStatusRank(normalizedStatus);
@@ -1202,7 +1771,12 @@ class EnhancedDatabase {
                 if (err) {
                     reject(err);
                 } else {
-                    resolve(this.changes);
+                    const changes = this.changes;
+                    database.updateCustomerCallUsageForCall(
+                        call_sid,
+                        normalizedStatus,
+                        additionalData.duration,
+                    ).then(() => resolve(changes)).catch(reject);
                 }
             });
         });
@@ -1636,6 +2210,7 @@ class EnhancedDatabase {
         return new Promise((resolve, reject) => {
             const sql = `
                 SELECT id, name, description, prompt, first_message, version, business_id, voice_model,
+                       speko_agent_id, speko_agent_version,
                        objective_tags, supports_payment, supports_digit_capture,
                        requires_otp, default_profile, expected_length, allow_terminator, terminator_char,
                        payment_enabled, payment_connector, payment_amount, payment_currency, payment_description,
@@ -1660,6 +2235,7 @@ class EnhancedDatabase {
         return new Promise((resolve, reject) => {
             const sql = `
                 SELECT id, name, description, prompt, first_message, version, business_id, voice_model,
+                       speko_agent_id, speko_agent_version,
                        objective_tags, supports_payment, supports_digit_capture,
                        requires_otp, default_profile, expected_length, allow_terminator, terminator_char,
                        payment_enabled, payment_connector, payment_amount, payment_currency, payment_description,
@@ -1689,6 +2265,8 @@ class EnhancedDatabase {
             version = 1,
             business_id = null,
             voice_model = null,
+            speko_agent_id = null,
+            speko_agent_version = null,
             objective_tags = null,
             supports_payment = null,
             supports_digit_capture = null,
@@ -1801,6 +2379,14 @@ class EnhancedDatabase {
         const normalizedPaymentRetryMessage = payment_retry_message
             ? String(payment_retry_message).trim().slice(0, 240)
             : null;
+        const normalizedSpekoAgentId = speko_agent_id
+            ? String(speko_agent_id).trim().slice(0, 128)
+            : null;
+        const parsedSpekoAgentVersion = Number(speko_agent_version);
+        const normalizedSpekoAgentVersion =
+            Number.isInteger(parsedSpekoAgentVersion) && parsedSpekoAgentVersion >= 1
+                ? parsedSpekoAgentVersion
+                : null;
         const normalizedLifecycleState = String(lifecycle_state || 'draft')
             .trim()
             .toLowerCase();
@@ -1811,6 +2397,7 @@ class EnhancedDatabase {
             const sql = `
                 INSERT INTO call_templates (
                     name, description, prompt, first_message, version, business_id, voice_model,
+                    speko_agent_id, speko_agent_version,
                     objective_tags, supports_payment, supports_digit_capture,
                     requires_otp, default_profile, expected_length, allow_terminator, terminator_char,
                     payment_enabled, payment_connector, payment_amount, payment_currency, payment_description,
@@ -1819,7 +2406,7 @@ class EnhancedDatabase {
                     lifecycle_state, submitted_for_review_at, reviewed_at, reviewed_by, review_note, live_at, live_by,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             `;
             this.db.run(
                 sql,
@@ -1831,6 +2418,8 @@ class EnhancedDatabase {
                     normalizedVersion,
                     business_id,
                     voice_model,
+                    normalizedSpekoAgentId,
+                    normalizedSpekoAgentVersion,
                     normalizedObjectiveTags,
                     normalizedSupportsPayment,
                     normalizedSupportsDigitCapture,
@@ -1878,6 +2467,8 @@ class EnhancedDatabase {
             first_message: 'first_message',
             business_id: 'business_id',
             voice_model: 'voice_model',
+            speko_agent_id: 'speko_agent_id',
+            speko_agent_version: 'speko_agent_version',
             objective_tags: 'objective_tags',
             supports_payment: 'supports_payment',
             supports_digit_capture: 'supports_digit_capture',
@@ -1902,6 +2493,15 @@ class EnhancedDatabase {
                 let value = payload[key];
                 if (key === 'payment_enabled') {
                     value = value ? 1 : 0;
+                } else if (key === 'speko_agent_id') {
+                    value = value === null || value === undefined || value === ''
+                        ? null
+                        : String(value).trim().slice(0, 128);
+                } else if (key === 'speko_agent_version') {
+                    const version = Number(value);
+                    value = value === null || value === undefined || value === ''
+                        ? null
+                        : (Number.isInteger(version) && version >= 1 ? version : null);
                 } else if (key === 'supports_payment' || key === 'supports_digit_capture') {
                     value = value === null || value === undefined || value === '' ? null : (value ? 1 : 0);
                 } else if (key === 'objective_tags') {
@@ -3341,6 +3941,655 @@ class EnhancedDatabase {
         });
     }
 
+    async releaseProviderEventIdempotency(payload = {}) {
+        const eventKey = String(payload.event_key || '').trim();
+        if (!eventKey) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                'DELETE FROM provider_event_idempotency WHERE event_key = ?',
+                [eventKey],
+                function(err) {
+                    if (err) {
+                        reject(err);
+                    } else {
+                        resolve(this.changes || 0);
+                    }
+                }
+            );
+        });
+    }
+
+    async setSpekoHumanBrokerOwner(payload = {}) {
+        const brokerId = String(payload.broker_id || '').trim();
+        const telegramUserId = String(payload.telegram_user_id || '').trim();
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(brokerId) || !/^\d{1,24}$/.test(telegramUserId)) {
+            throw new Error('speko_broker_owner_invalid');
+        }
+        return new Promise((resolve, reject) => this.db.run(
+            `INSERT INTO speko_human_broker_owners(broker_id,telegram_user_id,assigned_by)
+             VALUES(?,?,?) ON CONFLICT(broker_id) DO UPDATE SET telegram_user_id=excluded.telegram_user_id,
+             assigned_by=excluded.assigned_by,updated_at=CURRENT_TIMESTAMP`,
+            [brokerId, telegramUserId, String(payload.assigned_by || '').slice(0, 80) || null],
+            function(err) {
+                if (err) reject(err);
+                else resolve({ broker_id: brokerId, telegram_user_id: telegramUserId });
+            },
+        ));
+    }
+
+    async getSpekoHumanBrokerOwner(payload = {}) {
+        const telegramUserId = String(payload.telegram_user_id || '').trim();
+        const brokerId = String(payload.broker_id || '').trim();
+        if (!telegramUserId && !brokerId) return null;
+        const column = telegramUserId ? 'telegram_user_id' : 'broker_id';
+        const value = telegramUserId || brokerId;
+        return new Promise((resolve, reject) => this.db.get(
+            `SELECT broker_id,telegram_user_id,assigned_by,created_at,updated_at FROM speko_human_broker_owners WHERE ${column}=?`,
+            [value], (err, row) => err ? reject(err) : resolve(row || null),
+        ));
+    }
+
+    async deleteSpekoHumanBrokerOwner(payload = {}) {
+        const brokerId = String(payload.broker_id || '').trim();
+        if (!brokerId) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            'DELETE FROM speko_human_broker_owners WHERE broker_id=?', [brokerId],
+            function(err) { if (err) reject(err); else resolve(this.changes || 0); },
+        ));
+    }
+
+    async isSpekoHumanCallOwnedByBroker(payload = {}) {
+        const callId = String(payload.call_id || '').trim();
+        const brokerId = String(payload.broker_id || '').trim();
+        if (!callId || !brokerId) return false;
+        return new Promise((resolve, reject) => this.db.get(
+            'SELECT 1 AS owned FROM speko_human_call_legs WHERE call_id=? AND broker_id=? LIMIT 1',
+            [callId, brokerId], (err, row) => err ? reject(err) : resolve(Boolean(row)),
+        ));
+    }
+
+    async startSpekoHumanCallControlAudit(payload = {}) {
+        const operation = String(payload.operation || '').trim().slice(0, 80);
+        if (!operation) throw new Error('speko_audit_operation_required');
+        const clean = (value, max) => String(value || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max) || null;
+        const actorSource = ['named_admin_token', 'miniapp_session'].includes(payload.actor_source)
+            ? payload.actor_source : 'shared_admin_token';
+        return new Promise((resolve, reject) => this.db.run(
+            `INSERT INTO speko_human_call_control_audit(operation,call_id,control_id,scope_id,status,actor_hint,actor_source,request_id)
+             VALUES(?,?,?,?, 'started',?,?,?)`,
+            [operation, clean(payload.call_id, 180), clean(payload.control_id, 512), clean(payload.scope_id, 180), clean(payload.actor_hint, 120), actorSource, clean(payload.request_id, 180)],
+            function(err) { if (err) reject(err); else resolve(this.lastID); },
+        ));
+    }
+
+    async finishSpekoHumanCallControlAudit(payload = {}) {
+        const id = Number(payload.id);
+        if (!Number.isSafeInteger(id) || id < 1) return 0;
+        const status = payload.status === 'succeeded' ? 'succeeded' : 'failed';
+        const errorCode = status === 'failed'
+            ? String(payload.error_code || 'speko_call_control_failed').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 100)
+            : null;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_human_call_control_audit SET status=?,error_code=?,call_id=COALESCE(?,call_id),completed_at=CURRENT_TIMESTAMP WHERE id=? AND status='started'`,
+            [status, errorCode, payload.call_id ? String(payload.call_id).slice(0, 180) : null, id],
+            function(err) { if (err) reject(err); else resolve(this.changes || 0); },
+        ));
+    }
+
+    async listSpekoHumanCallControlAudit(payload = {}) {
+        const limit = Math.max(1, Math.min(200, Number(payload.limit) || 50));
+        const callId = String(payload.call_id || '').trim();
+        return new Promise((resolve, reject) => this.db.all(
+            `SELECT id,operation,call_id,control_id,scope_id,status,error_code,actor_hint,actor_source,request_id,created_at,completed_at
+             FROM speko_human_call_control_audit ${callId ? 'WHERE call_id=?' : ''}
+             ORDER BY id DESC LIMIT ?`,
+            callId ? [callId, limit] : [limit],
+            (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+    }
+
+    async saveSpekoHumanCall(payload = {}) {
+        const call = payload.call && typeof payload.call === 'object' ? payload.call : payload;
+        const callId = String(call.id || call.callId || payload.call_id || '').trim();
+        if (!callId) throw new Error('speko_human_call_id_required');
+        const legs = Array.isArray(call.legs) ? call.legs : [];
+        const iso = (value) => value ? String(value).slice(0, 64) : null;
+        await new Promise((resolve, reject) => this.db.run(
+            `INSERT INTO speko_human_calls (call_id,direction,status,answered_at,ended_at,end_reason,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,COALESCE(?,CURRENT_TIMESTAMP),CURRENT_TIMESTAMP)
+             ON CONFLICT(call_id) DO UPDATE SET direction=excluded.direction,status=excluded.status,
+             answered_at=COALESCE(excluded.answered_at,speko_human_calls.answered_at),
+             ended_at=COALESCE(excluded.ended_at,speko_human_calls.ended_at),
+             end_reason=COALESCE(excluded.end_reason,speko_human_calls.end_reason),updated_at=CURRENT_TIMESTAMP`,
+            [callId, call.direction || null, call.status || null, iso(call.answeredAt), iso(call.endedAt),
+             call.endReason ? String(call.endReason).slice(0, 120) : null, iso(call.createdAt)],
+            (err) => err ? reject(err) : resolve(),
+        ));
+        for (const leg of legs) {
+            const controlId = String(leg.controlId || '').trim();
+            if (!controlId) continue;
+            await new Promise((resolve, reject) => this.db.run(
+                `INSERT INTO speko_human_call_legs (control_id,call_id,kind,direction,status,broker_id,muted,on_hold,answered_at,ended_at,end_reason)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(control_id) DO UPDATE SET call_id=excluded.call_id,
+                 kind=excluded.kind,direction=excluded.direction,status=excluded.status,broker_id=excluded.broker_id,
+                 muted=excluded.muted,on_hold=excluded.on_hold,answered_at=COALESCE(excluded.answered_at,speko_human_call_legs.answered_at),
+                 ended_at=COALESCE(excluded.ended_at,speko_human_call_legs.ended_at),end_reason=COALESCE(excluded.end_reason,speko_human_call_legs.end_reason),updated_at=CURRENT_TIMESTAMP`,
+                [controlId, callId, leg.kind || null, leg.direction || null, leg.status || null,
+                 leg.brokerId || null, leg.muted ? 1 : 0, leg.onHold ? 1 : 0, iso(leg.answeredAt), iso(leg.endedAt),
+                 leg.endReason ? String(leg.endReason).slice(0, 120) : null],
+                (err) => err ? reject(err) : resolve(),
+            ));
+        }
+        return this.getSpekoHumanCall({ call_id: callId });
+    }
+
+    async getSpekoHumanCall(payload = {}) {
+        const callId = String(payload.call_id || payload.callId || '').trim();
+        if (!callId) return null;
+        const call = await new Promise((resolve, reject) => this.db.get(
+            'SELECT * FROM speko_human_calls WHERE call_id=?', [callId], (err, row) => err ? reject(err) : resolve(row || null),
+        ));
+        if (!call) return null;
+        call.legs = await new Promise((resolve, reject) => this.db.all(
+            'SELECT * FROM speko_human_call_legs WHERE call_id=? ORDER BY control_id', [callId], (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+        return call;
+    }
+
+    async getSpekoHumanCallLeg(payload = {}) {
+        const controlId = String(payload.control_id || payload.controlId || '').trim();
+        if (!controlId) return null;
+        return new Promise((resolve, reject) => this.db.get(
+            'SELECT * FROM speko_human_call_legs WHERE control_id=?', [controlId], (err, row) => err ? reject(err) : resolve(row || null),
+        ));
+    }
+
+    async recordSpekoHumanCallEvent(payload = {}) {
+        const eventId = String(payload.event_id || payload.eventId || '').trim();
+        const callId = String(payload.call_id || payload.callId || '').trim();
+        const eventType = String(payload.event_type || payload.eventType || '').trim().slice(0, 100);
+        if (!eventId || !callId || !eventType) throw new Error('speko_human_event_identifiers_required');
+        const safe = {};
+        for (const key of ['status', 'mode', 'transfer_id', 'failure_cause', 'reason']) {
+            const value = payload.details?.[key];
+            if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') safe[key] = String(value).slice(0, 120);
+        }
+        const inserted = await new Promise((resolve, reject) => this.db.run(
+            `INSERT OR IGNORE INTO speko_human_call_events(event_id,call_id,control_id,event_type,occurred_at,source,safe_details)
+             VALUES(?,?,?,?,?,?,?)`,
+            [eventId, callId, payload.control_id || payload.controlId || null, eventType,
+             payload.occurred_at || payload.occurredAt || null, payload.source || 'webhook', JSON.stringify(safe)],
+            function(err) { if (err) reject(err); else resolve((this.changes || 0) > 0); },
+        ));
+        if (inserted) {
+            const occurredAt = payload.occurred_at || payload.occurredAt || null;
+            const statusByType = {
+                'call.initiated': 'initiating', 'call.ringing': 'ringing', 'call.answered': 'active',
+                'call.bridged': 'active', 'call.hold': 'held', 'call.unhold': 'active',
+                'call.hangup': 'ended', 'call.leg.hangup': 'ended', 'call.transfer.failed': 'active',
+            };
+            const status = statusByType[eventType];
+            if (status) {
+                await new Promise((resolve, reject) => this.db.run(
+                    `UPDATE speko_human_calls SET status=?,latest_event_at=?,latest_event_id=?,updated_at=CURRENT_TIMESTAMP
+                     WHERE call_id=? AND (latest_event_at IS NULL OR (? IS NOT NULL AND latest_event_at<=?))`,
+                    [status, occurredAt, eventId, callId, occurredAt, occurredAt], (err) => err ? reject(err) : resolve(),
+                ));
+                if (payload.control_id || payload.controlId) {
+                    await new Promise((resolve, reject) => this.db.run(
+                        `UPDATE speko_human_call_legs SET status=?,latest_event_at=?,updated_at=CURRENT_TIMESTAMP
+                         WHERE control_id=? AND (latest_event_at IS NULL OR (? IS NOT NULL AND latest_event_at<=?))`,
+                        [status, occurredAt, payload.control_id || payload.controlId, occurredAt, occurredAt],
+                        (err) => err ? reject(err) : resolve(),
+                    ));
+                }
+            }
+        }
+        return { inserted };
+    }
+
+    async enqueueSpekoWebhookInbox(payload = {}) {
+        const eventId = String(payload.event_id || '').trim();
+        const eventType = String(payload.event_type || '').trim().toLowerCase();
+        const payloadJson = typeof payload.payload_json === 'string'
+            ? payload.payload_json
+            : JSON.stringify(payload.payload || {});
+        if (!eventId || eventId.length > 512 || !eventType || Buffer.byteLength(payloadJson || '', 'utf8') > 262144) {
+            throw new Error('speko_webhook_inbox_payload_invalid');
+        }
+        const sequence = Number(payload.sequence_number);
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT OR IGNORE INTO speko_webhook_inbox (
+                    event_id,event_type,session_id,request_id,sequence_number,payload_json
+                ) VALUES (?,?,?,?,?,?)`,
+                [eventId, eventType, String(payload.session_id || '').slice(0, 256) || null,
+                    String(payload.request_id || '').slice(0, 80) || null,
+                    Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null, payloadJson],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve({ inserted: (this.changes || 0) > 0 });
+                },
+            );
+        });
+    }
+
+    async claimSpekoWebhookInboxEvent(eventId, leaseSeconds = 30) {
+        const key = String(eventId || '').trim();
+        if (!key) return null;
+        const lease = Math.max(5, Math.min(Math.floor(Number(leaseSeconds) || 30), 300));
+        const database = this.db;
+        return new Promise((resolve, reject) => {
+            database.run(
+                `UPDATE speko_webhook_inbox
+                 SET status='processing', attempts=attempts+1,
+                     lease_until=datetime('now', ?), updated_at=CURRENT_TIMESTAMP
+                 WHERE event_id=? AND (
+                    (status IN ('pending','retry') AND next_attempt_at<=CURRENT_TIMESTAMP) OR
+                    (status='processing' AND lease_until<=CURRENT_TIMESTAMP)
+                 )`,
+                [`+${lease} seconds`, key],
+                function(err) {
+                    if (err) return reject(err);
+                    if (!(this.changes || 0)) return resolve(null);
+                    database.get('SELECT * FROM speko_webhook_inbox WHERE event_id=?', [key], (selectError, row) => {
+                        if (selectError) return reject(selectError);
+                        if (!row || row.status !== 'processing') return resolve(null);
+                        try { row.payload = JSON.parse(row.payload_json); } catch { row.payload = null; }
+                        resolve(row);
+                    });
+                },
+            );
+        });
+    }
+
+    async leaseNextSpekoWebhookInboxEvent(leaseSeconds = 30) {
+        const candidate = await new Promise((resolve, reject) => this.db.get(
+            `SELECT event_id FROM speko_webhook_inbox
+             WHERE ((status IN ('pending','retry') AND next_attempt_at<=CURRENT_TIMESTAMP) OR
+                    (status='processing' AND lease_until<=CURRENT_TIMESTAMP))
+             ORDER BY COALESCE(sequence_number, 0), received_at LIMIT 1`,
+            (err, row) => err ? reject(err) : resolve(row || null),
+        ));
+        return candidate ? this.claimSpekoWebhookInboxEvent(candidate.event_id, leaseSeconds) : null;
+    }
+
+    async completeSpekoWebhookInboxEvent(eventId) {
+        const key = String(eventId || '').trim();
+        if (!key) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status='processed', processed_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='processing'`,
+            [key], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async retrySpekoWebhookInboxEvent(eventId, errorCode, maxAttempts = 8) {
+        const key = String(eventId || '').trim();
+        if (!key) return null;
+        const row = await new Promise((resolve, reject) => this.db.get(
+            'SELECT attempts FROM speko_webhook_inbox WHERE event_id=?', [key],
+            (err, value) => err ? reject(err) : resolve(value || null),
+        ));
+        if (!row) return null;
+        const deadLetter = Number(row.attempts) >= Math.max(1, Number(maxAttempts) || 8);
+        const delay = Math.min(300, 2 ** Math.min(Number(row.attempts) || 1, 8));
+        await new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status=?, next_attempt_at=datetime('now', ?),
+             lease_until=NULL,last_error_code=?,updated_at=CURRENT_TIMESTAMP WHERE event_id=?`,
+            [deadLetter ? 'dead_letter' : 'retry', `+${delay} seconds`, String(errorCode || 'speko_webhook_processing_failed').slice(0, 80), key],
+            (err) => err ? reject(err) : resolve(),
+        ));
+        return { status: deadLetter ? 'dead_letter' : 'retry', attempts: Number(row.attempts), next_attempt_seconds: deadLetter ? null : delay };
+    }
+
+    async listSpekoWebhookInbox(payload = {}) {
+        const status = String(payload.status || '').trim();
+        const requestId = String(payload.request_id || '').trim().slice(0, 80);
+        const limit = Math.max(1, Math.min(Number(payload.limit) || 50, 200));
+        const params = [];
+        let where = '';
+        const clauses = [];
+        if (['pending','processing','retry','processed','dead_letter'].includes(status)) {
+            clauses.push('status=?');
+            params.push(status);
+        }
+        if (requestId) {
+            clauses.push('request_id=?');
+            params.push(requestId);
+        }
+        if (clauses.length) where = `WHERE ${clauses.join(' AND ')}`;
+        params.push(limit);
+        return new Promise((resolve, reject) => this.db.all(
+            `SELECT event_id,event_type,session_id,request_id,sequence_number,status,attempts,next_attempt_at,
+             last_error_code,received_at,processed_at,updated_at FROM speko_webhook_inbox
+             ${where} ORDER BY received_at DESC LIMIT ?`,
+            params, (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+    }
+
+    async getSpekoReleaseReadinessCounts() {
+        const [attemptRows, inboxRows, sequenceRows] = await Promise.all([
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT status, COUNT(*) AS count FROM outbound_call_idempotency
+                 WHERE provider='speko' GROUP BY status`,
+                (err, rows) => err ? reject(err) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT status, COUNT(*) AS count FROM speko_webhook_inbox GROUP BY status`,
+                (err, rows) => err ? reject(err) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.get(
+                `SELECT
+                    SUM(CASE WHEN status='webhook_sequence_gap' THEN 1 ELSE 0 END) AS observed_24h,
+                    SUM(CASE WHEN status='webhook_sequence_gap_reconciliation_failed' THEN 1 ELSE 0 END) AS reconciliation_failures_24h,
+                    MAX(CASE WHEN status='webhook_sequence_gap' THEN timestamp ELSE NULL END) AS last_observed_at
+                 FROM service_health_logs
+                 WHERE service_name='speko'
+                   AND status IN ('webhook_sequence_gap','webhook_sequence_gap_reconciliation_failed')
+                   AND timestamp >= datetime('now','-24 hours')`,
+                (err, row) => err ? reject(err) : resolve(row || {}),
+            )),
+        ]);
+        const attempts = { pending: 0, completed: 0, failed: 0 };
+        const webhookInbox = { pending: 0, processing: 0, retry: 0, processed: 0, dead_letter: 0 };
+        for (const row of attemptRows) {
+            if (Object.prototype.hasOwnProperty.call(attempts, row.status)) {
+                attempts[row.status] = Number(row.count) || 0;
+            }
+        }
+        for (const row of inboxRows) {
+            if (Object.prototype.hasOwnProperty.call(webhookInbox, row.status)) {
+                webhookInbox[row.status] = Number(row.count) || 0;
+            }
+        }
+        return {
+            outbound_attempts: attempts,
+            webhook_inbox: webhookInbox,
+            sequence_gaps: {
+                period_hours: 24,
+                observed: Number(sequenceRows?.observed_24h) || 0,
+                reconciliation_failures: Number(sequenceRows?.reconciliation_failures_24h) || 0,
+                last_observed_at: typeof sequenceRows?.last_observed_at === 'string'
+                    ? sequenceRows.last_observed_at
+                    : null,
+            },
+        };
+    }
+
+    async getSpekoSupportReference(requestId) {
+        const reference = String(requestId || '').trim();
+        if (!/^[A-Za-z0-9._:-]{1,80}$/.test(reference)) {
+            throw new Error('speko_support_reference_invalid');
+        }
+        const [callRows, callCountRow, webhookRows, webhookCountRow] = await Promise.all([
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT c.call_sid AS call_id, c.status AS call_status, created.timestamp AS created_at,
+                    json_extract(created.data, '$.provider_metadata.speko_session_id') AS session_id,
+                    attempt.status AS attempt_status, attempt.updated_at AS attempt_updated_at,
+                    (SELECT json_extract(reconciliation.data, '$.outcome')
+                     FROM call_states reconciliation
+                     WHERE reconciliation.call_sid=c.call_sid AND reconciliation.state='speko_reconciliation'
+                       AND json_valid(reconciliation.data)
+                     ORDER BY reconciliation.sequence_number DESC LIMIT 1) AS reconciliation_status,
+                    (SELECT json_extract(reconciliation.data, '$.attempted_at')
+                     FROM call_states reconciliation
+                     WHERE reconciliation.call_sid=c.call_sid AND reconciliation.state='speko_reconciliation'
+                       AND json_valid(reconciliation.data)
+                     ORDER BY reconciliation.sequence_number DESC LIMIT 1) AS reconciliation_attempted_at,
+                    (SELECT json_extract(reconciliation.data, '$.reconciled_at')
+                     FROM call_states reconciliation
+                     WHERE reconciliation.call_sid=c.call_sid AND reconciliation.state='speko_reconciliation'
+                       AND json_valid(reconciliation.data)
+                     ORDER BY reconciliation.sequence_number DESC LIMIT 1) AS reconciled_at
+                 FROM calls c
+                 JOIN call_states created ON created.call_sid=c.call_sid AND created.state='call_created'
+                 LEFT JOIN outbound_call_idempotency attempt
+                   ON attempt.call_sid=c.call_sid AND attempt.provider='speko'
+                 WHERE json_valid(created.data)
+                   AND json_extract(created.data, '$.provider')='speko'
+                   AND (json_extract(created.data, '$.request_id')=?
+                     OR json_extract(created.data, '$.provider_metadata.request_id')=?)
+                 ORDER BY created.sequence_number DESC
+                 LIMIT 6`,
+                [reference, reference],
+                (error, rows) => error ? reject(error) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.get(
+                `SELECT COUNT(DISTINCT c.call_sid) AS count
+                 FROM calls c
+                 JOIN call_states created ON created.call_sid=c.call_sid AND created.state='call_created'
+                 WHERE json_valid(created.data)
+                   AND json_extract(created.data, '$.provider')='speko'
+                   AND (json_extract(created.data, '$.request_id')=?
+                     OR json_extract(created.data, '$.provider_metadata.request_id')=?)`,
+                [reference, reference],
+                (error, row) => error ? reject(error) : resolve(row || {}),
+            )),
+            new Promise((resolve, reject) => this.db.all(
+                `SELECT event_id, event_type, session_id, status, attempts,
+                    received_at, processed_at, updated_at
+                 FROM speko_webhook_inbox
+                 WHERE request_id=?
+                 ORDER BY received_at DESC
+                 LIMIT 11`,
+                [reference],
+                (error, rows) => error ? reject(error) : resolve(rows || []),
+            )),
+            new Promise((resolve, reject) => this.db.get(
+                `SELECT COUNT(*) AS count FROM speko_webhook_inbox WHERE request_id=?`,
+                [reference],
+                (error, row) => error ? reject(error) : resolve(row || {}),
+            )),
+        ]);
+        return {
+            calls: callRows,
+            call_count: Number(callCountRow.count) || 0,
+            webhook_events: webhookRows,
+            webhook_event_count: Number(webhookCountRow.count) || 0,
+        };
+    }
+
+    async getSpekoWebhookInboxEvent(eventId) {
+        const key = String(eventId || '').trim().slice(0, 512);
+        if (!key) return null;
+        return new Promise((resolve, reject) => this.db.get(
+            `SELECT event_id,event_type,session_id,request_id,sequence_number,status,attempts,
+                    next_attempt_at,last_error_code,received_at,processed_at,updated_at
+             FROM speko_webhook_inbox WHERE event_id=?`,
+            [key],
+            (err, row) => err ? reject(err) : resolve(row || null),
+        ));
+    }
+
+    async replaySpekoWebhookInboxEvent(eventId) {
+        const key = String(eventId || '').trim();
+        if (!key) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status='pending',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,last_error_code=NULL,processed_at=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='dead_letter'`,
+            [key], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async pruneSpekoWebhookInbox() {
+        return new Promise((resolve, reject) => this.db.run(
+            `DELETE FROM speko_webhook_inbox
+             WHERE (status='processed' AND processed_at < datetime('now','-7 days'))
+                OR (status='dead_letter' AND received_at < datetime('now','-30 days'))`,
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async advanceSpekoCallSequence(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        const sequence = Number(payload.sequence_number);
+        if (!callSid || !Number.isSafeInteger(sequence) || sequence < 1) {
+            return { advanced: false };
+        }
+        return new Promise((resolve, reject) => {
+            const sql = `
+                INSERT INTO speko_call_sequences (call_sid, sequence_number, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(call_sid) DO UPDATE SET
+                    sequence_number = excluded.sequence_number,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE excluded.sequence_number > speko_call_sequences.sequence_number
+            `;
+            this.db.run(sql, [callSid, sequence], function(err) {
+                if (err) {
+                    reject(err);
+                } else {
+                    resolve({ advanced: (this.changes || 0) > 0 });
+                }
+            });
+        });
+    }
+
+    async getSpekoCallSequence(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        if (!callSid) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.get(
+                'SELECT sequence_number FROM speko_call_sequences WHERE call_sid = ?',
+                [callSid],
+                (err, row) => {
+                    if (err) reject(err);
+                    else resolve(Number(row?.sequence_number) || 0);
+                }
+            );
+        });
+    }
+
+    async claimSpekoReconciliation(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        const leaseSeconds = Math.max(30, Math.min(300, Number(payload.lease_seconds) || 90));
+        if (!callSid) return { claimed: false, invalid: true };
+        await new Promise((resolve, reject) => {
+            this.db.run(
+                "DELETE FROM speko_reconciliation_leases WHERE lease_until <= CURRENT_TIMESTAMP",
+                (err) => err ? reject(err) : resolve(),
+            );
+        });
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT OR IGNORE INTO speko_reconciliation_leases (call_sid, lease_until)
+                 VALUES (?, datetime('now', ?))`,
+                [callSid, `+${leaseSeconds} seconds`],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve({ claimed: (this.changes || 0) > 0 });
+                },
+            );
+        });
+    }
+
+    async releaseSpekoReconciliation(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        if (!callSid) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                'DELETE FROM speko_reconciliation_leases WHERE call_sid = ?',
+                [callSid],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
+        });
+    }
+
+    async claimSpekoCallSequence(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        const sequence = Number(payload.sequence_number);
+        const eventKey = String(payload.event_key || '').trim();
+        const leaseSeconds = Math.max(10, Math.min(300, Number(payload.lease_seconds) || 60));
+        if (!callSid || !eventKey || !Number.isSafeInteger(sequence) || sequence < 1) {
+            return { claimed: false, stale: false, invalid: true };
+        }
+        const sql = `
+            INSERT INTO speko_call_sequence_claims (
+                call_sid, sequence_number, event_key, lease_until
+            )
+            SELECT ?, ?, ?, datetime('now', ?)
+            WHERE ? > COALESCE((
+                SELECT sequence_number FROM speko_call_sequences WHERE call_sid = ?
+            ), 0)
+            ON CONFLICT(call_sid) DO UPDATE SET
+                sequence_number = excluded.sequence_number,
+                event_key = excluded.event_key,
+                lease_until = excluded.lease_until,
+                created_at = CURRENT_TIMESTAMP
+            WHERE speko_call_sequence_claims.lease_until <= CURRENT_TIMESTAMP
+              AND excluded.sequence_number > COALESCE((
+                  SELECT sequence_number FROM speko_call_sequences WHERE call_sid = excluded.call_sid
+              ), 0)
+        `;
+        const changed = await new Promise((resolve, reject) => {
+            this.db.run(
+                sql,
+                [callSid, sequence, eventKey, `+${leaseSeconds} seconds`, sequence, callSid],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve((this.changes || 0) > 0);
+                }
+            );
+        });
+        if (changed) return { claimed: true, stale: false };
+        const lastSequence = await this.getSpekoCallSequence({ call_sid: callSid });
+        return { claimed: false, stale: lastSequence >= sequence, busy: lastSequence < sequence };
+    }
+
+    async finishSpekoCallSequence(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        const sequence = Number(payload.sequence_number);
+        const eventKey = String(payload.event_key || '').trim();
+        if (!callSid || !eventKey || !Number.isSafeInteger(sequence) || sequence < 1) {
+            return { advanced: false };
+        }
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            this.db.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+        const changed = await run(`
+            INSERT INTO speko_call_sequences (call_sid, sequence_number, updated_at)
+            SELECT call_sid, sequence_number, CURRENT_TIMESTAMP
+            FROM speko_call_sequence_claims
+            WHERE call_sid = ? AND sequence_number = ? AND event_key = ?
+            ON CONFLICT(call_sid) DO UPDATE SET
+                sequence_number = excluded.sequence_number,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE excluded.sequence_number > speko_call_sequences.sequence_number
+        `, [callSid, sequence, eventKey]);
+        if (!changed) return { advanced: false };
+        await run(
+            'DELETE FROM speko_call_sequence_claims WHERE call_sid = ? AND sequence_number = ? AND event_key = ?',
+            [callSid, sequence, eventKey],
+        );
+        return { advanced: true };
+    }
+
+    async releaseSpekoCallSequenceClaim(payload = {}) {
+        const callSid = String(payload.call_sid || '').trim();
+        const eventKey = String(payload.event_key || '').trim();
+        const sequence = Number(payload.sequence_number);
+        if (!callSid || !eventKey) return 0;
+        return new Promise((resolve, reject) => {
+            const sql = sequence
+                ? 'DELETE FROM speko_call_sequence_claims WHERE call_sid = ? AND event_key = ? AND sequence_number = ?'
+                : 'DELETE FROM speko_call_sequence_claims WHERE call_sid = ? AND event_key = ?';
+            const params = sequence ? [callSid, eventKey, sequence] : [callSid, eventKey];
+            this.db.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+    }
+
     async isProviderEventIdempotencyActive(payload = {}) {
         const source = String(payload.source || '').trim();
         const payloadHash = String(payload.payload_hash || '').trim();
@@ -3426,6 +4675,44 @@ class EnhancedDatabase {
                     resolve({ reserved: (this.changes || 0) > 0 });
                 }
             });
+        });
+    }
+
+    async claimOutboundCallAttempt(payload = {}) {
+        const idempotencyKey = String(payload.idempotency_key || '').trim();
+        const leaseSeconds = Math.max(10, Math.min(300, Number(payload.lease_seconds) || 90));
+        if (!idempotencyKey) return { claimed: false };
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                'DELETE FROM outbound_call_attempt_leases WHERE lease_until <= CURRENT_TIMESTAMP',
+                (cleanupError) => {
+                    if (cleanupError) return reject(cleanupError);
+                    this.db.run(
+                        `INSERT OR IGNORE INTO outbound_call_attempt_leases (idempotency_key, lease_until)
+                         VALUES (?, datetime('now', ?))`,
+                        [idempotencyKey, `+${leaseSeconds} seconds`],
+                        function(err) {
+                            if (err) reject(err);
+                            else resolve({ claimed: (this.changes || 0) > 0 });
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    async releaseOutboundCallAttempt(payload = {}) {
+        const idempotencyKey = String(payload.idempotency_key || '').trim();
+        if (!idempotencyKey) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                'DELETE FROM outbound_call_attempt_leases WHERE idempotency_key = ?',
+                [idempotencyKey],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
         });
     }
 
@@ -4059,22 +5346,36 @@ class EnhancedDatabase {
     }
 
     // Enhanced webhook notification creation with priority
-    async createEnhancedWebhookNotification(call_sid, notification_type, telegram_chat_id, priority = 'normal') {
-        return new Promise((resolve, reject) => {
-            const stmt = this.db.prepare(`
-                INSERT INTO webhook_notifications (call_sid, notification_type, telegram_chat_id, priority, retry_count)
-                VALUES (?, ?, ?, ?, 0)
-            `);
-            
-            stmt.run([call_sid, notification_type, telegram_chat_id, priority], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.lastID);
-                }
-            });
-            stmt.finalize();
+    async createEnhancedWebhookNotification(call_sid, notification_type, telegram_chat_id, priority = 'normal', options = {}) {
+        const dedupeKey = String(options?.dedupeKey || '').trim().slice(0, 256) || null;
+        const result = await new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT INTO webhook_notifications (
+                    call_sid, notification_type, telegram_chat_id, priority, retry_count, dedupe_key
+                ) VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT DO NOTHING`,
+                [call_sid, notification_type, telegram_chat_id, priority, dedupeKey],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve({
+                        id: this.changes ? this.lastID || null : null,
+                        changes: this.changes || 0,
+                    });
+                },
+            );
         });
+        if (result.id) return result.id;
+        if (dedupeKey) {
+            const existing = await new Promise((resolve, reject) => {
+                this.db.get(
+                    'SELECT id FROM webhook_notifications WHERE dedupe_key = ? LIMIT 1',
+                    [dedupeKey],
+                    (err, row) => err ? reject(err) : resolve(row || null),
+                );
+            });
+            if (existing?.id) return existing.id;
+        }
+        throw new Error('Webhook notification was not inserted');
     }
 
     // Backward compatibility method
@@ -4084,60 +5385,164 @@ class EnhancedDatabase {
 
     // Enhanced webhook notification update with delivery metrics
     async updateEnhancedWebhookNotification(id, status, error_message = null, telegram_message_id = null, options = {}) {
+        const lockToken = options.lockToken ? String(options.lockToken) : null;
         return new Promise((resolve, reject) => {
             const sent_at = status === 'sent' ? new Date().toISOString() : null;
             const last_attempt_at = options.lastAttemptAt || new Date().toISOString();
             const next_attempt_at = options.nextAttemptAt || null;
-            
-            // Calculate delivery time if we're marking as sent
-            if (status === 'sent') {
-                this.db.get('SELECT created_at FROM webhook_notifications WHERE id = ?', [id], (err, row) => {
-                    if (err) {
-                        reject(err);
-                        return;
-                    }
-                    
-                    let delivery_time_ms = null;
-                    if (row) {
-                        const created = new Date(row.created_at);
-                        delivery_time_ms = new Date() - created;
-                    }
-                    
-                    const stmt = this.db.prepare(`
-                        UPDATE webhook_notifications 
-                        SET status = ?, error_message = ?, sent_at = ?, 
-                            telegram_message_id = ?, delivery_time_ms = ?, 
-                            last_attempt_at = ?, next_attempt_at = ?
-                        WHERE id = ?
-                    `);
-                    
-                    stmt.run([status, error_message, sent_at, telegram_message_id, delivery_time_ms, last_attempt_at, null, id], function(err) {
-                        if (err) {
-                            reject(err);
-                        } else {
-                            resolve(this.changes);
-                        }
-                    });
-                    stmt.finalize();
-                });
-            } else {
-                const stmt = this.db.prepare(`
-                    UPDATE webhook_notifications 
-                    SET status = ?, error_message = ?, retry_count = retry_count + 1,
-                        last_attempt_at = ?, next_attempt_at = ?
-                    WHERE id = ?
-                `);
-                
-                stmt.run([status, error_message, last_attempt_at, next_attempt_at, id], function(err) {
-                    if (err) {
-                        reject(err);
-                    } else {
-                        resolve(this.changes);
-                    }
-                });
-                stmt.finalize();
-            }
+            this.db.run(
+                `UPDATE webhook_notifications
+                 SET status = ?, error_message = ?, sent_at = ?,
+                     telegram_message_id = ?,
+                     delivery_time_ms = CASE
+                         WHEN ? = 'sent' THEN MAX(0, CAST((julianday(?) - julianday(created_at)) * 86400000 AS INTEGER))
+                         ELSE delivery_time_ms
+                     END,
+                     retry_count = CASE WHEN ? = 'sent' THEN retry_count ELSE retry_count + 1 END,
+                     last_attempt_at = ?, next_attempt_at = ?,
+                     lock_token = NULL, locked_at = NULL, locked_until = NULL
+                 WHERE id = ? AND (? IS NULL OR lock_token = ?)`,
+                [
+                    status,
+                    error_message,
+                    sent_at,
+                    telegram_message_id,
+                    status,
+                    sent_at,
+                    status,
+                    last_attempt_at,
+                    next_attempt_at,
+                    id,
+                    lockToken,
+                    lockToken,
+                ],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
         });
+    }
+
+    async releaseEnhancedWebhookNotificationClaim(id, lockToken, nextAttemptAt) {
+        if (!lockToken) return 0;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `UPDATE webhook_notifications
+                 SET status = 'pending', next_attempt_at = ?, error_message = NULL,
+                     lock_token = NULL, locked_at = NULL, locked_until = NULL
+                 WHERE id = ? AND status = 'retrying' AND lock_token = ?`,
+                [nextAttemptAt || null, id, String(lockToken)],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
+        });
+    }
+
+    async claimEnhancedPendingWebhookNotifications(limit = 50, maxRetries = 3, leaseMs = 30000) {
+        const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)));
+        const safeRetries = Math.max(1, Math.min(20, Math.floor(Number(maxRetries) || 3)));
+        const safeLeaseMs = Math.max(10000, Math.min(300000, Math.floor(Number(leaseMs) || 30000)));
+        const now = new Date().toISOString();
+        const lockedUntil = new Date(Date.now() + safeLeaseMs).toISOString();
+        const usesDedicatedConnection = this.dbPath !== ':memory:';
+        const connection = usesDedicatedConnection
+            ? await new Promise((resolve, reject) => {
+                const handle = new sqlite3.Database(this.dbPath, (err) => {
+                    if (err) reject(err);
+                    else resolve(handle);
+                });
+            })
+            : this.db;
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+        const all = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.all(sql, params, (err, rows) => err ? reject(err) : resolve(rows || []));
+        });
+        let transactionStarted = false;
+        try {
+            await run('PRAGMA busy_timeout = 5000');
+            await run('BEGIN IMMEDIATE');
+            transactionStarted = true;
+            const expired = await run(
+                `UPDATE webhook_notifications
+                 SET status = 'failed',
+                     error_message = 'telegram_delivery_outcome_unknown_requires_review',
+                     next_attempt_at = NULL, lock_token = NULL, locked_at = NULL, locked_until = NULL
+                 WHERE status = 'retrying'
+                   AND lock_token IS NOT NULL
+                   AND julianday(locked_until) <= julianday('now')`,
+            );
+            const candidates = await all(
+                `SELECT wn.*,
+                        c.phone_number, c.call_summary, c.ai_analysis,
+                        c.status AS call_status, c.duration AS call_duration,
+                        c.twilio_status
+                 FROM webhook_notifications wn
+                 JOIN calls c ON wn.call_sid = c.call_sid
+                 WHERE wn.status IN ('pending', 'retrying')
+                   AND wn.retry_count < ?
+                   AND (wn.next_attempt_at IS NULL OR julianday(wn.next_attempt_at) <= julianday('now'))
+                   AND (wn.lock_token IS NULL OR julianday(wn.locked_until) <= julianday('now'))
+                 ORDER BY
+                   CASE wn.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2
+                     WHEN 'normal' THEN 3 WHEN 'low' THEN 4 ELSE 5 END,
+                   CASE wn.notification_type WHEN 'call_failed' THEN 1
+                     WHEN 'call_completed' THEN 2 WHEN 'call_transcript' THEN 3 ELSE 4 END,
+                   wn.created_at ASC
+                 LIMIT ?`,
+                [safeRetries, safeLimit],
+            );
+            const claimed = [];
+            for (const candidate of candidates) {
+                const lockToken = randomUUID();
+                const changed = await run(
+                    `UPDATE webhook_notifications
+                     SET status = 'retrying', lock_token = ?, locked_at = ?, locked_until = ?
+                     WHERE id = ? AND status IN ('pending', 'retrying')
+                       AND (lock_token IS NULL OR julianday(locked_until) <= julianday('now'))`,
+                    [lockToken, now, lockedUntil, candidate.id],
+                );
+                if (changed) claimed.push({ ...candidate, status: 'retrying', lock_token: lockToken });
+            }
+            await run('COMMIT');
+            transactionStarted = false;
+            return { notifications: claimed, expired };
+        } catch (error) {
+            if (transactionStarted) await run('ROLLBACK').catch(() => {});
+            throw error;
+        } finally {
+            if (usesDedicatedConnection) {
+                await new Promise((resolve) => connection.close(() => resolve()));
+            }
+        }
+    }
+
+    async getWebhookNotificationStatusSummary() {
+        const row = await new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT
+                   (SELECT COUNT(*) FROM webhook_notifications WHERE status = 'pending') AS pending,
+                   (SELECT COUNT(*) FROM webhook_notifications WHERE status = 'retrying') AS retrying,
+                   (SELECT COUNT(*) FROM webhook_notifications
+                    WHERE status = 'failed' AND created_at >= datetime('now', '-7 days')) AS failed,
+                   (SELECT COUNT(*) FROM webhook_notifications
+                    WHERE error_message = 'telegram_delivery_outcome_unknown_requires_review') AS delivery_unknown`,
+                (err, result) => err ? reject(err) : resolve(result || {}),
+            );
+        });
+        return {
+            pending: Number(row.pending) || 0,
+            retrying: Number(row.retrying) || 0,
+            failed: Number(row.failed) || 0,
+            delivery_unknown: Number(row.delivery_unknown) || 0,
+        };
     }
 
     // Backward compatibility method
@@ -4296,6 +5701,79 @@ class EnhancedDatabase {
         });
     }
 
+    async addCallMetricOnce(call_sid, metric_type, metric_value, metric_data = null) {
+        return new Promise((resolve, reject) => {
+            const stmt = this.db.prepare(`
+                INSERT INTO call_metrics (call_sid, metric_type, metric_value, metric_data)
+                SELECT ?, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM call_metrics WHERE call_sid = ? AND metric_type = ?
+                )
+            `);
+            stmt.run(
+                [
+                    call_sid,
+                    metric_type,
+                    metric_value,
+                    JSON.stringify(metric_data),
+                    call_sid,
+                    metric_type,
+                ],
+                function (err) {
+                    if (err) reject(err);
+                    else resolve({ inserted: this.changes > 0, id: this.lastID || null });
+                },
+            );
+            stmt.finalize();
+        });
+    }
+
+    async getSpekoOperationalMetrics(hours = 24) {
+        const periodHours = Number.isFinite(Number(hours))
+            ? Math.min(720, Math.max(1, Math.floor(Number(hours))))
+            : 24;
+        return new Promise((resolve, reject) => {
+            const sql = `
+                SELECT
+                    CASE
+                        WHEN metric_type = 'speko_webhook_event'
+                        THEN COALESCE(json_extract(metric_data, '$.event_type'), 'unknown') ||
+                             CASE
+                                 WHEN json_extract(metric_data, '$.status') IS NOT NULL
+                                 THEN ':' || json_extract(metric_data, '$.status')
+                                 ELSE ''
+                             END
+                        WHEN metric_type = 'speko_call_created'
+                             AND json_extract(metric_data, '$.event_type') IS NOT NULL
+                        THEN json_extract(metric_data, '$.event_type')
+                        ELSE metric_type
+                    END AS event,
+                    COUNT(*) AS count,
+                    SUM(metric_value) AS total,
+                    AVG(metric_value) AS average,
+                    MAX(timestamp) AS last_occurrence
+                FROM call_metrics
+                WHERE metric_type GLOB 'speko_*'
+                  AND timestamp >= datetime('now', ?)
+                GROUP BY event
+                ORDER BY event
+            `;
+            this.db.all(sql, [`-${periodHours} hours`], (err, rows) => {
+                if (err) return reject(err);
+                resolve({
+                    period_hours: periodHours,
+                    events: rows.map((row) => ({
+                        event: row.event,
+                        count: Number(row.count) || 0,
+                        total: Number(row.total) || 0,
+                        average: Number(row.average) || 0,
+                        last_occurrence: row.last_occurrence || null,
+                    })),
+                });
+            });
+        });
+    }
+
     async createCallJob(job_type, payload = {}, run_at = null) {
         const scheduled = run_at || new Date().toISOString();
         return new Promise((resolve, reject) => {
@@ -4324,6 +5802,18 @@ class EnhancedDatabase {
                     resolve(row || null);
                 }
             });
+        });
+    }
+
+    async getCallJobDlqEntryByJobId(job_id) {
+        const id = Number(job_id);
+        if (!Number.isInteger(id) || id < 1) return null;
+        return new Promise((resolve, reject) => {
+            this.db.get(
+                'SELECT * FROM call_job_dlq WHERE job_id = ? LIMIT 1',
+                [id],
+                (err, row) => err ? reject(err) : resolve(row || null),
+            );
         });
     }
 
@@ -4357,6 +5847,31 @@ class EnhancedDatabase {
         });
     }
 
+    async getCallJobStatusSummary() {
+        const [statusRows, deadLetterCount] = await Promise.all([
+            new Promise((resolve, reject) => {
+                this.db.all(
+                    'SELECT status, COUNT(*) AS count FROM call_jobs GROUP BY status',
+                    (err, rows) => err ? reject(err) : resolve(rows || []),
+                );
+            }),
+            this.countOpenCallJobDlq(),
+        ]);
+        const summary = {
+            pending: 0,
+            running: 0,
+            completed: 0,
+            failed: 0,
+            open_dead_letters: Number(deadLetterCount) || 0,
+        };
+        for (const row of statusRows) {
+            if (Object.prototype.hasOwnProperty.call(summary, row.status)) {
+                summary[row.status] = Number(row.count) || 0;
+            }
+        }
+        return summary;
+    }
+
     async claimDueCallJobs(limit = 10) {
         const now = new Date().toISOString();
         const rows = await new Promise((resolve, reject) => {
@@ -4374,25 +5889,127 @@ class EnhancedDatabase {
 
         const claimed = [];
         for (const row of rows) {
+            const lockToken = `${now}#${randomUUID()}`;
             const updated = await new Promise((resolve, reject) => {
                 const sql = `
                     UPDATE call_jobs
                     SET status = 'running', attempts = attempts + 1, locked_at = ?, updated_at = ?
                     WHERE id = ? AND status = 'pending'
                 `;
-                this.db.run(sql, [now, now, row.id], function(err) {
+                this.db.run(sql, [lockToken, now, row.id], function(err) {
                     if (err) reject(err);
                     else resolve(this.changes);
                 });
             });
             if (updated) {
-                claimed.push({ ...row, attempts: (row.attempts || 0) + 1 });
+                claimed.push({
+                    ...row,
+                    attempts: (row.attempts || 0) + 1,
+                    locked_at: lockToken,
+                });
             }
         }
         return claimed;
     }
 
-    async rescheduleCallJob(job_id, run_at, error = null) {
+    async quarantineStaleRunningCallJobs(staleBefore) {
+        const cutoff = String(staleBefore || '').trim();
+        if (!cutoff || Number.isNaN(Date.parse(cutoff))) {
+            throw new Error('A valid stale call-job cutoff is required');
+        }
+        const marker = 'worker_interrupted_requires_review';
+        const reviewMessage = 'Worker stopped before recording the operation outcome; inspect before taking further action.';
+        const usesDedicatedConnection = this.dbPath !== ':memory:';
+        const connection = usesDedicatedConnection
+            ? await new Promise((resolve, reject) => {
+                const handle = new sqlite3.Database(this.dbPath, (err) => {
+                    if (err) reject(err);
+                    else resolve(handle);
+                });
+            })
+            : this.db;
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+        const all = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.all(sql, params, (err, rows) => err ? reject(err) : resolve(rows || []));
+        });
+        let transactionStarted = false;
+        try {
+            await run('PRAGMA busy_timeout = 5000');
+            await run('BEGIN IMMEDIATE');
+            transactionStarted = true;
+            const staleJobs = await all(
+                `SELECT * FROM call_jobs
+                 WHERE status = 'running'
+                   AND locked_at IS NOT NULL
+                   AND locked_at <= ?
+                 ORDER BY locked_at ASC LIMIT 100`,
+                [cutoff],
+            );
+            let quarantined = 0;
+            for (const job of staleJobs) {
+                const updatedAt = new Date().toISOString();
+                const updated = await run(
+                    `UPDATE call_jobs
+                     SET status = 'failed', last_error = ?, updated_at = ?,
+                         completed_at = COALESCE(completed_at, ?), locked_at = NULL
+                     WHERE id = ? AND status = 'running' AND locked_at = ? AND locked_at <= ?`,
+                    [marker, updatedAt, updatedAt, job.id, job.locked_at, cutoff],
+                );
+                if (!updated) continue;
+                await run(
+                    `INSERT INTO call_job_dlq (
+                        job_id, job_type, payload, attempts, last_error,
+                        dead_letter_reason, status, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                     ON CONFLICT(job_id) DO UPDATE SET
+                        job_type = excluded.job_type,
+                        payload = excluded.payload,
+                        attempts = excluded.attempts,
+                        last_error = CASE
+                            WHEN call_job_dlq.dead_letter_reason IN (
+                                'ambiguous_outbound_outcome', 'worker_interrupted_requires_review'
+                            ) THEN call_job_dlq.last_error
+                            ELSE excluded.last_error
+                        END,
+                        dead_letter_reason = CASE
+                            WHEN call_job_dlq.dead_letter_reason IN (
+                                'ambiguous_outbound_outcome', 'worker_interrupted_requires_review'
+                            ) THEN call_job_dlq.dead_letter_reason
+                            ELSE excluded.dead_letter_reason
+                        END,
+                        status = 'open', updated_at = excluded.updated_at`,
+                    [
+                        job.id,
+                        String(job.job_type || 'unknown'),
+                        typeof job.payload === 'string' ? job.payload : JSON.stringify(job.payload || {}),
+                        Math.max(0, Number(job.attempts) || 0),
+                        reviewMessage,
+                        marker,
+                        updatedAt,
+                    ],
+                );
+                quarantined += 1;
+            }
+            await run('COMMIT');
+            transactionStarted = false;
+            return quarantined;
+        } catch (error) {
+            if (transactionStarted) await run('ROLLBACK').catch(() => {});
+            throw error;
+        } finally {
+            if (usesDedicatedConnection) {
+                await new Promise((resolve) => connection.close(() => resolve()));
+            }
+        }
+    }
+
+    async rescheduleCallJob(job_id, run_at, error = null, expectedLockAt = null) {
+        if (!expectedLockAt) return 0;
         const updatedAt = new Date().toISOString();
         return new Promise((resolve, reject) => {
             const sql = `
@@ -4402,9 +6019,9 @@ class EnhancedDatabase {
                     last_error = ?,
                     updated_at = ?,
                     locked_at = NULL
-                WHERE id = ?
+                WHERE id = ? AND status = 'running' AND locked_at = ?
             `;
-            this.db.run(sql, [run_at, error, updatedAt, job_id], function(err) {
+            this.db.run(sql, [run_at, error, updatedAt, job_id, expectedLockAt], function(err) {
                 if (err) {
                     reject(err);
                 } else {
@@ -4414,7 +6031,8 @@ class EnhancedDatabase {
         });
     }
 
-    async completeCallJob(job_id, status = 'completed', error = null) {
+    async completeCallJob(job_id, status = 'completed', error = null, expectedLockAt = null) {
+        if (!expectedLockAt) return 0;
         const updatedAt = new Date().toISOString();
         const completedAt = (status === 'completed' || status === 'failed') ? updatedAt : null;
         return new Promise((resolve, reject) => {
@@ -4425,15 +6043,127 @@ class EnhancedDatabase {
                     updated_at = ?,
                     completed_at = COALESCE(?, completed_at),
                     locked_at = NULL
-                WHERE id = ?
+                WHERE id = ? AND status = 'running' AND locked_at = ?
             `;
-            this.db.run(sql, [status, error, updatedAt, completedAt, job_id], function(err) {
+            this.db.run(sql, [status, error, updatedAt, completedAt, job_id, expectedLockAt], function(err) {
                 if (err) {
                     reject(err);
                 } else {
                     resolve(this.changes);
                 }
             });
+        });
+    }
+
+    async failCallJobToDlq(job = {}, reason = 'non_retryable_error', error = null, expectedLockAt = null) {
+        const jobId = Number(job?.id);
+        if (!Number.isInteger(jobId) || jobId < 1 || !expectedLockAt) return false;
+        const now = new Date().toISOString();
+        const payload = typeof job?.payload === 'string'
+            ? job.payload
+            : JSON.stringify(job?.payload || {});
+        const attempts = Math.max(0, Number(job?.attempts) || 0);
+        const usesDedicatedConnection = this.dbPath !== ':memory:';
+        const connection = usesDedicatedConnection
+            ? await new Promise((resolve, reject) => {
+                const handle = new sqlite3.Database(this.dbPath, (err) => {
+                    if (err) reject(err);
+                    else resolve(handle);
+                });
+            })
+            : this.db;
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+        let transactionStarted = false;
+        try {
+            await run('PRAGMA busy_timeout = 5000');
+            await run('BEGIN IMMEDIATE');
+            transactionStarted = true;
+            const updated = await run(
+                `UPDATE call_jobs
+                 SET status = 'failed', last_error = ?, updated_at = ?,
+                     completed_at = ?, locked_at = NULL
+                 WHERE id = ? AND status = 'running' AND locked_at = ?`,
+                [error || job?.last_error || null, now, now, jobId, expectedLockAt],
+            );
+            if (!updated) {
+                await run('ROLLBACK');
+                transactionStarted = false;
+                return false;
+            }
+            await run(
+                `INSERT INTO call_job_dlq (
+                    job_id, job_type, payload, attempts, last_error,
+                    dead_letter_reason, status, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                 ON CONFLICT(job_id) DO UPDATE SET
+                    job_type = excluded.job_type,
+                    payload = excluded.payload,
+                    attempts = excluded.attempts,
+                    last_error = CASE
+                        WHEN call_job_dlq.dead_letter_reason IN (
+                            'ambiguous_outbound_outcome', 'worker_interrupted_requires_review'
+                        ) THEN call_job_dlq.last_error
+                        ELSE excluded.last_error
+                    END,
+                    dead_letter_reason = CASE
+                        WHEN call_job_dlq.dead_letter_reason IN (
+                            'ambiguous_outbound_outcome', 'worker_interrupted_requires_review'
+                        ) THEN call_job_dlq.dead_letter_reason
+                        ELSE excluded.dead_letter_reason
+                    END,
+                    status = 'open', updated_at = excluded.updated_at`,
+                [
+                    jobId,
+                    String(job?.job_type || 'unknown'),
+                    payload,
+                    attempts,
+                    error || job?.last_error || null,
+                    reason || null,
+                    now,
+                ],
+            );
+            await run('COMMIT');
+            transactionStarted = false;
+            return true;
+        } catch (failure) {
+            if (transactionStarted) await run('ROLLBACK').catch(() => {});
+            throw failure;
+        } finally {
+            if (usesDedicatedConnection) {
+                await new Promise((resolve) => connection.close(() => resolve()));
+            }
+        }
+    }
+
+    async updatePendingCallbackJob(job_id, status, run_at = null, error = null) {
+        const id = Number(job_id);
+        const normalizedStatus = String(status || '').trim().toLowerCase();
+        if (!Number.isInteger(id) || id < 1 || !['pending', 'completed', 'failed'].includes(normalizedStatus)) {
+            return 0;
+        }
+        if (normalizedStatus === 'pending' && !run_at) return 0;
+        const updatedAt = new Date().toISOString();
+        const completedAt = normalizedStatus === 'pending' ? null : updatedAt;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `UPDATE call_jobs
+                 SET status = ?, run_at = COALESCE(?, run_at), last_error = ?,
+                     updated_at = ?, completed_at = ?, locked_at = NULL
+                 WHERE id = ? AND job_type = 'callback_call' AND status = 'pending'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM call_job_dlq WHERE call_job_dlq.job_id = call_jobs.id
+                   )`,
+                [normalizedStatus, run_at, error, updatedAt, completedAt, id],
+                function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes || 0);
+                },
+            );
         });
     }
 
@@ -4596,8 +6326,18 @@ class EnhancedDatabase {
                 job_type = excluded.job_type,
                 payload = excluded.payload,
                 attempts = excluded.attempts,
-                last_error = excluded.last_error,
-                dead_letter_reason = excluded.dead_letter_reason,
+                last_error = CASE
+                    WHEN call_job_dlq.dead_letter_reason IN (
+                        'ambiguous_outbound_outcome', 'worker_interrupted_requires_review'
+                    ) THEN call_job_dlq.last_error
+                    ELSE excluded.last_error
+                END,
+                dead_letter_reason = CASE
+                    WHEN call_job_dlq.dead_letter_reason IN (
+                        'ambiguous_outbound_outcome', 'worker_interrupted_requires_review'
+                    ) THEN call_job_dlq.dead_letter_reason
+                    ELSE excluded.dead_letter_reason
+                END,
                 status = 'open',
                 updated_at = excluded.updated_at
         `;
@@ -4648,6 +6388,32 @@ class EnhancedDatabase {
         });
     }
 
+    async listCallJobDlqSummaries({ status = null, limit = 20, offset = 0 } = {}) {
+        const params = [];
+        const clauses = [];
+        if (status && String(status).toLowerCase() !== 'all') {
+            clauses.push('status = ?');
+            params.push(String(status).toLowerCase());
+        }
+        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+        const sql = `
+            SELECT id, job_id, job_type, attempts, dead_letter_reason, status,
+                   created_at, updated_at
+            FROM call_job_dlq
+            ${where}
+            ORDER BY created_at DESC
+            LIMIT ? OFFSET ?
+        `;
+        params.push(Math.min(100, Math.max(1, Number(limit) || 20)));
+        params.push(Math.max(0, Number(offset) || 0));
+        return new Promise((resolve, reject) => {
+            this.db.all(sql, params, (err, rows) => {
+                if (err) reject(err);
+                else resolve(rows || []);
+            });
+        });
+    }
+
     async getCallJobDlqEntry(dlqId) {
         return new Promise((resolve, reject) => {
             const sql = 'SELECT * FROM call_job_dlq WHERE id = ?';
@@ -4659,6 +6425,66 @@ class EnhancedDatabase {
                 }
             });
         });
+    }
+
+    async resolveSpekoCallDlqEntry(dlqId, resolution = {}) {
+        const id = Number(dlqId);
+        const sessionId = String(resolution.sessionId || '').trim().slice(0, 128);
+        const reason = String(resolution.reason || '').trim().slice(0, 500);
+        const actor = resolution.actor == null ? null : String(resolution.actor).slice(0, 128);
+        if (!Number.isInteger(id) || id < 1 || !sessionId || reason.length < 10) {
+            throw new Error('A DLQ id, provider session id, and resolution reason are required');
+        }
+        const run = (sql, params = []) => new Promise((resolve, reject) => this.db.run(sql, params, function(err) {
+            if (err) reject(err);
+            else resolve({ changes: this.changes || 0 });
+        }));
+        const get = (sql, params = []) => new Promise((resolve, reject) => this.db.get(sql, params, (err, row) => err ? reject(err) : resolve(row || null)));
+        let started = false;
+        try {
+            await run('BEGIN IMMEDIATE');
+            started = true;
+            const entry = await get('SELECT id, job_id, job_type, status FROM call_job_dlq WHERE id = ?', [id]);
+            if (!entry) {
+                await run('ROLLBACK');
+                started = false;
+                return { status: 'not_found' };
+            }
+            if (entry.status !== 'open') {
+                await run('ROLLBACK');
+                started = false;
+                return { status: 'not_open' };
+            }
+            if (!['outbound_call', 'callback_call'].includes(String(entry.job_type || ''))) {
+                await run('ROLLBACK');
+                started = false;
+                return { status: 'unsupported_job' };
+            }
+            const now = new Date().toISOString();
+            const updated = await run(
+                `UPDATE call_job_dlq SET status = 'resolved', resolved_at = ?, updated_at = ?
+                 WHERE id = ? AND status = 'open'`,
+                [now, now, id],
+            );
+            if (!updated.changes) throw new Error('DLQ entry changed during resolution');
+            await run(
+                `INSERT INTO service_health_logs (service_name, status, details) VALUES (?, ?, ?)`,
+                ['call_jobs', 'dlq_speko_resolved', JSON.stringify({
+                    dlq_id: id,
+                    job_id: Number(entry.job_id) || null,
+                    session_id: sessionId,
+                    reason,
+                    actor,
+                    at: now,
+                })],
+            );
+            await run('COMMIT');
+            started = false;
+            return { status: 'resolved', dlqId: id, sessionId };
+        } catch (error) {
+            if (started) await run('ROLLBACK').catch(() => {});
+            throw error;
+        }
     }
 
     async countOpenCallJobDlq() {
@@ -4694,6 +6520,103 @@ class EnhancedDatabase {
                 }
             });
         });
+    }
+
+    async replayCallJobDlqEntry(dlqId, { runAt, maxReplays = 2 } = {}) {
+        const id = Number(dlqId);
+        const limit = Math.max(1, Number(maxReplays) || 2);
+        const replayAt = runAt || new Date().toISOString();
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            this.db.run(sql, params, function(err) {
+                if (err) reject(err);
+                else resolve({ changes: this.changes || 0, lastID: this.lastID || 0 });
+            });
+        });
+        const get = (sql, params = []) => new Promise((resolve, reject) => {
+            this.db.get(sql, params, (err, row) => err ? reject(err) : resolve(row || null));
+        });
+
+        let transactionStarted = false;
+        try {
+            await run('BEGIN IMMEDIATE');
+            transactionStarted = true;
+            const entry = await get('SELECT * FROM call_job_dlq WHERE id = ?', [id]);
+            if (!entry) {
+                await run('ROLLBACK');
+                transactionStarted = false;
+                return { status: 'not_found' };
+            }
+            if (entry.status !== 'open') {
+                await run('ROLLBACK');
+                transactionStarted = false;
+                return { status: 'already_replayed' };
+            }
+            const reviewOnlyReason = [
+                'ambiguous_outbound_outcome',
+                'worker_interrupted_requires_review',
+            ].includes(entry.dead_letter_reason);
+            const sideEffectingCallJob = ['outbound_call', 'callback_call'].includes(
+                String(entry.job_type || '').toLowerCase(),
+            );
+            if (reviewOnlyReason || sideEffectingCallJob) {
+                await run('ROLLBACK');
+                transactionStarted = false;
+                return {
+                    status: 'requires_review',
+                    deadLetterReason: reviewOnlyReason
+                        ? entry.dead_letter_reason
+                        : 'side_effecting_call_requires_review',
+                };
+            }
+            if (Number(entry.replay_count) >= limit) {
+                await run('ROLLBACK');
+                transactionStarted = false;
+                return {
+                    status: 'replay_limit_reached',
+                    replayCount: Number(entry.replay_count) || 0,
+                };
+            }
+
+            let payload;
+            try {
+                payload = entry.payload ? JSON.parse(entry.payload) : {};
+            } catch {
+                await run('ROLLBACK');
+                transactionStarted = false;
+                return { status: 'invalid_payload' };
+            }
+            const created = await run(
+                `INSERT INTO call_jobs (job_type, payload, status, run_at, attempts, created_at, updated_at)
+                 VALUES (?, ?, 'pending', ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+                [String(entry.job_type || 'unknown'), JSON.stringify(payload), replayAt],
+            );
+            const replayJobId = created.lastID;
+            const updated = await run(
+                `UPDATE call_job_dlq
+                 SET replay_count = replay_count + 1,
+                     status = 'replayed',
+                     last_replay_job_id = ?,
+                     replayed_at = ?,
+                     updated_at = ?
+                 WHERE id = ? AND status = 'open' AND replay_count < ?`,
+                [replayJobId, replayAt, replayAt, id, limit],
+            );
+            if (!updated.changes) {
+                throw new Error('DLQ entry changed during replay transaction');
+            }
+            await run('COMMIT');
+            transactionStarted = false;
+            return {
+                status: 'replayed',
+                dlqId: id,
+                originalJobId: entry.job_id,
+                replayJobId,
+                replayCount: (Number(entry.replay_count) || 0) + 1,
+            };
+        } catch (error) {
+            if (transactionStarted) await run('ROLLBACK').catch(() => {});
+            throw error;
+        }
     }
 
     // FIXED: User session tracking - Using INSERT OR REPLACE instead of ON CONFLICT
@@ -4768,6 +6691,29 @@ class EnhancedDatabase {
                 }
             });
         });
+    }
+
+    async getSpekoCallBySessionId(session_id) {
+        const normalizedSessionId = String(session_id || '').trim();
+        if (!normalizedSessionId || normalizedSessionId.length > 256) return null;
+        const callSid = await new Promise((resolve, reject) => {
+            const sql = `
+                SELECT call_sid
+                FROM call_states
+                WHERE state = 'call_created'
+                  AND json_extract(data, '$.provider') = 'speko'
+                  AND json_extract(data, '$.provider_metadata.speko_session_id') = ?
+                ORDER BY timestamp DESC, sequence_number DESC
+                LIMIT 1
+            `;
+            this.db.get(sql, [normalizedSessionId], (err, row) => {
+                if (err) reject(err);
+                else resolve(row?.call_sid || null);
+            });
+        });
+        if (!callSid) return null;
+        const call = await this.getCall(callSid);
+        return call ? { ...call, provider: 'speko' } : null;
     }
 
     async upsertCallOutcome(outcome = {}) {

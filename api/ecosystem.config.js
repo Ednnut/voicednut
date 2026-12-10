@@ -8,7 +8,7 @@ module.exports = {
     {
       name: 'API',
       script: 'app.js',
-      cwd: '/home/ubuntu/voxly/api',
+      cwd: __dirname,
       instances: 1,
       exec_mode: 'fork',
 
@@ -44,8 +44,8 @@ module.exports = {
       user: 'ubuntu',
       host: '3.135.63.195',
       ref: 'origin/main',
-      repo: 'git@github.com:crampd/voicednut.git',
-      path: '/home/ubuntu/voxly',
+      repo: 'git@github.com:Ednnut/voicednut.git',
+      path: '/home/ubuntu/voicednut',
       'pre-setup': 'apt-get install git -y',
       'post-setup': 'ls -la',
       'pre-deploy': 'pm2 startOrRestart ecosystem.config.js --env production',

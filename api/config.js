@@ -1,6 +1,7 @@
 require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
+const { isSpekoWebhookSecret } = require("./providers/telephony/spekoWebhookSecurity");
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -46,6 +47,31 @@ function normalizeHostname(value) {
     // fall through to basic cleanup
   }
   return trimmed.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
+function normalizePublicBaseUrl(value, protocol, variableName) {
+  if (!value) return "";
+  const trimmed = String(value).trim();
+  if (!trimmed) return "";
+  const candidate = trimmed.includes("://") ? trimmed : `${protocol}://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`${variableName} must be a valid public origin or hostname.`);
+  }
+  if (
+    parsed.protocol !== `${protocol}:` ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(`${variableName} must use ${protocol.toUpperCase()} and contain only an origin.`);
+  }
+  return parsed.origin;
 }
 
 function parseList(rawValue) {
@@ -461,9 +487,70 @@ const telegramWebhookValidation = telegramWebhookValidationModes.has(
   : isProduction
     ? "strict"
     : "warn";
-const callProvider = ensure("CALL_PROVIDER", "twilio").toLowerCase();
+const callProvider = ensure("CALL_PROVIDER", "speko").toLowerCase();
+const spekoExclusiveModeRaw = readEnv("SPEKO_EXCLUSIVE_MODE");
+const spekoExclusiveModeValid = !spekoExclusiveModeRaw ||
+  ["1", "true", "yes", "on", "0", "false", "no", "off"].includes(String(spekoExclusiveModeRaw).trim().toLowerCase());
+const spekoExclusiveMode = readBooleanEnv("SPEKO_EXCLUSIVE_MODE", false);
+const spekoAgentReleaseGateRaw = readEnv("SPEKO_AGENT_RELEASE_GATE_REQUIRED");
+const spekoAgentReleaseGateValid = !spekoAgentReleaseGateRaw ||
+  ["1", "true", "yes", "on", "0", "false", "no", "off"].includes(String(spekoAgentReleaseGateRaw).trim().toLowerCase());
+const spekoAgentReleaseGateRequired = readBooleanEnv(
+  "SPEKO_AGENT_RELEASE_GATE_REQUIRED",
+  spekoExclusiveMode,
+);
+const spekoEnabled =
+  String(readEnv("SPEKO_ENABLED") || (callProvider === "speko" ? "true" : "false")).toLowerCase() === "true";
+const spekoMonthlySpendLimitUsdValue = readEnv("SPEKO_MONTHLY_SPEND_LIMIT_USD");
+const spekoLowBalanceAlertUsdValue = readEnv("SPEKO_LOW_BALANCE_ALERT_USD");
+const spekoMonthlySpendLimitUsdRaw = Number(spekoMonthlySpendLimitUsdValue || "0");
+const spekoLowBalanceAlertUsdRaw = Number(spekoLowBalanceAlertUsdValue || "0");
+const spekoBudgetConfigValid =
+  (!spekoMonthlySpendLimitUsdValue || (Number.isFinite(spekoMonthlySpendLimitUsdRaw) && spekoMonthlySpendLimitUsdRaw >= 0)) &&
+  (!spekoLowBalanceAlertUsdValue || (Number.isFinite(spekoLowBalanceAlertUsdRaw) && spekoLowBalanceAlertUsdRaw >= 0));
+const spekoReconcileIntervalMsRaw = Number(readEnv("SPEKO_RECONCILE_INTERVAL_MS") || "120000");
+const spekoReconcileStaleMinutesRaw = Number(readEnv("SPEKO_RECONCILE_STALE_MINUTES") || "5");
+const spekoInboundEnabled =
+  String(readEnv("SPEKO_INBOUND_ENABLED") || "false").toLowerCase() === "true";
+const spekoCallControlEnabled =
+  String(readEnv("SPEKO_CALL_CONTROL_ENABLED") || "false").toLowerCase() === "true";
+const spekoRunMode =
+  String(readEnv("SPEKO_RUN_MODE") || "s2s").trim().toLowerCase() === "cascade"
+    ? "cascade"
+    : "s2s";
+const spekoS2sModel =
+  String(readEnv("SPEKO_S2S_MODEL") || "openai:gpt-live-1.1").trim() ||
+  "openai:gpt-live-1.1";
+const spekoMaxDurationSeconds = Number(
+  readEnv("SPEKO_MAX_DURATION_SECONDS") || "300",
+);
+const spekoRingTimeoutSeconds = Number(
+  readEnv("SPEKO_RING_TIMEOUT_SECONDS") || "45",
+);
+const spekoRequestTimeoutMs = Number(
+  readEnv("SPEKO_REQUEST_TIMEOUT_MS") || "30000",
+);
+const spekoAgentVersionRaw = readEnv("SPEKO_AGENT_VERSION");
+const spekoAgentVersion = spekoAgentVersionRaw
+  ? Number(spekoAgentVersionRaw)
+  : null;
 const apiSecret = readEnv("API_SECRET");
 const adminApiToken = apiSecret || readEnv("ADMIN_API_TOKEN");
+function parseAdminUserTokens(rawValue) {
+  if (!rawValue) return {};
+  try {
+    const parsed = JSON.parse(rawValue);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter(([actor, token]) =>
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(actor) &&
+      typeof token === "string" && token.length >= 32,
+    ));
+  } catch (_) {
+    console.warn('ADMIN_API_USER_TOKENS must be a JSON object of actor IDs to tokens');
+    return {};
+  }
+}
+const adminUserTokens = parseAdminUserTokens(readEnv("ADMIN_API_USER_TOKENS"));
 const complianceModeRaw = (
   readEnv("CONFIG_COMPLIANCE_MODE") || "safe"
 ).toLowerCase();
@@ -506,6 +593,43 @@ const streamAuthMaxSkewMs = Number(
 const miniAppUrl = readEnv("MINI_APP_URL") || "";
 const miniAppSessionSecret =
   readEnv("MINI_APP_SESSION_SECRET") || apiHmacSecret || adminApiToken || "";
+const customerSessionSecret = readEnv("CUSTOMER_SESSION_SECRET") || "";
+const customerRegistrationEnabled = readBooleanEnv("CUSTOMER_REGISTRATION_ENABLED", false);
+const customerSessionTtlSeconds = Number(readEnv("CUSTOMER_SESSION_TTL_SECONDS") || "3600");
+const customerAuthRateLimitWindowMs = Number(
+  readEnv("CUSTOMER_AUTH_RATE_LIMIT_WINDOW_MS") || "900000",
+);
+const customerAuthRateLimitMax = Number(readEnv("CUSTOMER_AUTH_RATE_LIMIT_MAX") || "10");
+const customerStagingCallNumbersRaw = readEnv("CUSTOMER_STAGING_CALL_ALLOWED_NUMBERS") || "";
+const customerStagingCallNumbers = parseList(customerStagingCallNumbersRaw);
+const customerStagingCallNumbersValid =
+  customerStagingCallNumbers.length > 0 &&
+  customerStagingCallNumbers.every((number) => /^\+[1-9]\d{1,14}$/.test(number));
+const customerStagingCallDailyLimitRaw = Number(
+  readEnv("CUSTOMER_STAGING_CALL_DAILY_LIMIT") || "0",
+);
+const customerStagingCallDailyLimit =
+  Number.isInteger(customerStagingCallDailyLimitRaw) &&
+  customerStagingCallDailyLimitRaw >= 1 &&
+  customerStagingCallDailyLimitRaw <= 20
+    ? customerStagingCallDailyLimitRaw
+    : 0;
+const customerStagingCallsEnabled =
+  process.env.NODE_ENV === "staging" &&
+  readBooleanEnv("CUSTOMER_STAGING_CALLS_ENABLED", false) &&
+  customerStagingCallNumbersValid &&
+  customerStagingCallDailyLimit > 0 &&
+  callProvider === "speko" &&
+  spekoEnabled &&
+  Boolean(readEnv("SPEKO_API_KEY")) &&
+  Boolean(readEnv("SPEKO_AGENT_ID")) &&
+  isSpekoWebhookSecret(readEnv("SPEKO_WEBHOOK_SECRET")) &&
+  spekoBudgetConfigValid &&
+  Number.isFinite(spekoMonthlySpendLimitUsdRaw) &&
+  spekoMonthlySpendLimitUsdRaw > 0 &&
+  Number.isFinite(spekoMaxDurationSeconds) &&
+  spekoMaxDurationSeconds >= 30 &&
+  spekoMaxDurationSeconds <= 300;
 const miniAppAllowUnknownUsers = readBooleanEnv("MINI_APP_ALLOW_UNKNOWN_USERS", false);
 const miniAppSessionTtlSeconds = Number(
   readEnv("MINI_APP_SESSION_TTL_SECONDS") || "900",
@@ -910,6 +1034,16 @@ const vonagePrivateKey = loadPrivateKey(readEnv("VONAGE_PRIVATE_KEY"));
 const vonageVoiceWebsocketContentType =
   readEnv("VONAGE_WEBSOCKET_CONTENT_TYPE") || "audio/l16;rate=16000";
 const serverHostname = normalizeHostname(ensure("SERVER", ""));
+const publicHttpBaseUrl = normalizePublicBaseUrl(
+  readEnv("PUBLIC_HTTP_BASE_URL") || serverHostname,
+  "https",
+  "PUBLIC_HTTP_BASE_URL",
+);
+const publicWsBaseUrl = normalizePublicBaseUrl(
+  readEnv("PUBLIC_WS_BASE_URL") || serverHostname,
+  "wss",
+  "PUBLIC_WS_BASE_URL",
+);
 const liveConsoleAudioTickMs = Number(
   readEnv("LIVE_CONSOLE_AUDIO_TICK_MS") || "160",
 );
@@ -1009,7 +1143,9 @@ const emailCircuitBreakerCooldownMs = Number(
 const smsProviderTimeoutMs = Number(
   readEnv("SMS_PROVIDER_TIMEOUT_MS") || "15000",
 );
-const smsProvider = (readEnv("SMS_PROVIDER") || callProvider).toLowerCase();
+// Voice and SMS providers are configured independently. Speko only supports
+// voice, so keep the established Twilio SMS default when SMS_PROVIDER is unset.
+const smsProvider = (readEnv("SMS_PROVIDER") || "twilio").toLowerCase();
 const smsAiTimeoutMs = Number(readEnv("SMS_AI_TIMEOUT_MS") || "12000");
 const smsMaxMessageChars = Number(readEnv("SMS_MAX_MESSAGE_CHARS") || "1600");
 const smsMaxBulkRecipients = Number(readEnv("SMS_MAX_BULK_RECIPIENTS") || "100");
@@ -1062,7 +1198,7 @@ const outboundHandlerTimeoutMs = Number(
 );
 const emailUnsubscribeUrl =
   readEnv("EMAIL_UNSUBSCRIBE_URL") ||
-  (serverHostname ? `https://${serverHostname}/webhook/email-unsubscribe` : "");
+  (publicHttpBaseUrl ? `${publicHttpBaseUrl}/webhook/email-unsubscribe` : "");
 const emailWarmupMaxPerDay = Number(readEnv("EMAIL_WARMUP_MAX_PER_DAY") || "0");
 const emailDkimEnabled =
   String(readEnv("EMAIL_DKIM_ENABLED") || "true").toLowerCase() === "true";
@@ -1104,6 +1240,58 @@ const salesforceInstanceUrl = readEnv("SALESFORCE_INSTANCE_URL");
 module.exports = {
   platform: {
     provider: callProvider,
+  },
+  speko: {
+    enabled: spekoEnabled,
+    exclusiveMode: spekoExclusiveMode,
+    exclusiveModeValid: spekoExclusiveModeValid,
+    agentReleaseGateRequired: spekoAgentReleaseGateRequired,
+    agentReleaseGateValid: spekoAgentReleaseGateValid,
+    budgetConfigValid: spekoBudgetConfigValid,
+    monthlySpendLimitUsd:
+      Number.isFinite(spekoMonthlySpendLimitUsdRaw) && spekoMonthlySpendLimitUsdRaw > 0
+        ? spekoMonthlySpendLimitUsdRaw
+        : 0,
+    lowBalanceAlertUsd:
+      Number.isFinite(spekoLowBalanceAlertUsdRaw) && spekoLowBalanceAlertUsdRaw > 0
+        ? spekoLowBalanceAlertUsdRaw
+        : 0,
+    reconcileIntervalMs:
+      Number.isFinite(spekoReconcileIntervalMsRaw) && spekoReconcileIntervalMsRaw >= 30000
+        ? Math.floor(spekoReconcileIntervalMsRaw)
+        : 120000,
+    reconcileStaleMinutes:
+      Number.isFinite(spekoReconcileStaleMinutesRaw) && spekoReconcileStaleMinutesRaw >= 1
+        ? Math.floor(spekoReconcileStaleMinutesRaw)
+        : 5,
+    inboundEnabled: spekoInboundEnabled,
+    callControlEnabled: spekoCallControlEnabled,
+    runMode: spekoRunMode,
+    s2sModel: spekoS2sModel,
+    agentToolsEnabled:
+      String(readEnv("SPEKO_AGENT_TOOLS_ENABLED") || "false").toLowerCase() === "true",
+    apiKey: readEnv("SPEKO_API_KEY"),
+    baseUrl: readEnv("SPEKO_BASE_URL") || "https://api.speko.dev",
+    agentId: readEnv("SPEKO_AGENT_ID"),
+    agentVersion:
+      spekoAgentVersionRaw ? spekoAgentVersion : null,
+    brokerId: readEnv("SPEKO_BROKER_ID"),
+    phoneNumber: readEnv("SPEKO_PHONE_NUMBER"),
+    inboundPhoneNumber: readEnv("SPEKO_INBOUND_PHONE_NUMBER"),
+    webhookSecret: readEnv("SPEKO_WEBHOOK_SECRET"),
+    agentToolWebhookSecret: readEnv("SPEKO_AGENT_TOOL_WEBHOOK_SECRET"),
+    requestTimeoutMs:
+      Number.isFinite(spekoRequestTimeoutMs) && spekoRequestTimeoutMs > 0
+        ? Math.floor(spekoRequestTimeoutMs)
+        : 30000,
+    maxDurationSeconds:
+      Number.isFinite(spekoMaxDurationSeconds)
+        ? Math.floor(spekoMaxDurationSeconds)
+        : 300,
+    ringTimeoutSeconds:
+      Number.isFinite(spekoRingTimeoutSeconds)
+        ? Math.floor(spekoRingTimeoutSeconds)
+        : 45,
   },
   twilio: {
     accountSid: ensure("TWILIO_ACCOUNT_SID"),
@@ -1314,7 +1502,7 @@ module.exports = {
   },
   openRouter: {
     apiKey: ensure("OPENROUTER_API_KEY"),
-    model: ensure("OPENROUTER_MODEL", "meta-llama/llama-3.1-8b-instruct:free"),
+    model: ensure("OPENROUTER_MODEL", "openai/gpt-4o-mini"),
     backupModel: readEnv("OPENROUTER_BACKUP_MODEL"),
     siteUrl: ensure("YOUR_SITE_URL", "http://localhost:3000"),
     siteName: ensure("YOUR_SITE_NAME", "Voice Call Bot"),
@@ -1406,9 +1594,33 @@ module.exports = {
       },
     },
   },
+  customerAccounts: {
+    sessionSecret: customerSessionSecret,
+    publicUrl: readEnv("CUSTOMER_PUBLIC_URL") || "",
+    registrationEnabled: customerRegistrationEnabled,
+    stagingCalls: {
+      enabled: customerStagingCallsEnabled,
+      allowedNumbers: customerStagingCallNumbersValid
+        ? customerStagingCallNumbers
+        : [],
+      dailyLimit: customerStagingCallDailyLimit,
+      maxDurationSeconds: spekoMaxDurationSeconds,
+    },
+    sessionTtlSeconds: Number.isFinite(customerSessionTtlSeconds)
+      ? Math.max(60, Math.floor(customerSessionTtlSeconds))
+      : 3600,
+    authRateLimitWindowMs: Number.isFinite(customerAuthRateLimitWindowMs)
+      ? Math.max(1000, Math.floor(customerAuthRateLimitWindowMs))
+      : 900000,
+    authRateLimitMax: Number.isFinite(customerAuthRateLimitMax)
+      ? Math.max(1, Math.floor(customerAuthRateLimitMax))
+      : 10,
+  },
   server: {
     port: Number(ensure("PORT", "3000")),
     hostname: serverHostname,
+    publicHttpBaseUrl,
+    publicWsBaseUrl,
     corsOrigins,
     requestTimeoutMs: Number(readEnv("SERVER_REQUEST_TIMEOUT_MS") || "120000"),
     headersTimeoutMs: Number(readEnv("SERVER_HEADERS_TIMEOUT_MS") || "65000"),
@@ -1425,6 +1637,7 @@ module.exports = {
   },
   admin: {
     apiToken: adminApiToken,
+    userTokens: adminUserTokens,
   },
   compliance: {
     mode: complianceMode,
