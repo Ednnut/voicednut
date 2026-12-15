@@ -162,29 +162,103 @@ function withCustomerAgentConfiguration(agent) {
   };
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasExactKeys(value, expectedKeys) {
+  if (!isRecord(value)) return false;
+  const actualKeys = Object.keys(value).sort();
+  const expected = [...expectedKeys].sort();
+  return actualKeys.length === expected.length &&
+    actualKeys.every((key, index) => key === expected[index]);
+}
+
+function isNullableString(value) {
+  return value === null || typeof value === "string";
+}
+
+function isNullableBoolean(value) {
+  return value === null || typeof value === "boolean";
+}
+
+function isNullableFiniteNumber(value) {
+  return value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
 function isAgentConfigurationV1(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  if (value.schema_version !== AGENT_CONFIGURATION_SCHEMA_VERSION) return false;
-  return Boolean(
-    value.identity &&
-      typeof value.identity === "object" &&
-      value.context &&
-      typeof value.context === "object" &&
-      value.instructions &&
-      typeof value.instructions === "object" &&
-      value.objectives &&
-      typeof value.objectives === "object" &&
-      value.voice &&
-      typeof value.voice === "object" &&
-      value.workflows &&
-      typeof value.workflows === "object" &&
-      value.workflows.digit_capture &&
-      typeof value.workflows.digit_capture === "object" &&
-      value.workflows.payment &&
-      typeof value.workflows.payment === "object" &&
-      value.workflows.payment.messages &&
-      typeof value.workflows.payment.messages === "object",
-  );
+  if (!hasExactKeys(value, [
+    "schema_version",
+    "identity",
+    "context",
+    "instructions",
+    "objectives",
+    "voice",
+    "workflows",
+  ]) || value.schema_version !== AGENT_CONFIGURATION_SCHEMA_VERSION) {
+    return false;
+  }
+
+  const { identity, context, instructions, objectives, voice, workflows } = value;
+  if (
+    !hasExactKeys(identity, ["name", "description"]) ||
+    !isNullableString(identity.name) ||
+    !isNullableString(identity.description) ||
+    !hasExactKeys(context, ["business_id"]) ||
+    !isNullableString(context.business_id) ||
+    !hasExactKeys(instructions, ["system_prompt", "greeting"]) ||
+    !isNullableString(instructions.system_prompt) ||
+    !isNullableString(instructions.greeting) ||
+    !hasExactKeys(objectives, ["tags", "profile"]) ||
+    !Array.isArray(objectives.tags) ||
+    !objectives.tags.every((tag) => typeof tag === "string") ||
+    !isNullableString(objectives.profile) ||
+    !hasExactKeys(voice, ["model_preference"]) ||
+    !isNullableString(voice.model_preference) ||
+    !hasExactKeys(workflows, ["digit_capture", "payment"])
+  ) {
+    return false;
+  }
+
+  const { digit_capture: digitCapture, payment } = workflows;
+  if (
+    !hasExactKeys(digitCapture, [
+      "supported",
+      "requires_otp",
+      "expected_length",
+      "allow_terminator",
+      "terminator_char",
+    ]) ||
+    !isNullableBoolean(digitCapture.supported) ||
+    typeof digitCapture.requires_otp !== "boolean" ||
+    !isNullableFiniteNumber(digitCapture.expected_length) ||
+    typeof digitCapture.allow_terminator !== "boolean" ||
+    !isNullableString(digitCapture.terminator_char) ||
+    !hasExactKeys(payment, [
+      "supported",
+      "enabled",
+      "connector",
+      "amount",
+      "currency",
+      "description",
+      "policy",
+      "messages",
+    ]) ||
+    !isNullableBoolean(payment.supported) ||
+    typeof payment.enabled !== "boolean" ||
+    !isNullableString(payment.connector) ||
+    !isNullableString(payment.amount) ||
+    !isNullableString(payment.currency) ||
+    !isNullableString(payment.description) ||
+    (payment.policy !== null && !isRecord(payment.policy)) ||
+    !hasExactKeys(payment.messages, ["start", "success", "failure", "retry"]) ||
+    !["start", "success", "failure", "retry"].every((key) =>
+      isNullableString(payment.messages[key]))
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 module.exports = {

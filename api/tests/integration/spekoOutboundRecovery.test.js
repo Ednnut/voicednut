@@ -181,6 +181,50 @@ describe("Speko outbound call recovery", () => {
     );
   });
 
+  it("rebuilds runtime configuration from legacy snapshot fields when its projection is malformed", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const templateId = await db.createCallTemplate({
+      name: "Malformed projection template",
+      prompt: "Current instructions.",
+      first_message: "Current greeting.",
+      version: 2,
+    });
+    const versionOne = __testables.normalizeScriptTemplateRecord({
+      id: templateId,
+      name: "Malformed projection template",
+      prompt: "Saved v1 instructions.",
+      first_message: "Saved v1 greeting.",
+      version: 1,
+    });
+    const snapshot = __testables.buildCallTemplateVersionSnapshot(versionOne);
+    snapshot.agent_configuration.workflows.payment.messages = null;
+    await db.saveCallTemplateVersion(
+      templateId,
+      1,
+      snapshot,
+      { reason: "malformed_projection_test" },
+    );
+
+    const result = await __testables.placeOutboundCall({
+      ...outboundPayload("operator-malformed-projection-fallback"),
+      script_id: templateId,
+      script_version: 1,
+    }, "api.example.test");
+    const createdState = await db.getLatestCallState(result.callId, "call_created");
+
+    assert.equal(adapter.state.callOptions.systemPrompt, "Saved v1 instructions.");
+    assert.equal(adapter.state.callOptions.firstMessage, "Saved v1 greeting.");
+    assert.equal(
+      createdState.agent_configuration_snapshot.instructions.system_prompt,
+      "Saved v1 instructions.",
+    );
+    assert.deepEqual(
+      createdState.agent_configuration_snapshot.workflows.payment.messages,
+      { start: null, success: null, failure: null, retry: null },
+    );
+  });
+
   it("does not label current template configuration as a missing historical version", async () => {
     const adapter = fakeAdapter();
     __testables.setSpekoVoiceAdapterForTests(adapter);

@@ -5,6 +5,10 @@
 **Latest staging readiness (2026-12-03T03:52:32Z): NOT READY — current Codespaces process lacks required staging settings; the preflight was skipped pending configuration. The prior offline preflight exited 1 (2 pass / 8 fail / 4 skip). No call or provider operation was performed.**
 **External actions:** no provider network requests, PSTN calls, messages, agent changes, or charges were made.
 
+**Latest local check (2026-12-15T22:49:55Z): NOT READY.** The offline preflight exited 1 with 2 passes, 8 failures, and 4 skips. It reported `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, and `pstn_calls_started: false`. Missing configuration includes the staging workspace attestation, Speko API key and agent ID, admin/API credential, non-production Voicednut API origin, public HTTPS/WSS origins, and webhook secret. This check is configuration-only and does not establish whether account-level secrets or a separately deployed staging environment exist.
+
+The customer-auth offline preflight at the same time also exited 1: one check passed, four failed, and registration remained disabled. It reported `network_requests: 0`, `emails_sent: 0`, and `secrets_printed: false`. The unique customer session secret, HTTPS customer URL, SendGrid credential, and verified sender configuration remain missing.
+
 ## 1. Selected provider: Speko
 
 Use **Speko outbound voice sessions** for the first staging drill.
