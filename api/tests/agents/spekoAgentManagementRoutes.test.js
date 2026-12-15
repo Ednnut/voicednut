@@ -70,6 +70,175 @@ describe("Speko agent management routes", () => {
     assert.equal(snapshot.speko_agent_version, 3);
   });
 
+  it("projects call-template fields into a versioned agent configuration without merging provider or lifecycle data", () => {
+    const script = __testables.normalizeScriptTemplateRecord({
+      id: 9,
+      name: "Renewal",
+      description: "Customer renewal calls",
+      prompt: "Confirm the renewal details.",
+      first_message: "Hello from Voicednut.",
+      business_id: "business_7",
+      voice_model: "legacy_voice_model",
+      speko_agent_id: "agent_renewal",
+      speko_agent_version: "6",
+      objective_tags: ["collect_payment"],
+      supports_payment: true,
+      supports_digit_capture: null,
+      requires_otp: true,
+      default_profile: "support",
+      expected_length: 6,
+      allow_terminator: true,
+      terminator_char: "#",
+      payment_enabled: true,
+      payment_connector: "stripe",
+      payment_amount: "25.50",
+      payment_currency: "USD",
+      payment_description: "Renewal fee",
+      payment_policy: { confirmation_required: true },
+      payment_start_message: "Starting payment.",
+      payment_success_message: "Payment received.",
+      payment_failure_message: "Payment failed.",
+      payment_retry_message: "Please try again.",
+      lifecycle_state: "review",
+    });
+
+    const snapshot = __testables.buildCallTemplateVersionSnapshot(script);
+    assert.deepEqual(snapshot.agent_configuration, {
+      schema_version: 1,
+      identity: { name: "Renewal", description: "Customer renewal calls" },
+      context: { business_id: "business_7" },
+      instructions: {
+        system_prompt: "Confirm the renewal details.",
+        greeting: "Hello from Voicednut.",
+      },
+      objectives: { tags: ["collect_payment"], profile: "support" },
+      voice: { model_preference: "legacy_voice_model" },
+      workflows: {
+        digit_capture: {
+          supported: null,
+          requires_otp: true,
+          expected_length: 6,
+          allow_terminator: true,
+          terminator_char: "#",
+        },
+        payment: {
+          supported: true,
+          enabled: true,
+          connector: "stripe",
+          amount: "25.50",
+          currency: "USD",
+          description: "Renewal fee",
+          policy: { confirmation_required: true },
+          messages: {
+            start: "Starting payment.",
+            success: "Payment received.",
+            failure: "Payment failed.",
+            retry: "Please try again.",
+          },
+        },
+      },
+    });
+    assert.equal(snapshot.speko_agent_id, "agent_renewal");
+    assert.equal(snapshot.speko_agent_version, 6);
+    assert.equal(snapshot.lifecycle_state, "review");
+    assert.equal("speko_agent_version" in snapshot.agent_configuration, false);
+
+    const changedProjection = {
+      ...snapshot.agent_configuration,
+      identity: { ...snapshot.agent_configuration.identity, name: "Ignored projection edit" },
+    };
+    assert.deepEqual(
+      __testables.buildCallTemplateSnapshotDiff(
+        snapshot,
+        { ...snapshot, agent_configuration: changedProjection },
+      ),
+      [],
+    );
+  });
+
+  it("simulates a selected immutable script version without contacting a provider", async () => {
+    const scriptId = 17;
+    const currentScript = __testables.normalizeScriptTemplateRecord({
+      id: scriptId,
+      name: "Versioned support",
+      prompt: "Current prompt for {customer}.",
+      first_message: "Current greeting for {customer}.",
+      version: 2,
+    });
+    const oldVersion = __testables.normalizeScriptTemplateRecord({
+      id: scriptId,
+      name: "Versioned support",
+      prompt: "Saved v1 prompt for {customer}.",
+      first_message: "Saved v1 greeting for {customer}.",
+      version: 1,
+    });
+    const oldSnapshot = __testables.buildCallTemplateVersionSnapshot(oldVersion);
+    __testables.setDbForTests({
+      getCallTemplateById: async () => currentScript,
+      getCallTemplateVersion: async (_id, version) => version === 1
+        ? { version: 1, snapshot: JSON.stringify(oldSnapshot) }
+        : null,
+    });
+
+    try {
+      const selectedVersion = await request(app)
+        .get(`/api/call-scripts/${scriptId}/versions/1`)
+        .set("x-admin-token", adminToken);
+      assert.equal(selectedVersion.status, 200);
+      assert.equal(selectedVersion.body.version, 1);
+      assert.equal(
+        selectedVersion.body.script.prompt,
+        "Saved v1 prompt for {customer}.",
+      );
+
+      const missingVersion = await request(app)
+        .get(`/api/call-scripts/${scriptId}/versions/3`)
+        .set("x-admin-token", adminToken);
+      assert.equal(missingVersion.status, 404);
+
+      const historical = await request(app)
+        .post(`/api/call-scripts/${scriptId}/simulate?version=1`)
+        .set("x-admin-token", adminToken)
+        .send({ variables: { customer: "Ari" } });
+      assert.equal(historical.status, 200);
+      assert.equal(historical.body.simulation.script_version, 1);
+      assert.equal(
+        historical.body.simulation.rendered_prompt,
+        "Saved v1 prompt for Ari.",
+      );
+      assert.equal(
+        historical.body.simulation.rendered_first_message,
+        "Saved v1 greeting for Ari.",
+      );
+
+      const latest = await request(app)
+        .post(`/api/call-scripts/${scriptId}/simulate`)
+        .set("x-admin-token", adminToken)
+        .send({ variables: { customer: "Ari" } });
+      assert.equal(latest.status, 200);
+      assert.equal(latest.body.simulation.script_version, 2);
+      assert.equal(
+        latest.body.simulation.rendered_prompt,
+        "Current prompt for Ari.",
+      );
+
+      const missing = await request(app)
+        .post(`/api/call-scripts/${scriptId}/simulate?version=3`)
+        .set("x-admin-token", adminToken)
+        .send({ variables: {} });
+      assert.equal(missing.status, 404);
+      assert.equal(missing.body.error, "Script version not found");
+
+      const invalid = await request(app)
+        .post(`/api/call-scripts/${scriptId}/simulate?version=0`)
+        .set("x-admin-token", adminToken)
+        .send({ variables: {} });
+      assert.equal(invalid.status, 400);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
   it("returns a bounded Speko draft summary behind admin authentication", async () => {
     adapter.getAgentDraftSummary = async (agentId) => ({
       agent_id: agentId,

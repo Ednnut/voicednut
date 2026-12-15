@@ -119,6 +119,11 @@ describe("customer AgentService", () => {
       values: validation.values,
     });
     assert.equal(created.version_number, 1);
+    assert.equal(created.agent_configuration.schema_version, 1);
+    assert.equal(created.agent_configuration.identity.name, "Support");
+    assert.equal(created.agent_configuration.instructions.system_prompt, "Answer support questions.");
+    assert.equal(created.agent_configuration.workflows.payment.enabled, false);
+    assert.equal(created.agent_configuration.workflows.digit_capture.supported, null);
 
     const update = fixture.service.validateConfiguration({ description: "Updated" }, { partial: true });
     const updated = await fixture.service.update({
@@ -129,12 +134,19 @@ describe("customer AgentService", () => {
       values: update.values,
     });
     assert.equal(updated.agent.version_number, 2);
+    assert.equal(updated.agent.agent_configuration.instructions.system_prompt, "Answer support questions.");
 
     assert.equal(await fixture.service.get({ agentId: created.id, organizationId: "workspace-b" }), null);
     assert.deepEqual(await fixture.service.list({ organizationId: "workspace-b" }), []);
     assert.deepEqual(await fixture.service.listVersions({ agentId: created.id, organizationId: "workspace-b" }), null);
     assert.equal((await fixture.service.list({ organizationId: "workspace-a" })).length, 1);
-    assert.equal((await fixture.service.listVersions({ agentId: created.id, organizationId: "workspace-a" })).length, 2);
+    const versions = await fixture.service.listVersions({
+      agentId: created.id,
+      organizationId: "workspace-a",
+    });
+    assert.equal(versions.length, 2);
+    assert.equal(versions[0].agent_configuration.identity.name, "Support");
+    assert.equal(versions[0].agent_configuration.instructions.system_prompt, "Answer support questions.");
     const callVersion = await fixture.service.getLatestVersionForCall({
       agentId: created.id,
       organizationId: "workspace-a",
@@ -143,6 +155,7 @@ describe("customer AgentService", () => {
       agentId: created.id,
       organizationId: "workspace-a",
     }))[0].id);
+    assert.equal(callVersion.agent_configuration.schema_version, 1);
   });
 
   it("rejects an update based on a stale immutable revision", async () => {
@@ -213,6 +226,7 @@ describe("customer AgentService", () => {
     assert.equal(rolledBack.agent.version_number, 3);
     assert.equal(rolledBack.rolled_back_from_version, 1);
     assert.equal(rolledBack.agent.system_prompt, "Initial instructions.");
+    assert.equal(rolledBack.agent.agent_configuration.instructions.system_prompt, "Initial instructions.");
     assert.equal(rolledBack.agent.published_version_number, 2);
     assert.equal(rolledBack.agent.has_unpublished_changes, 1);
 

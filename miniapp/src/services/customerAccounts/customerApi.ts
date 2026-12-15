@@ -23,6 +23,39 @@ export type CustomerUser = {
   created_at?: string | null;
 };
 
+export type CustomerAgentConfiguration = {
+  schema_version: 1;
+  identity: { name: string | null; description: string | null };
+  context: { business_id: string | null };
+  instructions: { system_prompt: string | null; greeting: string | null };
+  objectives: { tags: string[]; profile: string | null };
+  voice: { model_preference: string | null };
+  workflows: {
+    digit_capture: {
+      supported: boolean | null;
+      requires_otp: boolean;
+      expected_length: number | null;
+      allow_terminator: boolean;
+      terminator_char: string | null;
+    };
+    payment: {
+      supported: boolean | null;
+      enabled: boolean;
+      connector: string | null;
+      amount: string | null;
+      currency: string | null;
+      description: string | null;
+      policy: unknown;
+      messages: {
+        start: string | null;
+        success: string | null;
+        failure: string | null;
+        retry: string | null;
+      };
+    };
+  };
+};
+
 export type CustomerAgent = {
   id: string;
   name: string;
@@ -36,6 +69,7 @@ export type CustomerAgent = {
   published_version_number?: number | null;
   published_at?: string | null;
   has_unpublished_changes?: boolean | number;
+  agent_configuration?: CustomerAgentConfiguration;
 };
 
 export type CustomerAgentVersion = Omit<Pick<
@@ -48,6 +82,7 @@ export type CustomerAgentVersion = Omit<Pick<
   rollback_of_version?: number | null;
   published_at?: string | null;
   is_published?: boolean | number;
+  agent_configuration?: CustomerAgentConfiguration;
 };
 
 export type CustomerAgentInput = Pick<CustomerAgent, 'name' | 'system_prompt' | 'first_message'> & {

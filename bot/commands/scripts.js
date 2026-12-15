@@ -37,6 +37,7 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
+const { buildCallScriptSimulationRequest } = require('../utils/scriptApiContracts');
 const {
   PROFILE_FLOW_TYPES,
 } = require('../../api/functions/Dating');
@@ -1529,6 +1530,14 @@ async function listCallScriptApiVersions(id) {
   return data.versions || [];
 }
 
+async function getCallScriptApiVersion(id, version) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/api/call-scripts/${id}/versions/${version}`,
+  });
+  return data.script;
+}
+
 async function diffCallScriptApiVersions(id, fromVersion, toVersion) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -1550,12 +1559,10 @@ async function rollbackCallScriptApiVersion(id, version) {
   return data.script;
 }
 
-async function simulateCallScriptApi(id, variables = {}) {
-  const data = await scriptsApiRequest({
-    method: 'post',
-    url: `/api/call-scripts/${id}/simulate`,
-    data: { variables },
-  });
+async function simulateCallScriptApi(id, variables = {}, version = null) {
+  const data = await scriptsApiRequest(
+    buildCallScriptSimulationRequest(id, variables, version),
+  );
   return data.simulation || {};
 }
 
@@ -2497,9 +2504,37 @@ async function simulateCallScriptFlow(conversation, ctx, script, ensureActive) {
     ? ensureActive
     : () => ensureOperationActive(ctx, getCurrentOpId(ctx));
   try {
+    const versions = await listCallScriptApiVersions(script.id);
+    safeEnsureActive();
+    let simulationScript = script;
+    let simulationVersion = Number(script.version) || null;
+    if (versions.length > 0) {
+      const options = versions.slice(0, 12).map((entry) => ({
+        id: String(entry.version),
+        label: Number(entry.version) === simulationVersion
+          ? `🟢 Current v${entry.version}`
+          : `v${entry.version}`,
+      }));
+      options.push({ id: 'back', label: '⬅️ Back' });
+      const selection = await askOptionWithButtons(
+        conversation,
+        ctx,
+        'Select the immutable script version to simulate.',
+        options,
+        { prefix: 'call-script-simulate-version', columns: 2, ensureActive: safeEnsureActive }
+      );
+      if (!selection || selection.id === 'back') return;
+      simulationVersion = Number(selection.id);
+      if (!Number.isSafeInteger(simulationVersion) || simulationVersion < 1) {
+        await ctx.reply('❌ Invalid version selected.');
+        return;
+      }
+      simulationScript = await getCallScriptApiVersion(script.id, simulationVersion);
+      safeEnsureActive();
+    }
     const placeholders = Array.from(new Set([
-      ...extractScriptVariables(script.prompt || ''),
-      ...extractScriptVariables(script.first_message || '')
+      ...extractScriptVariables(simulationScript.prompt || ''),
+      ...extractScriptVariables(simulationScript.first_message || '')
     ]));
     let values = {};
     if (placeholders.length > 0) {
@@ -2512,7 +2547,7 @@ async function simulateCallScriptFlow(conversation, ctx, script, ensureActive) {
       }
       values = collected;
     }
-    const simulation = await simulateCallScriptApi(script.id, values);
+    const simulation = await simulateCallScriptApi(script.id, values, simulationVersion);
     const missing = Array.isArray(simulation.missing_variables)
       ? simulation.missing_variables
       : [];
@@ -2520,7 +2555,8 @@ async function simulateCallScriptFlow(conversation, ctx, script, ensureActive) {
     const renderedFirstMessage = String(simulation.rendered_first_message || '').slice(0, 300);
     await ctx.reply(
       `🧪 Simulation result\n` +
-      `Lifecycle: ${escapeMarkdown(getCallScriptLifecycleBadge(script))}\n` +
+      `Version: v${escapeMarkdown(simulation.script_version || simulation.version || simulationVersion || script.version || 'latest')}\n` +
+      `Lifecycle: ${escapeMarkdown(getCallScriptLifecycleBadge(simulationScript))}\n` +
       `Missing variables: ${escapeMarkdown(missing.length ? missing.join(', ') : 'none')}\n` +
       `\n📜 Prompt:\n${escapeMarkdown(renderedPrompt)}${String(simulation.rendered_prompt || '').length > 300 ? '…' : ''}\n` +
       `\n🗨️ First message:\n${escapeMarkdown(renderedFirstMessage)}${String(simulation.rendered_first_message || '').length > 300 ? '…' : ''}`,

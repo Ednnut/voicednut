@@ -6,6 +6,7 @@ const express = require("express");
 const sqlite3 = require("sqlite3").verbose();
 const { createMiniAppSessionToken, verifyMiniAppSessionToken } = require("../middleware/miniappAuth");
 const { createAgentService } = require("../agents/AgentService");
+const { createCustomerStagingCallService } = require("../agents/CustomerStagingCallService");
 
 const scryptAsync = promisify(crypto.scrypt);
 const PASSWORD_KEY_BYTES = 64;
@@ -203,6 +204,14 @@ function createCustomerAccountRouter(options = {}) {
       callback,
     ),
   });
+  const customerStagingCallService = options.customerStagingCallService ||
+    createCustomerStagingCallService({
+      getDatabase,
+      getRawDatabase: rawDb,
+      agentService,
+      validateCustomerProviderToolset,
+      initiateCustomerCall,
+    });
 
   function requireSessionConfiguration(_req, res, next) {
     if (sessionSecret.length < 32) {
@@ -1018,177 +1027,28 @@ function createCustomerAccountRouter(options = {}) {
       return sendError(res, 503, "customer_staging_calls_unavailable", "Staging test-call limits are not configured");
     }
 
-    let agent;
     try {
-      agent = await agentService.getLatestVersionForCall({
-        agentId: req.params.agentId,
+      const outcome = await customerStagingCallService.start({
         organizationId: req.customer.organizationId,
-      });
-    } catch (error) {
-      console.error("customer_test_call_agent_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
-      return sendError(res, 500, "customer_test_call_unavailable", "Unable to load the workspace agent");
-    }
-    if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
-
-    try {
-      // Customer calls remain deny-all for tools. Fail closed if the configured provider agent
-      // has an enabled provider-side tool or the read-only inspection cannot be completed.
-      if (await validateCustomerProviderToolset() !== true) {
-        return sendError(res, 503, "customer_call_tools_not_authorized", "Customer calls are unavailable while provider tools are enabled");
-      }
-    } catch (error) {
-      console.error("customer_test_call_tool_preflight_failed", { request_id: req.requestId || null, code: error?.code || "provider_preflight_failed" });
-      return sendError(res, 503, "customer_call_tools_not_authorized", "Customer calls are unavailable until provider tool authorization can be verified");
-    }
-
-    const idempotencyKeyHash = crypto.createHash("sha256")
-      .update(`${req.customer.organizationId}:${idempotencyKey}`)
-      .digest("hex");
-    const providerIdempotencyKey = `customer_${idempotencyKeyHash}`;
-    const callSid = `speko_${crypto.createHash("sha256").update(providerIdempotencyKey).digest("hex").slice(0, 32)}`;
-    const requestHash = crypto.createHash("sha256")
-      .update(JSON.stringify([
-        req.customer.organizationId,
-        req.params.agentId,
+        userId: req.customer.userId,
+        agentId: req.params.agentId,
         number,
-        agent.system_prompt,
-        agent.first_message,
-        agent.updated_at || null,
-      ]))
-      .digest("hex");
-
-    let reservation;
-    try {
-      const database = getDatabase();
-      if (typeof database?.reserveCustomerCallUsage !== "function") {
-        return sendError(res, 503, "customer_call_usage_unavailable", "Staging call usage storage is unavailable");
-      }
-      reservation = await database.reserveCustomerCallUsage({
-        organization_id: req.customer.organizationId,
-        user_id: req.customer.userId,
-        customer_agent_id: agent.id,
-        customer_agent_version_id: agent.customer_agent_version_id,
-        idempotency_key_hash: idempotencyKeyHash,
-        request_hash: requestHash,
-        call_sid: callSid,
-        daily_limit: dailyLimit,
-      });
-    } catch (error) {
-      console.error("customer_test_call_reservation_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
-      return sendError(res, 503, "customer_call_usage_unavailable", "Unable to reserve a staging call attempt");
-    }
-
-    if (!reservation?.row) {
-      return sendError(res, 429, "customer_staging_daily_limit_reached", "The workspace staging call limit has been reached");
-    }
-    if (reservation.row.request_hash !== requestHash || reservation.row.call_sid !== callSid) {
-      return sendError(res, 409, "idempotency_conflict", "This Idempotency-Key was already used for a different call request");
-    }
-    const existingUsageStatus = String(reservation.row.status || "").toLowerCase();
-    if (existingUsageStatus === "failed") {
-      return sendError(res, 409, "customer_call_attempt_failed", "This call attempt failed; use a new Idempotency-Key for a new attempt");
-    }
-    if (["submitted", "completed"].includes(existingUsageStatus)) {
-      try {
-        const existingCall = await queryOne(rawDb(), `
-          SELECT call_sid, status, customer_agent_version_id FROM calls
-          WHERE call_sid = ? AND organization_id = ? AND customer_agent_id = ?
-          LIMIT 1
-        `, [callSid, req.customer.organizationId, agent.id]);
-        if (!existingCall || (existingCall.customer_agent_version_id || null) !==
-            (reservation.row.customer_agent_version_id || null)) {
-          await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "uncertain");
-          return sendError(res, 503, "customer_call_outcome_unknown", "The saved call record is incomplete; retry with the same Idempotency-Key");
-        }
-        return res.json({
-          success: true,
-          call: {
-            call_sid: existingCall.call_sid,
-            status: existingCall.status,
-            provider: "speko",
-            customer_agent_version_id: existingCall.customer_agent_version_id || null,
-          },
-          replayed: true,
-          request_id: req.requestId || null,
-        });
-      } catch (error) {
-        console.error("customer_test_call_replay_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
-        return sendError(res, 503, "customer_call_outcome_unknown", "Unable to verify the saved call; retry with the same Idempotency-Key");
-      }
-    }
-
-    let providerAccepted = false;
-    try {
-      const result = await initiateCustomerCall({
-        payload: {
-          number,
-          prompt: agent.system_prompt,
-          first_message: agent.first_message,
-          preferred_provider: "speko",
-          idempotency_key: providerIdempotencyKey,
-        },
+        idempotencyKey,
+        dailyLimit,
         requestId: req.requestId || null,
-        ownership: {
-          organization_id: req.customer.organizationId,
-          customer_agent_id: agent.id,
-          customer_agent_version_id: reservation.row.customer_agent_version_id || null,
-          customer_user_id: req.customer.userId,
-        },
       });
-      providerAccepted = true;
-      if (result?.provider !== "speko" || result?.callId !== callSid) {
-        await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "uncertain");
-        return sendError(res, 503, "customer_call_outcome_unknown", "The provider result could not be matched to this workspace call; retry with the same Idempotency-Key");
-      }
-      const persistedCall = await queryOne(rawDb(), `
-        SELECT call_sid, status, customer_agent_version_id FROM calls
-        WHERE call_sid = ? AND organization_id = ? AND customer_agent_id = ?
-        LIMIT 1
-      `, [callSid, req.customer.organizationId, agent.id]);
-      if (!persistedCall || (persistedCall.customer_agent_version_id || null) !==
-          (reservation.row.customer_agent_version_id || null)) {
-        await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "uncertain");
-        return sendError(res, 503, "customer_call_outcome_unknown", "The call was submitted but its workspace record could not be verified; retry with the same Idempotency-Key");
-      }
-      await getDatabase().updateCustomerCallUsageStatus(req.customer.organizationId, idempotencyKeyHash, "submitted");
-      return res.status(201).json({
-        success: true,
-        call: {
-          call_sid: callSid,
-          status: persistedCall.status || result.callStatus || "queued",
-          provider: "speko",
-          customer_agent_version_id: persistedCall.customer_agent_version_id || null,
-        },
-        replayed: result.idempotentReplay === true,
-        request_id: req.requestId || null,
-      });
+      return res.status(outcome.status).json(outcome.body);
     } catch (error) {
-      const uncertain = providerAccepted || error?.uncertain === true || [
-        "speko_outcome_unknown",
-        "outbound_call_outcome_unknown",
-        "outbound_persistence_failed",
-        "idempotency_in_progress",
-        "speko_idempotency_outcome_unknown",
-      ].includes(String(error?.code || ""));
-      try {
-        await getDatabase().updateCustomerCallUsageStatus(
-          req.customer.organizationId,
-          idempotencyKeyHash,
-          uncertain ? "uncertain" : "failed",
-        );
-        if (!uncertain) {
-          await getDatabase().updateCallStatus(callSid, "failed", {
-            error_code: "customer_staging_call_failed",
-          }).catch(() => {});
-        }
-      } catch (persistenceError) {
-        console.error("customer_test_call_result_persist_failed", { request_id: req.requestId || null, code: persistenceError?.code || "database_error" });
-      }
-      console.error("customer_test_call_failed", { request_id: req.requestId || null, code: error?.code || "provider_call_failed", uncertain });
-      if (uncertain) {
-        return sendError(res, 503, "customer_call_outcome_unknown", "The call outcome could not be confirmed; retry with the same Idempotency-Key");
-      }
-      return sendError(res, 502, "customer_staging_call_failed", "The staging test call could not be started");
+      console.error("customer_staging_call_service_failed", {
+        request_id: req.requestId || null,
+        code: error?.code || "customer_staging_call_failed",
+      });
+      return sendError(
+        res,
+        500,
+        "customer_staging_call_failed",
+        "Unable to process the staging test call",
+      );
     }
   });
 

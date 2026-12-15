@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("crypto");
+const { withCustomerAgentConfiguration } = require("./agentConfiguration");
 
 function queryOne(db, sql, values = []) {
   return new Promise((resolve, reject) => {
@@ -71,7 +72,7 @@ class AgentVersionManager {
       WHERE id = ? AND organization_id = ? AND status != 'archived'
     `, [agentId, organizationId]);
     if (!agent) return null;
-    return queryAll(this.getDb(), `
+    const versions = await queryAll(this.getDb(), `
       SELECT v.id, v.version_number, v.name, v.description, v.system_prompt,
         v.first_message, v.created_by, v.created_at,
         source.version_number AS rollback_of_version,
@@ -89,6 +90,7 @@ class AgentVersionManager {
       WHERE v.agent_id = ? AND v.organization_id = ?
       ORDER BY v.version_number DESC
     `, [agentId, organizationId]);
+    return versions.map(withCustomerAgentConfiguration);
   }
 
   async publish({ organizationId, userId, agentId }) {
@@ -135,7 +137,10 @@ class AgentVersionManager {
           AND current.organization_id = a.organization_id
         WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
       `, [agent.id, organizationId]);
-      return { agent: published, published_version_id: latest.id };
+      return {
+        agent: withCustomerAgentConfiguration(published),
+        published_version_id: latest.id,
+      };
     });
   }
 
@@ -173,7 +178,11 @@ class AgentVersionManager {
         WHERE a.id = ? AND a.organization_id = ?
       `, [agent.id, organizationId]);
       return {
-        agent: { ...restoredAgent, version_number: revision.version_number, has_unpublished_changes: 1 },
+        agent: withCustomerAgentConfiguration({
+          ...restoredAgent,
+          version_number: revision.version_number,
+          has_unpublished_changes: 1,
+        }),
         rolled_back_from_version: versionNumber,
       };
     });

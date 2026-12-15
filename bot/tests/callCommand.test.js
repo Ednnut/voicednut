@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const path = require('node:path');
+const { buildCallScriptSimulationRequest } = require('../utils/scriptApiContracts');
 
 const callModulePath = require.resolve('../commands/call');
 let activeScenario = null;
@@ -217,6 +218,27 @@ async function runTest(name, test) {
 }
 
 (async () => {
+  await runTest('script simulation carries the loaded immutable version through the API request', async () => {
+    assert.deepEqual(
+      buildCallScriptSimulationRequest(42, { customer: 'Ari' }, 3),
+      {
+        method: 'post',
+        url: '/api/call-scripts/42/simulate',
+        params: { version: 3 },
+        data: { variables: { customer: 'Ari' } },
+      },
+    );
+    assert.deepEqual(
+      buildCallScriptSimulationRequest(42, { customer: 'Ari' }),
+      {
+        method: 'post',
+        url: '/api/call-scripts/42/simulate',
+        params: undefined,
+        data: { variables: { customer: 'Ari' } },
+      },
+    );
+  });
+
   await runTest('authorized Telegram /call enters the conversation and submits only after persisting its guard', async () => {
     const scenario = makeScenario();
     const ctx = makeContext();

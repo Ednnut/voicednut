@@ -27,6 +27,10 @@ const { registerWebhookRoutes } = require("./routes/webhookRoutes");
 const { registerSpekoReadinessRoutes } = require("./routes/providers");
 const { registerAdminRuntimeStatusRoutes } = require("./routes/adminRuntimeStatusRoutes");
 const { createCustomerAccountRouter } = require("./routes/customerAccountRoutes");
+const {
+  buildLegacyCallTemplateAgentConfiguration,
+  isAgentConfigurationV1,
+} = require("./agents/agentConfiguration");
 const { createDatabaseRateLimiter } = require("./middleware/databaseRateLimit");
 const { buildCallJobDlqDiagnostic } = require("./observability/callJobDiagnostics");
 const { buildSpekoReleaseReadiness } = require("./observability/spekoReleaseReadiness");
@@ -2851,6 +2855,8 @@ function buildRuntimeSnapshotPayload(callSid, patch = {}) {
       : {};
   const relationshipContexts = collectRelationshipContextSnapshot(callConfig);
   payload.snapshot = {
+    agent_configuration_snapshot:
+      callConfig.agent_configuration_snapshot || null,
     flow_state_reason: callConfig.flow_state_reason || null,
     digit_intent_mode: callConfig?.digit_intent?.mode || null,
     tool_in_progress: callConfig?.tool_in_progress || null,
@@ -3844,6 +3850,15 @@ function buildInboundCallConfig(callSid, payload = {}, options = {}) {
     hasScript: Boolean(route.script_id || fallbackScript?.id),
     enforceFeatureGate: true,
   }).normalized;
+  const inboundTemplate = fallbackScript || (
+    route.prompt || route.first_message || route.firstMessage
+      ? {
+          ...route,
+          prompt: route.prompt || prompt,
+          first_message: route.first_message || route.firstMessage || firstMessage,
+        }
+      : null
+  );
   const callConfig = {
     prompt: effectivePrompt,
     first_message: effectiveFirstMessage,
@@ -3889,6 +3904,9 @@ function buildInboundCallConfig(callSid, payload = {}, options = {}) {
       Number.isFinite(Number(route.script_version || fallbackScript?.version))
         ? Math.max(1, Math.floor(Number(route.script_version || fallbackScript?.version)))
         : null,
+    agent_configuration_snapshot: inboundTemplate
+      ? buildLegacyCallTemplateAgentConfiguration(inboundTemplate)
+      : null,
     emotion: route.emotion || null,
     urgency: route.urgency || null,
     technical_level: route.technical_level || null,
@@ -4079,6 +4097,8 @@ async function ensureCallRecord(
       script: callConfig.script || null,
       script_id: callConfig.script_id || null,
       script_version: callConfig.script_version || null,
+      agent_configuration_snapshot:
+        callConfig.agent_configuration_snapshot || null,
       call_profile: callConfig.call_profile || null,
       conversation_profile_lock:
         callConfig.conversation_profile_lock ?? null,
@@ -4264,6 +4284,12 @@ async function hydrateCallConfigFromDb(callSid) {
     script_version: Number.isFinite(Number(state?.script_version))
       ? Math.max(1, Math.floor(Number(state.script_version)))
       : null,
+    agent_configuration_snapshot:
+      state?.agent_configuration_snapshot &&
+      typeof state.agent_configuration_snapshot === "object" &&
+      !Array.isArray(state.agent_configuration_snapshot)
+        ? state.agent_configuration_snapshot
+        : null,
     emotion: state?.emotion || null,
     urgency: state?.urgency || null,
     technical_level: state?.technical_level || null,
@@ -25405,7 +25431,7 @@ function normalizeCallScriptLifecycleState(value, fallback = "draft") {
 }
 
 function buildCallTemplateVersionSnapshot(script = {}) {
-  return {
+  const snapshot = {
     name: script.name || null,
     description: script.description || null,
     prompt: script.prompt || null,
@@ -25455,6 +25481,10 @@ function buildCallTemplateVersionSnapshot(script = {}) {
       "draft",
     ),
   };
+  snapshot.agent_configuration = buildLegacyCallTemplateAgentConfiguration(
+    script,
+  );
+  return snapshot;
 }
 
 async function persistCallTemplateVersionSnapshot(
@@ -25491,7 +25521,9 @@ function buildCallTemplateSnapshotDiff(fromSnapshot = {}, toSnapshot = {}) {
       ...Object.keys(fromSnapshot || {}),
       ...Object.keys(toSnapshot || {}),
     ]),
-  ).sort();
+  )
+    .filter((key) => key !== "agent_configuration")
+    .sort();
   const changes = [];
   for (const key of keys) {
     const fromValue = fromSnapshot?.[key];
@@ -26186,6 +26218,58 @@ app.get("/api/call-scripts/:id/versions", requireAdminToken, async (req, res) =>
   }
 });
 
+app.get("/api/call-scripts/:id/versions/:version", requireAdminToken, async (req, res) => {
+  try {
+    const scriptId = Number(req.params.id);
+    const version = Number(req.params.version);
+    if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
+      return res.status(400).json({ success: false, error: "Invalid script id" });
+    }
+    if (!Number.isSafeInteger(version) || version < 1) {
+      return res.status(400).json({
+        success: false,
+        error: "version must be a positive integer",
+      });
+    }
+    const [template, versionRow] = await Promise.all([
+      db.getCallTemplateById(scriptId),
+      db.getCallTemplateVersion(scriptId, version),
+    ]);
+    if (!template) {
+      return res.status(404).json({ success: false, error: "Script not found" });
+    }
+    if (!versionRow) {
+      return res.status(404).json({
+        success: false,
+        error: "Script version not found",
+      });
+    }
+    const snapshot = parseCallTemplateVersionSnapshot(versionRow);
+    if (!snapshot) {
+      return res.status(400).json({
+        success: false,
+        error: "Stored script version snapshot is invalid",
+      });
+    }
+    const script = normalizeScriptTemplateRecord({
+      ...snapshot,
+      id: scriptId,
+      version,
+    });
+    return res.json({
+      success: true,
+      script_id: scriptId,
+      version,
+      script: { ...script, lifecycle: buildCallScriptLifecycleCard(script) },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: "Failed to load script version",
+    });
+  }
+});
+
 app.get("/api/call-scripts/:id/diff", requireAdminToken, async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
@@ -26494,11 +26578,46 @@ app.post("/api/call-scripts/:id/simulate", requireAdminToken, async (req, res) =
     if (!Number.isFinite(scriptId)) {
       return res.status(400).json({ success: false, error: "Invalid script id" });
     }
-    const script = normalizeScriptTemplateRecord(
+    let script = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
     if (!script) {
       return res.status(404).json({ success: false, error: "Script not found" });
+    }
+    let simulatedVersion = Number(script.version) || 1;
+    if (req.query?.version !== undefined) {
+      const requestedVersion = Number(req.query.version);
+      if (!Number.isSafeInteger(requestedVersion) || requestedVersion < 1) {
+        return res.status(400).json({
+          success: false,
+          error: "version must be a positive integer",
+        });
+      }
+      if (requestedVersion !== simulatedVersion) {
+        const versionRow = await db.getCallTemplateVersion?.(
+          scriptId,
+          requestedVersion,
+        );
+        if (!versionRow) {
+          return res.status(404).json({
+            success: false,
+            error: "Script version not found",
+          });
+        }
+        const versionSnapshot = parseCallTemplateVersionSnapshot(versionRow);
+        if (!versionSnapshot) {
+          return res.status(400).json({
+            success: false,
+            error: "Stored script version snapshot is invalid",
+          });
+        }
+        script = normalizeScriptTemplateRecord({
+          ...versionSnapshot,
+          id: scriptId,
+          version: requestedVersion,
+        });
+        simulatedVersion = requestedVersion;
+      }
     }
     const rawVariables = isPlainObject(req.body?.variables)
       ? req.body.variables
@@ -26528,6 +26647,7 @@ app.post("/api/call-scripts/:id/simulate", requireAdminToken, async (req, res) =
       success: true,
       simulation: {
         script_id: script.id,
+        script_version: simulatedVersion,
         script_name: script.name,
         lifecycle_state: script.lifecycle_state,
         required_variables: requiredVariables,
@@ -27463,6 +27583,12 @@ async function placeOutboundCall(
         organization_id: String(customerOwnership.organization_id || "").trim(),
         customer_agent_id: String(customerOwnership.customer_agent_id || "").trim(),
         customer_agent_version_id: String(customerOwnership.customer_agent_version_id || "").trim() || null,
+        agent_configuration_snapshot:
+          customerOwnership.agent_configuration_snapshot &&
+          typeof customerOwnership.agent_configuration_snapshot === "object" &&
+          !Array.isArray(customerOwnership.agent_configuration_snapshot)
+            ? customerOwnership.agent_configuration_snapshot
+            : null,
         customer_user_id: String(customerOwnership.customer_user_id || "").trim(),
       }
     : null;
@@ -27525,13 +27651,14 @@ async function placeOutboundCall(
   let scriptPaymentDefaults = {};
   let scriptPaymentPolicy = null;
   let resolvedScriptTemplate = null;
+  let resolvedScriptAgentConfiguration = null;
+  let resolvedScriptSnapshotVersionLoaded = false;
   if (normalizedScriptId) {
     try {
       const tpl = normalizeScriptTemplateRecord(
         await db.getCallTemplateById(Number(normalizedScriptId)),
       );
       if (tpl) {
-        resolvedScriptTemplate = tpl;
         const currentTemplateVersion =
           Number.isFinite(Number(tpl.version)) && Number(tpl.version) > 0
             ? Math.max(1, Math.floor(Number(tpl.version)))
@@ -27541,35 +27668,79 @@ async function placeOutboundCall(
         }
         const versionMatches =
           !resolvedScriptVersion || resolvedScriptVersion === currentTemplateVersion;
-        if (versionMatches) {
+        let selectedScriptTemplate = tpl;
+        let selectedScriptConfiguration =
+          buildLegacyCallTemplateAgentConfiguration(tpl);
+
+        if (!versionMatches) {
+          try {
+            const versionRow = await db.getCallTemplateVersion?.(
+              Number(normalizedScriptId),
+              resolvedScriptVersion,
+            );
+            const versionSnapshot = parseCallTemplateVersionSnapshot(versionRow);
+            if (versionSnapshot) {
+              selectedScriptTemplate = normalizeScriptTemplateRecord({
+                ...versionSnapshot,
+                id: tpl.id,
+                version: resolvedScriptVersion,
+              });
+              const storedConfiguration = versionSnapshot.agent_configuration;
+              selectedScriptConfiguration =
+                isAgentConfigurationV1(storedConfiguration)
+                  ? storedConfiguration
+                  : buildLegacyCallTemplateAgentConfiguration(
+                      selectedScriptTemplate,
+                    );
+              resolvedScriptSnapshotVersionLoaded = true;
+            }
+          } catch (versionError) {
+            console.warn("Unable to load pinned call-template version:", {
+              script_id: normalizedScriptId,
+              version: resolvedScriptVersion,
+              code: versionError?.code || "version_snapshot_load_failed",
+            });
+          }
+        }
+
+        resolvedScriptTemplate = selectedScriptTemplate;
+        resolvedScriptAgentConfiguration =
+          resolvedScriptSnapshotVersionLoaded || versionMatches
+            ? selectedScriptConfiguration
+            : null;
+
+        if (versionMatches || resolvedScriptSnapshotVersionLoaded) {
+          const digitCapture = selectedScriptConfiguration.workflows.digit_capture;
+          const payment = selectedScriptConfiguration.workflows.payment;
           scriptPolicy = {
-            requires_otp: !!tpl.requires_otp,
-            default_profile: tpl.default_profile || null,
-            expected_length: tpl.expected_length || null,
-            allow_terminator: !!tpl.allow_terminator,
-            terminator_char: tpl.terminator_char || null,
+            requires_otp: digitCapture.requires_otp,
+            default_profile:
+              selectedScriptConfiguration.objectives.profile,
+            expected_length: digitCapture.expected_length || null,
+            allow_terminator: digitCapture.allow_terminator,
+            terminator_char: digitCapture.terminator_char,
           };
           scriptPaymentDefaults = {
-            payment_enabled: normalizeBooleanFlag(tpl.payment_enabled, false),
-            payment_connector: tpl.payment_connector || null,
-            payment_amount: tpl.payment_amount || null,
-            payment_currency: tpl.payment_currency || null,
-            payment_description: tpl.payment_description || null,
-            payment_start_message: tpl.payment_start_message || null,
-            payment_success_message: tpl.payment_success_message || null,
-            payment_failure_message: tpl.payment_failure_message || null,
-            payment_retry_message: tpl.payment_retry_message || null,
+            payment_enabled: payment.enabled,
+            payment_connector: payment.connector,
+            payment_amount: payment.amount,
+            payment_currency: payment.currency,
+            payment_description: payment.description,
+            payment_start_message: payment.messages.start,
+            payment_success_message: payment.messages.success,
+            payment_failure_message: payment.messages.failure,
+            payment_retry_message: payment.messages.retry,
           };
-          scriptPaymentPolicy = tpl.payment_policy || null;
-          if (tpl.speko_agent_id) {
-            payloadObject.speko_agent_id = tpl.speko_agent_id;
+          scriptPaymentPolicy = payment.policy;
+          if (selectedScriptTemplate.speko_agent_id) {
+            payloadObject.speko_agent_id = selectedScriptTemplate.speko_agent_id;
           }
-          if (tpl.speko_agent_version) {
-            payloadObject.speko_agent_version = tpl.speko_agent_version;
+          if (selectedScriptTemplate.speko_agent_version) {
+            payloadObject.speko_agent_version = selectedScriptTemplate.speko_agent_version;
           }
         } else {
           callWarnings.push(
-            `Script version mismatch for script_id ${normalizedScriptId}: requested v${resolvedScriptVersion}, current v${currentTemplateVersion}. Using pinned payload settings.`,
+            `Script version mismatch for script_id ${normalizedScriptId}: requested v${resolvedScriptVersion}, current v${currentTemplateVersion}; no saved snapshot exists. Using pinned payload settings.`,
           );
         }
       }
@@ -27578,9 +27749,23 @@ async function placeOutboundCall(
     }
   }
 
-  const resolvedPrompt = String(rawPrompt || resolvedScriptTemplate?.prompt || "").trim();
+  const scriptSnapshotPrompt =
+    resolvedScriptAgentConfiguration?.instructions.system_prompt ||
+    resolvedScriptTemplate?.prompt ||
+    "";
+  const resolvedPrompt = String(
+    resolvedScriptSnapshotVersionLoaded
+      ? scriptSnapshotPrompt || rawPrompt
+      : rawPrompt || scriptSnapshotPrompt,
+  ).trim();
+  const scriptSnapshotGreeting =
+    resolvedScriptAgentConfiguration?.instructions.greeting ||
+    resolvedScriptTemplate?.first_message ||
+    "";
   const resolvedFirstMessage = String(
-    rawFirstMessage || resolvedScriptTemplate?.first_message || "",
+    resolvedScriptSnapshotVersionLoaded
+      ? scriptSnapshotGreeting || rawFirstMessage
+      : rawFirstMessage || scriptSnapshotGreeting,
   ).trim();
   if (!resolvedPrompt || !resolvedFirstMessage) {
     throw new Error(
@@ -28322,6 +28507,10 @@ async function placeOutboundCall(
     organization_id: trustedCustomerOwnership?.organization_id || null,
     customer_agent_id: trustedCustomerOwnership?.customer_agent_id || null,
     customer_agent_version_id: trustedCustomerOwnership?.customer_agent_version_id || null,
+    agent_configuration_snapshot:
+      trustedCustomerOwnership?.agent_configuration_snapshot ||
+      resolvedScriptAgentConfiguration ||
+      null,
     customer_name: customer_name || null,
     provider: selectedProvider || currentProvider,
     provider_metadata: providerMetadata,
@@ -28362,7 +28551,10 @@ async function placeOutboundCall(
     emotion: emotion || null,
     urgency: urgency || null,
     technical_level: technical_level || null,
-    voice_model: voice_model || null,
+    voice_model:
+      voice_model ||
+      resolvedScriptAgentConfiguration?.voice.model_preference ||
+      null,
     collection_profile: collection_profile || null,
     collection_expected_length: collection_expected_length || null,
     collection_timeout_s: collection_timeout_s || null,
@@ -28461,6 +28653,8 @@ async function placeOutboundCall(
       script: script || null,
       script_id: normalizedScriptId || null,
       script_version: resolvedScriptVersion || null,
+      agent_configuration_snapshot:
+        callConfig.agent_configuration_snapshot || null,
       first_message_version: callConfig.first_message_version || null,
       call_profile: callConfig.call_profile || null,
       conversation_profile_lock:
@@ -28488,7 +28682,10 @@ async function placeOutboundCall(
       emotion: emotion || null,
       urgency: urgency || null,
       technical_level: technical_level || null,
-      voice_model: voice_model || null,
+      voice_model:
+        voice_model ||
+        resolvedScriptAgentConfiguration?.voice.model_preference ||
+        null,
       provider: selectedProvider || currentProvider,
       provider_metadata: providerMetadata,
       outbound_idempotency_key: normalizedOutboundIdempotencyKey || null,
@@ -34155,6 +34352,7 @@ module.exports = {
     buildCallScriptMutationFingerprint,
     normalizeScriptTemplateRecord,
     buildCallTemplateVersionSnapshot,
+    buildCallTemplateSnapshotDiff,
     classifyCallJobFailure,
     isAmbiguousOutboundCallError,
     buildRetryPayload,

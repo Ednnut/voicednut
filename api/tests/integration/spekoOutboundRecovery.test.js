@@ -102,6 +102,111 @@ describe("Speko outbound call recovery", () => {
     });
   });
 
+  it("persists the selected operator-template configuration with the call-created version state", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const templateId = await db.createCallTemplate({
+      name: "Template snapshot",
+      prompt: "Use the saved operator instructions.",
+      first_message: "Use the saved greeting.",
+      voice_model: "saved_voice_model",
+    });
+    const payload = {
+      ...outboundPayload("operator-agent-configuration-snapshot"),
+      script_id: templateId,
+      script_version: 1,
+    };
+
+    const result = await __testables.placeOutboundCall(
+      payload,
+      "api.example.test",
+    );
+    const state = await db.getLatestCallState(result.callId, "call_created");
+
+    assert.equal(Number(state.script_id), templateId);
+    assert.equal(state.script_version, 1);
+    assert.equal(
+      state.agent_configuration_snapshot.instructions.system_prompt,
+      "Use the saved operator instructions.",
+    );
+    assert.equal(
+      state.agent_configuration_snapshot.voice.model_preference,
+      "saved_voice_model",
+    );
+  });
+
+  it("loads the requested historical operator-template snapshot instead of current template data", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const templateId = await db.createCallTemplate({
+      name: "Version-pinned template",
+      prompt: "Current template instructions.",
+      first_message: "Current template greeting.",
+      version: 2,
+      speko_agent_id: "agent_current",
+      speko_agent_version: 2,
+    });
+    const versionOne = __testables.normalizeScriptTemplateRecord({
+      id: templateId,
+      name: "Version-pinned template",
+      prompt: "Saved v1 instructions.",
+      first_message: "Saved v1 greeting.",
+      version: 1,
+      speko_agent_id: "agent_v1",
+      speko_agent_version: 1,
+    });
+    await db.saveCallTemplateVersion(
+      templateId,
+      1,
+      __testables.buildCallTemplateVersionSnapshot(versionOne),
+      { reason: "test_v1" },
+    );
+
+    const result = await __testables.placeOutboundCall({
+      ...outboundPayload("operator-historical-snapshot"),
+      prompt: "Unpinned request prompt.",
+      first_message: "Unpinned request greeting.",
+      script_id: templateId,
+      script_version: 1,
+    }, "api.example.test");
+    const createdState = await db.getLatestCallState(result.callId, "call_created");
+
+    assert.equal(adapter.state.callOptions.systemPrompt, "Saved v1 instructions.");
+    assert.equal(adapter.state.callOptions.firstMessage, "Saved v1 greeting.");
+    assert.equal(adapter.state.spekoOptions.agentId, "agent_v1");
+    assert.equal(createdState.script_version, 1);
+    assert.equal(
+      createdState.agent_configuration_snapshot.instructions.system_prompt,
+      "Saved v1 instructions.",
+    );
+  });
+
+  it("does not label current template configuration as a missing historical version", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const templateId = await db.createCallTemplate({
+      name: "Legacy version without snapshot",
+      prompt: "Current instructions.",
+      first_message: "Current greeting.",
+      version: 2,
+    });
+    const payload = {
+      ...outboundPayload("operator-missing-historical-snapshot"),
+      prompt: "Payload-pinned v1 instructions.",
+      first_message: "Payload-pinned v1 greeting.",
+      script_id: templateId,
+      script_version: 1,
+    };
+
+    const result = await __testables.placeOutboundCall(payload, "api.example.test");
+    const createdState = await db.getLatestCallState(result.callId, "call_created");
+
+    assert.equal(adapter.state.callOptions.systemPrompt, "Payload-pinned v1 instructions.");
+    assert.equal(adapter.state.callOptions.firstMessage, "Payload-pinned v1 greeting.");
+    assert.equal(createdState.script_version, 1);
+    assert.equal(createdState.agent_configuration_snapshot, null);
+  });
+
   it("stores, retries, dead-letters, and safely replays lifecycle inbox events", async () => {
     const payload = { type: "call.status", data: { session_id: "session_inbox", sequence: 5 } };
     const raw = JSON.stringify(payload);
@@ -680,6 +785,14 @@ describe("Speko outbound call recovery", () => {
     assert.equal(createdState.provider, "speko");
     assert.equal(createdState.provider_metadata.speko_session_id, "session_inbound_123");
     assert.equal(createdState.provider_metadata.speko_phone_number_id, "pn_inbound_123");
+    assert.equal(
+      createdState.agent_configuration_snapshot.instructions.system_prompt,
+      "Inbound support prompt",
+    );
+    assert.equal(
+      createdState.agent_configuration_snapshot.instructions.greeting,
+      "Thanks for calling.",
+    );
   });
 
   it("rejects disabled, unassigned, and mismatched-agent inbound sessions", async () => {
@@ -785,6 +898,36 @@ describe("Speko outbound call recovery", () => {
       customer_agent_id: "customer-agent-test",
       customer_agent_version_id: "customer-agent-version-test",
       customer_user_id: "customer-user-test",
+      agent_configuration_snapshot: {
+        schema_version: 1,
+        identity: { name: "Customer agent", description: null },
+        context: { business_id: null },
+        instructions: {
+          system_prompt: "Help the caller with their appointment.",
+          greeting: "Hello, how can I help?",
+        },
+        objectives: { tags: [], profile: null },
+        voice: { model_preference: null },
+        workflows: {
+          digit_capture: {
+            supported: null,
+            requires_otp: false,
+            expected_length: null,
+            allow_terminator: false,
+            terminator_char: null,
+          },
+          payment: {
+            supported: null,
+            enabled: false,
+            connector: null,
+            amount: null,
+            currency: null,
+            description: null,
+            policy: null,
+            messages: { start: null, success: null, failure: null, retry: null },
+          },
+        },
+      },
     };
     const customerProviderKey = `customer_${crypto.createHash("sha256")
       .update(`${ownership.organization_id}:customer-outbound-runtime-1`)
@@ -812,6 +955,11 @@ describe("Speko outbound call recovery", () => {
     assert.equal(call.customer_agent_id, ownership.customer_agent_id);
     assert.equal(call.customer_agent_version_id, ownership.customer_agent_version_id);
     assert.deepEqual(JSON.parse(call.generated_functions), []);
+    const createdState = await db.getLatestCallState(result.callId, "call_created");
+    assert.deepEqual(
+      createdState.agent_configuration_snapshot,
+      ownership.agent_configuration_snapshot,
+    );
   });
 });
 

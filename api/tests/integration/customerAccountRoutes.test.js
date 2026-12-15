@@ -21,6 +21,8 @@ describe("customer account and tenant routes", function () {
   let stagingCalls;
   let customerProviderToolsAllowed;
   let customerCallInitiator;
+  let lastCustomerCallPayload;
+  let lastCustomerCallOwnership;
   let sentCustomerEmails;
 
   async function run(sql, values = []) {
@@ -79,6 +81,8 @@ describe("customer account and tenant routes", function () {
 
   function acceptCustomerCall() {
     customerCallInitiator = async ({ payload, ownership }) => {
+      lastCustomerCallPayload = payload;
+      lastCustomerCallOwnership = ownership;
       const callId = `speko_${crypto.createHash("sha256").update(payload.idempotency_key).digest("hex").slice(0, 32)}`;
       await database.createCall({
         call_sid: callId,
@@ -103,6 +107,8 @@ describe("customer account and tenant routes", function () {
     stagingCalls = { enabled: false, allowedNumbers: [], dailyLimit: 0, maxDurationSeconds: 0 };
     customerProviderToolsAllowed = false;
     customerCallInitiator = async () => { throw new Error("test call initiator not configured"); };
+    lastCustomerCallPayload = null;
+    lastCustomerCallOwnership = null;
     sentCustomerEmails = [];
     app = express();
     app.use(express.json());
@@ -540,6 +546,9 @@ describe("customer account and tenant routes", function () {
     const agentId = agentResponse.body.agent.id;
     assert.equal(agentResponse.body.agent.version_number, 1);
     assert.equal(agentResponse.body.agent.has_unpublished_changes, 1);
+    assert.equal(agentResponse.body.agent.agent_configuration.schema_version, 1);
+    assert.equal(agentResponse.body.agent.agent_configuration.instructions.system_prompt, "Be concise and polite.");
+    assert.equal(agentResponse.body.agent.agent_configuration.workflows.payment.enabled, false);
     const currentAgent = await request(app).get(`/api/customer/agents/${agentId}`).set(auth(account.token));
     assert.equal(currentAgent.headers.etag, `\"customer-agent:${encodeURIComponent(agentId)}:v1\"`);
 
@@ -554,6 +563,7 @@ describe("customer account and tenant routes", function () {
     assert.equal(update.body.agent.name, "Updated reception helper");
     assert.equal(update.body.agent.description, "Updated description");
     assert.equal(update.body.agent.system_prompt, "Be concise and polite.");
+    assert.equal(update.body.agent.agent_configuration.instructions.system_prompt, "Be concise and polite.");
     assert.equal(update.body.agent.first_message, "Welcome back.");
     assert.equal(update.body.agent.version_number, 2);
     assert.equal(update.body.agent.has_unpublished_changes, 1);
@@ -563,6 +573,7 @@ describe("customer account and tenant routes", function () {
     assert.equal(publish.status, 200);
     assert.equal(publish.body.agent.version_number, 2);
     assert.equal(publish.body.agent.published_version_number, 2);
+    assert.equal(publish.body.agent.agent_configuration.identity.name, "Updated reception helper");
     assert.equal(publish.body.agent.has_unpublished_changes, 0);
     assert.equal(typeof publish.body.agent.published_at, "string");
     const repeatedPublish = await request(app).post(`/api/customer/agents/${agentId}/publish`)
@@ -581,6 +592,7 @@ describe("customer account and tenant routes", function () {
     assert.equal(versions.body.versions[1].is_published, 0);
     assert.equal(versions.body.versions[1].name, "Reception helper");
     assert.equal(versions.body.versions[1].first_message, "Hello, how can I help?");
+    assert.equal(versions.body.versions[1].agent_configuration.instructions.greeting, "Hello, how can I help?");
 
     const unsupportedSettings = [
       { provider: "speko" },
@@ -823,6 +835,9 @@ describe("customer account and tenant routes", function () {
     assert.equal(first.body.call.provider, "speko");
     assert.match(first.body.call.call_sid, /^speko_[a-f0-9]{32}$/);
     assert.equal(initiationCount, 1);
+    assert.equal(lastCustomerCallPayload.prompt, agent.agent_configuration.instructions.system_prompt);
+    assert.equal(lastCustomerCallPayload.first_message, agent.agent_configuration.instructions.greeting);
+    assert.deepEqual(lastCustomerCallOwnership.agent_configuration_snapshot, agent.agent_configuration);
 
     const savedCall = await new Promise((resolve, reject) => {
       database.db.get("SELECT organization_id, customer_agent_id, customer_agent_version_id, status FROM calls WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));

@@ -2,6 +2,7 @@
 
 const crypto = require("crypto");
 const { createAgentVersionManager } = require("./AgentVersionManager");
+const { withCustomerAgentConfiguration } = require("./agentConfiguration");
 
 const CUSTOMER_AGENT_MUTABLE_FIELDS = Object.freeze({
   name: 80,
@@ -121,7 +122,7 @@ class AgentService {
   }
 
   async list({ organizationId }) {
-    return queryAll(this.getDb(), `
+    const agents = await queryAll(this.getDb(), `
       SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
         a.created_by, a.created_at, a.updated_at, latest.version_number,
         published.version_number AS published_version_number, a.published_at,
@@ -139,10 +140,11 @@ class AgentService {
       WHERE a.organization_id = ? AND a.status != 'archived'
       ORDER BY a.created_at DESC, a.id DESC
     `, [organizationId]);
+    return agents.map(withCustomerAgentConfiguration);
   }
 
   async get({ organizationId, agentId }) {
-    return queryOne(this.getDb(), `
+    const agent = await queryOne(this.getDb(), `
       SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
         a.created_by, a.created_at, a.updated_at, latest.version_number,
         published.version_number AS published_version_number, a.published_at,
@@ -159,6 +161,7 @@ class AgentService {
         AND published.organization_id = a.organization_id
       WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
     `, [agentId, organizationId]);
+    return withCustomerAgentConfiguration(agent);
   }
 
   async create({ organizationId, userId, values }) {
@@ -175,13 +178,13 @@ class AgentService {
         FROM customer_agents WHERE id = ? AND organization_id = ?
       `, [id, organizationId]);
       const revision = await this.versionManager.createSnapshot(transactionDb, created, userId);
-      return {
+      return withCustomerAgentConfiguration({
         ...created,
         version_number: revision.version_number,
         published_version_number: null,
         published_at: null,
         has_unpublished_changes: 1,
-      };
+      });
     });
   }
 
@@ -259,7 +262,13 @@ class AgentService {
         WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
       `, [agentId, organizationId]);
       const revision = await this.versionManager.createSnapshot(transactionDb, agent, userId);
-      return { agent: { ...agent, version_number: revision.version_number, has_unpublished_changes: 1 } };
+      return {
+        agent: withCustomerAgentConfiguration({
+          ...agent,
+          version_number: revision.version_number,
+          has_unpublished_changes: 1,
+        }),
+      };
     });
   }
 
@@ -284,7 +293,7 @@ class AgentService {
   }
 
   async getLatestVersionForCall({ organizationId, agentId }) {
-    return queryOne(this.getDb(), `
+    const agent = await queryOne(this.getDb(), `
       SELECT a.id, a.name, a.system_prompt, a.first_message, a.updated_at,
         v.id AS customer_agent_version_id, v.version_number
       FROM customer_agents a
@@ -293,6 +302,7 @@ class AgentService {
       WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
       ORDER BY v.version_number DESC LIMIT 1
     `, [agentId, organizationId]);
+    return withCustomerAgentConfiguration(agent);
   }
 }
 
