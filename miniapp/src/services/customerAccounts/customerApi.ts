@@ -222,8 +222,12 @@ export const customerApi = {
   getAgents: () => request<{ agents: CustomerAgent[] }>('/agents'),
   createAgent: (input: CustomerAgentInput) =>
     request<{ agent: CustomerAgent }>('/agents', { method: 'POST', body: JSON.stringify(input) }),
-  updateAgent: (agentId: string, input: Partial<CustomerAgentInput>) =>
-    request<{ agent: CustomerAgent }>(`/agents/${encodeURIComponent(agentId)}`, { method: 'PATCH', body: JSON.stringify(input) }),
+  updateAgent: (agentId: string, input: Partial<CustomerAgentInput>, expectedVersionNumber: number) =>
+    request<{ agent: CustomerAgent }>(`/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      headers: { 'If-Match': `"customer-agent:${encodeURIComponent(agentId)}:v${expectedVersionNumber}"` },
+      body: JSON.stringify(input),
+    }),
   getAgentVersions: (agentId: string) =>
     request<{ versions: CustomerAgentVersion[] }>(`/agents/${encodeURIComponent(agentId)}/versions`),
   rollbackAgent: (agentId: string, version: number) =>

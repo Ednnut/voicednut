@@ -92,6 +92,26 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function customerAgentVersionEtag(agentId, versionNumber) {
+  const version = Number(versionNumber);
+  if (!Number.isSafeInteger(version) || version < 1) return null;
+  return `"customer-agent:${encodeURIComponent(String(agentId))}:v${version}"`;
+}
+
+function parseCustomerAgentIfMatch(value, agentId) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return { ok: true, versionNumber: null };
+  }
+  const prefix = `"customer-agent:${encodeURIComponent(String(agentId))}:v`;
+  const tag = String(value).trim();
+  if (!tag.startsWith(prefix) || !tag.endsWith('"')) return { ok: false };
+  const rawVersion = tag.slice(prefix.length, -1);
+  if (!/^[1-9]\d*$/.test(rawVersion)) return { ok: false };
+  const versionNumber = Number(rawVersion);
+  if (!Number.isSafeInteger(versionNumber)) return { ok: false };
+  return { ok: true, versionNumber };
+}
+
 function safeEqualHex(leftValue, rightValue) {
   const left = Buffer.from(String(leftValue || ""), "hex");
   const right = Buffer.from(String(rightValue || ""), "hex");
@@ -842,6 +862,8 @@ function createCustomerAccountRouter(options = {}) {
         organizationId: req.customer.organizationId,
       });
       if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      const etag = customerAgentVersionEtag(agent.id, agent.version_number);
+      if (etag) res.set("ETag", etag);
       return res.json({ success: true, agent, request_id: req.requestId || null });
     } catch (error) {
       console.error("customer_agent_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
@@ -852,17 +874,45 @@ function createCustomerAccountRouter(options = {}) {
   router.patch("/agents/:agentId", async (req, res) => {
     const validation = agentService.validateConfiguration(req.body, { partial: true });
     if (!validation.ok) return sendError(res, 400, validation.code, validation.message);
+    const precondition = parseCustomerAgentIfMatch(req.get("If-Match"), req.params.agentId);
+    if (!precondition.ok) {
+      return sendError(res, 400, "invalid_agent_version", "If-Match must contain the current customer-agent ETag");
+    }
     try {
       const updateResult = await agentService.update({
         agentId: req.params.agentId,
         organizationId: req.customer.organizationId,
         userId: req.customer.userId,
         values: validation.values,
+        expectedVersionNumber: precondition.versionNumber,
       });
       if (!updateResult.agent) {
         if (!updateResult.exists) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+        if (updateResult.conflict) {
+          return res.status(409).json({
+            success: false,
+            error: "customer_agent_version_conflict",
+            message: "This agent changed since it was loaded. Reload it and reapply your changes.",
+            current_version_number: updateResult.currentVersionNumber,
+            request_id: req.requestId || null,
+          });
+        }
+        if (updateResult.preconditionRequired) {
+          return res.status(428).json({
+            success: false,
+            error: "agent_version_precondition_required",
+            message: "Reload this agent and send its current ETag in the If-Match header before updating it.",
+            current_version_number: updateResult.currentVersionNumber,
+            request_id: req.requestId || null,
+          });
+        }
+        if (updateResult.invalidExpectedVersion) {
+          return sendError(res, 400, "invalid_agent_version", "A positive expected agent version is required");
+        }
         return sendError(res, 400, "agent_configuration_too_large", updateResult.message);
       }
+      const etag = customerAgentVersionEtag(updateResult.agent.id, updateResult.agent.version_number);
+      if (etag) res.set("ETag", etag);
       return res.json({ success: true, agent: updateResult.agent, request_id: req.requestId || null });
     } catch (error) {
       console.error("customer_agent_update_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });

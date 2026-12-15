@@ -185,7 +185,7 @@ class AgentService {
     });
   }
 
-  async update({ organizationId, userId, agentId, values }) {
+  async update({ organizationId, userId, agentId, values, expectedVersionNumber }) {
     const updates = [];
     const updateValues = [];
     for (const [column, value] of Object.entries(values)) {
@@ -209,6 +209,26 @@ class AgentService {
     updateValues.push(agentId, organizationId);
 
     return this.withTransaction(async (transactionDb) => {
+      const current = await queryOne(transactionDb, `
+        SELECT a.id,
+          (SELECT MAX(v.version_number) FROM customer_agent_versions v
+            WHERE v.agent_id = a.id AND v.organization_id = a.organization_id) AS version_number
+        FROM customer_agents a
+        WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
+      `, [agentId, organizationId]);
+      if (!current) return { exists: false };
+
+      const currentVersionNumber = Number(current.version_number) || 0;
+      if (expectedVersionNumber === undefined || expectedVersionNumber === null) {
+        return { exists: true, preconditionRequired: true, currentVersionNumber };
+      }
+      if (!Number.isSafeInteger(expectedVersionNumber) || expectedVersionNumber < 1) {
+        return { exists: true, invalidExpectedVersion: true };
+      }
+      if (currentVersionNumber !== expectedVersionNumber) {
+        return { exists: true, conflict: true, currentVersionNumber };
+      }
+
       const result = await execute(transactionDb, `
         UPDATE customer_agents SET ${updates.join(", ")}
         WHERE id = ? AND organization_id = ? AND status != 'archived'

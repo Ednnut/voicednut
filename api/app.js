@@ -25,6 +25,7 @@ const { registerCallRoutes } = require("./routes/calls");
 const { registerStatusRoutes } = require("./routes/statusRoutes");
 const { registerWebhookRoutes } = require("./routes/webhookRoutes");
 const { registerSpekoReadinessRoutes } = require("./routes/providers");
+const { registerAdminRuntimeStatusRoutes } = require("./routes/adminRuntimeStatusRoutes");
 const { createCustomerAccountRouter } = require("./routes/customerAccountRoutes");
 const { createDatabaseRateLimiter } = require("./middleware/databaseRateLimit");
 const { buildCallJobDlqDiagnostic } = require("./observability/callJobDiagnostics");
@@ -22504,37 +22505,11 @@ app.post("/miniapp/action", requireMiniAppSession, async (req, res) => {
   }
 });
 
-app.get("/admin/voice-runtime", requireAdminToken, async (req, res) => {
-  try {
-    return res.json({
-      success: true,
-      runtime: getVoiceRuntimeAdminStatus(),
-      active_calls: getActiveVoiceRuntimeSessionCounts(),
-    });
-  } catch (error) {
-    console.error("Failed to fetch voice runtime status:", error);
-    return res.status(500).json({
-      success: false,
-      error: "Failed to fetch voice runtime status",
-    });
-  }
-});
-
-app.get("/admin/profile-runtime", requireAdminToken, async (req, res) => {
-  try {
-    const callSid = String(req.query?.call_sid || req.query?.callSid || "").trim();
-    return res.json({
-      success: true,
-      profile_runtime: getProfileRuntimeStatus({ callSid }),
-      voice_runtime: getActiveVoiceRuntimeSessionCounts(),
-    });
-  } catch (error) {
-    console.error("Failed to fetch profile runtime status:", error);
-    return res.status(500).json({
-      success: false,
-      error: "Failed to fetch profile runtime status",
-    });
-  }
+registerAdminRuntimeStatusRoutes(app, {
+  requireAdminToken,
+  getVoiceRuntimeAdminStatus,
+  getActiveVoiceRuntimeSessionCounts,
+  getProfileRuntimeStatus,
 });
 
 app.post("/admin/voice-runtime", requireAdminToken, async (req, res) => {

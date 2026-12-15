@@ -540,13 +540,17 @@ describe("customer account and tenant routes", function () {
     const agentId = agentResponse.body.agent.id;
     assert.equal(agentResponse.body.agent.version_number, 1);
     assert.equal(agentResponse.body.agent.has_unpublished_changes, 1);
+    const currentAgent = await request(app).get(`/api/customer/agents/${agentId}`).set(auth(account.token));
+    assert.equal(currentAgent.headers.etag, `\"customer-agent:${encodeURIComponent(agentId)}:v1\"`);
 
-    const update = await request(app).patch(`/api/customer/agents/${agentId}`).set(auth(account.token)).send({
-      name: "Updated reception helper",
-      description: "Updated description",
-      first_message: "Welcome back.",
-    });
+    const update = await request(app).patch(`/api/customer/agents/${agentId}`)
+      .set(auth(account.token)).set("If-Match", currentAgent.headers.etag).send({
+        name: "Updated reception helper",
+        description: "Updated description",
+        first_message: "Welcome back.",
+      });
     assert.equal(update.status, 200);
+    assert.equal(update.headers.etag, `\"customer-agent:${encodeURIComponent(agentId)}:v2\"`);
     assert.equal(update.body.agent.name, "Updated reception helper");
     assert.equal(update.body.agent.description, "Updated description");
     assert.equal(update.body.agent.system_prompt, "Be concise and polite.");
@@ -595,7 +599,8 @@ describe("customer account and tenant routes", function () {
     }
 
     const oversizedUtf8 = await request(app).patch(`/api/customer/agents/${agentId}`)
-      .set(auth(account.token)).send({ system_prompt: "🙂".repeat(4096) });
+      .set(auth(account.token)).set("If-Match", update.headers.etag)
+      .send({ system_prompt: "🙂".repeat(4096) });
     assert.equal(oversizedUtf8.status, 400);
     assert.equal(oversizedUtf8.body.error, "agent_configuration_too_large");
 
@@ -654,8 +659,9 @@ describe("customer account and tenant routes", function () {
     const owner = await register("version-owner@example.test", "Version workspace");
     const other = await register("version-other@example.test", "Other workspace");
     const agent = await createAgent(owner.token, "Versioned agent");
+    const current = await request(app).get(`/api/customer/agents/${agent.id}`).set(auth(owner.token));
     const changed = await request(app).patch(`/api/customer/agents/${agent.id}`)
-      .set(auth(owner.token)).send({ name: "Versioned agent v2" });
+      .set(auth(owner.token)).set("If-Match", current.headers.etag).send({ name: "Versioned agent v2" });
     assert.equal(changed.status, 200);
 
     const foreignHistory = await request(app).get(`/api/customer/agents/${agent.id}/versions`).set(auth(other.token));
@@ -685,6 +691,43 @@ describe("customer account and tenant routes", function () {
     const invalidRollback = await request(app).post(`/api/customer/agents/${agent.id}/rollback`)
       .set(auth(owner.token)).send({ version: "1", organization_id: other.organization.id });
     assert.equal(invalidRollback.status, 400);
+  });
+
+  it("rejects a concurrent agent edit when another writer already advanced its revision", async () => {
+    const owner = await register("version-conflict@example.test", "Version conflict workspace");
+    const agent = await createAgent(owner.token, "Concurrency agent");
+    const current = await request(app).get(`/api/customer/agents/${agent.id}`).set(auth(owner.token));
+    assert.equal(current.status, 200);
+    const versionTag = current.headers.etag;
+    assert.equal(versionTag, `\"customer-agent:${encodeURIComponent(agent.id)}:v1\"`);
+
+    const updates = await Promise.all([
+      request(app).patch(`/api/customer/agents/${agent.id}`).set(auth(owner.token))
+        .set("If-Match", versionTag).send({ system_prompt: "First concurrent edit." }),
+      request(app).patch(`/api/customer/agents/${agent.id}`).set(auth(owner.token))
+        .set("If-Match", versionTag).send({ system_prompt: "Second concurrent edit." }),
+    ]);
+
+    assert.deepEqual(updates.map((response) => response.status).sort(), [200, 409]);
+    const updated = updates.find((response) => response.status === 200);
+    const conflict = updates.find((response) => response.status === 409);
+    assert.equal(updated.headers.etag, `\"customer-agent:${encodeURIComponent(agent.id)}:v2\"`);
+    assert.equal(conflict.body.error, "customer_agent_version_conflict");
+    assert.equal(conflict.body.current_version_number, 2);
+
+    const persisted = await request(app).get(`/api/customer/agents/${agent.id}`).set(auth(owner.token));
+    assert.equal(persisted.body.agent.version_number, 2);
+    assert.equal(persisted.body.agent.system_prompt, updated.body.agent.system_prompt);
+
+    const malformedPrecondition = await request(app).patch(`/api/customer/agents/${agent.id}`)
+      .set(auth(owner.token)).set("If-Match", '"v2"').send({ description: "Rejected" });
+    assert.equal(malformedPrecondition.status, 400);
+    assert.equal(malformedPrecondition.body.error, "invalid_agent_version");
+
+    const missingPrecondition = await request(app).patch(`/api/customer/agents/${agent.id}`)
+      .set(auth(owner.token)).send({ description: "Rejected" });
+    assert.equal(missingPrecondition.status, 428);
+    assert.equal(missingPrecondition.body.error, "agent_version_precondition_required");
   });
 
   it("isolates call, transcript, recording metadata, and usage by organization", async () => {

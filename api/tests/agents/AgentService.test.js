@@ -125,6 +125,7 @@ describe("customer AgentService", () => {
       agentId: created.id,
       organizationId: "workspace-a",
       userId: "owner-a",
+      expectedVersionNumber: 1,
       values: update.values,
     });
     assert.equal(updated.agent.version_number, 2);
@@ -144,6 +145,40 @@ describe("customer AgentService", () => {
     }))[0].id);
   });
 
+  it("rejects an update based on a stale immutable revision", async () => {
+    const created = await fixture.service.create({
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      values: fixture.service.validateConfiguration({
+        name: "Support",
+        system_prompt: "Original instructions.",
+        first_message: "Hello.",
+      }).values,
+    });
+
+    const updated = await fixture.service.update({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      expectedVersionNumber: 1,
+      values: fixture.service.validateConfiguration({ system_prompt: "New instructions." }, { partial: true }).values,
+    });
+    assert.equal(updated.agent.version_number, 2);
+
+    const stale = await fixture.service.update({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      expectedVersionNumber: 1,
+      values: fixture.service.validateConfiguration({ system_prompt: "Stale instructions." }, { partial: true }).values,
+    });
+
+    assert.deepEqual(stale, { exists: true, conflict: true, currentVersionNumber: 2 });
+    const current = await fixture.service.get({ agentId: created.id, organizationId: "workspace-a" });
+    assert.equal(current.system_prompt, "New instructions.");
+    assert.equal(current.version_number, 2);
+  });
+
   it("publishes the latest immutable revision and rolls back by creating a new revision", async () => {
     const created = await fixture.service.create({
       organizationId: "workspace-a",
@@ -159,6 +194,7 @@ describe("customer AgentService", () => {
       agentId: created.id,
       organizationId: "workspace-a",
       userId: "owner-a",
+      expectedVersionNumber: 1,
       values: fixture.service.validateConfiguration({ system_prompt: "Revised instructions." }, { partial: true }).values,
     });
     const published = await fixture.service.publish({
@@ -209,6 +245,7 @@ describe("customer AgentService", () => {
       agentId: created.id,
       organizationId: "workspace-a",
       userId: "owner-a",
+      expectedVersionNumber: 1,
       values: fixture.service.validateConfiguration({ description: "d".repeat(500) }, { partial: true }).values,
     });
     assert.equal(result.agent, undefined);

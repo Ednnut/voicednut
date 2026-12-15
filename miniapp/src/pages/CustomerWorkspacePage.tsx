@@ -114,6 +114,7 @@ export function CustomerWorkspacePage() {
   });
   const [agentFields, setAgentFields] = useState<CustomerAgentInput>({ name: '', description: '', system_prompt: '', first_message: '' });
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [editingAgentVersionNumber, setEditingAgentVersionNumber] = useState<number | null>(null);
   const [profileName, setProfileName] = useState('');
   const [testDestinations, setTestDestinations] = useState<Record<string, string>>({});
   const [testingAgentId, setTestingAgentId] = useState<string | null>(null);
@@ -309,11 +310,15 @@ export function CustomerWorkspacePage() {
   function clearAgentForm() {
     setAgentFields({ name: '', description: '', system_prompt: '', first_message: '' });
     setEditingAgentId(null);
+    setEditingAgentVersionNumber(null);
     setAgentError('');
   }
 
   function handleAgentEdit(agent: CustomerAgent) {
     setEditingAgentId(agent.id);
+    setEditingAgentVersionNumber(Number.isSafeInteger(agent.version_number) && Number(agent.version_number) > 0
+      ? Number(agent.version_number)
+      : null);
     setAgentFields({
       name: agent.name,
       description: agent.description || '',
@@ -326,6 +331,10 @@ export function CustomerWorkspacePage() {
 
   async function handleAgentSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (editingAgentId && editingAgentVersionNumber === null) {
+      setAgentError('The current agent revision is unavailable. Reload the workspace before editing this agent.');
+      return;
+    }
     const normalizedFields = {
       name: agentFields.name.trim(),
       description: (agentFields.description || '').trim(),
@@ -362,7 +371,7 @@ export function CustomerWorkspacePage() {
     setNotice('');
     try {
       const result = editingAgentId
-        ? await customerApi.updateAgent(editingAgentId, normalizedFields)
+        ? await customerApi.updateAgent(editingAgentId, normalizedFields, editingAgentVersionNumber as number)
         : await customerApi.createAgent(normalizedFields);
       if (editingAgentId) {
         setAgents((current) => current.map((agent) => agent.id === result.agent.id ? result.agent : agent));
@@ -373,7 +382,11 @@ export function CustomerWorkspacePage() {
       }
       clearAgentForm();
     } catch (agentError) {
-      setAgentError(errorMessage(agentError));
+      const isVersionConflict = agentError instanceof CustomerApiError &&
+        agentError.code === 'customer_agent_version_conflict';
+      setAgentError(isVersionConflict
+        ? 'Another editor saved a newer version. Your form is still here; copy your changes, reload the workspace, and reapply them.'
+        : errorMessage(agentError));
     } finally {
       setSubmitting(false);
     }
