@@ -4097,6 +4097,12 @@ async function ensureCallRecord(
       script: callConfig.script || null,
       script_id: callConfig.script_id || null,
       script_version: callConfig.script_version || null,
+      speko_agent_id: callConfig.script && typeof callConfig.script === "object"
+        ? callConfig.script.speko_agent_id || null
+        : null,
+      speko_agent_version: callConfig.script && typeof callConfig.script === "object"
+        ? callConfig.script.speko_agent_version || null
+        : null,
       agent_configuration_snapshot:
         callConfig.agent_configuration_snapshot || null,
       call_profile: callConfig.call_profile || null,
@@ -12652,6 +12658,7 @@ let plivoVoiceAdapter = null;
 let vonageVoiceAdapter = null;
 let spekoVoiceAdapter = null;
 const spekoAgentToolSyncLocks = new Set();
+const spekoAgentDraftUpdateLocks = new Set();
 let spekoCallControlService = null;
 let vonageMappingReconcileTimer = null;
 let spekoCallReconcileTimer = null;
@@ -23842,6 +23849,105 @@ app.get("/admin/speko/agents/:agentId", requireAdminToken, async (req, res) => {
   }
 });
 
+app.get("/admin/speko/agents/:agentId/calls", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params?.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+
+  const rawLimit = req.query?.limit;
+  const limit = rawLimit === undefined ? 10 : Number(rawLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_call_limit" });
+  }
+  const cursor = req.query?.cursor;
+  const since = req.query?.since;
+  if (
+    (cursor !== undefined
+      && (typeof cursor !== "string" || cursor.length > 256 || !Number.isFinite(Date.parse(cursor))))
+    || (since !== undefined
+      && (typeof since !== "string" || since.length > 64 || !Number.isFinite(Date.parse(since))))
+  ) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_call_cursor" });
+  }
+
+  try {
+    const result = await getSpekoVoiceAdapter().listAgentCalls(agentId, {
+      limit,
+      ...(cursor ? { cursor } : {}),
+      ...(since ? { since } : {}),
+    });
+    if (
+      !Array.isArray(result?.calls)
+      || result.calls.length > limit
+      || (result.next_cursor !== null
+        && (typeof result.next_cursor !== "string"
+          || result.next_cursor.length > 256
+          || !Number.isFinite(Date.parse(result.next_cursor))))
+    ) {
+      return res.status(502).json({ success: false, error: "speko_agent_calls_invalid_response" });
+    }
+
+    const calls = result.calls.map((call) => {
+      if (
+        !call
+        || typeof call.id !== "string"
+        || !call.id
+        || call.id.length > 128
+        || typeof call.status !== "string"
+        || !call.status
+        || call.status.length > 40
+        || typeof call.kind !== "string"
+        || !call.kind
+        || call.kind.length > 40
+        || typeof call.language !== "string"
+        || call.language.length > 64
+        || typeof call.created_at !== "string"
+        || call.created_at.length > 64
+        || !Number.isFinite(Date.parse(call.created_at))
+        || (call.ended_at !== null
+          && (typeof call.ended_at !== "string"
+            || call.ended_at.length > 64
+            || !Number.isFinite(Date.parse(call.ended_at))))
+        || (call.duration_seconds !== null
+          && (!Number.isFinite(call.duration_seconds) || call.duration_seconds < 0))
+        || (call.recording_status !== null
+          && (typeof call.recording_status !== "string" || call.recording_status.length > 40))
+      ) {
+        return null;
+      }
+      return {
+        id: call.id,
+        status: call.status,
+        kind: call.kind,
+        language: call.language,
+        created_at: call.created_at,
+        ended_at: call.ended_at,
+        duration_seconds: call.duration_seconds,
+        recording_status: call.recording_status,
+      };
+    });
+    if (calls.some((call) => call === null)) {
+      return res.status(502).json({ success: false, error: "speko_agent_calls_invalid_response" });
+    }
+
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      calls,
+      next_cursor: result.next_cursor,
+    });
+  } catch (error) {
+    console.error("Failed to list Speko agent calls:", {
+      code: error?.code || "speko_agent_calls_failed",
+    });
+    return res.status(error?.status || 502).json({
+      success: false,
+      error: error?.code || "speko_agent_calls_failed",
+    });
+  }
+});
+
 app.get("/admin/speko/agents/:agentId/catalog-validation", requireAdminToken, async (req, res) => {
   try {
     const validation = await getSpekoVoiceAdapter().validateAgentModelCatalog(
@@ -24014,20 +24120,141 @@ app.get("/admin/speko/agents/:agentId/draft/summary", requireAdminToken, async (
 });
 
 app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const agentId = String(req.params?.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+    ? req.body
+    : {};
+  const auditReason = body.audit_reason === undefined
+    ? "manual_draft_edit"
+    : String(body.audit_reason);
+  const allowedReasons = new Set(["manual_draft_edit", "template_import"]);
+  if (!allowedReasons.has(auditReason)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_draft_audit_reason" });
+  }
+  const hasExpectedDraftVersion = Object.hasOwn(body, "expected_draft_version");
+  const expectedDraftVersion = body.expected_draft_version;
+  if (
+    hasExpectedDraftVersion
+    && expectedDraftVersion !== null
+    && (!Number.isSafeInteger(expectedDraftVersion) || expectedDraftVersion < 1)
+  ) {
+    return res.status(400).json({ success: false, error: "speko_invalid_expected_draft_version" });
+  }
+  const draftChanges = { ...body };
+  delete draftChanges.audit_reason;
+  delete draftChanges.expected_draft_version;
+  const changedFields = Object.keys(draftChanges);
+  if (spekoAgentDraftUpdateLocks.has(agentId)) {
+    return res.status(409).json({
+      success: false,
+      error: "speko_agent_draft_update_in_progress",
+    });
+  }
+  spekoAgentDraftUpdateLocks.add(agentId);
+  let draftLockReleased = false;
+  const releaseDraftLock = () => {
+    if (draftLockReleased) return;
+    draftLockReleased = true;
+    spekoAgentDraftUpdateLocks.delete(agentId);
+  };
+  if (hasExpectedDraftVersion) {
+    let currentDraft;
+    try {
+      currentDraft = await getSpekoVoiceAdapter().getAgentDraft(agentId);
+    } catch (error) {
+      releaseDraftLock();
+      console.error("Failed to verify Speko draft before update:", {
+        code: error?.code || "speko_agent_draft_check_failed",
+      });
+      return res.status(error?.status || 502).json({
+        success: false,
+        error: error?.code || "speko_agent_draft_check_failed",
+      });
+    }
+    if (
+      !currentDraft
+      || typeof currentDraft !== "object"
+      || typeof currentDraft.has_draft !== "boolean"
+      || (currentDraft.has_draft === true
+        && (!Number.isSafeInteger(Number(currentDraft.draft_version_number))
+          || Number(currentDraft.draft_version_number) < 1))
+    ) {
+      releaseDraftLock();
+      return res.status(502).json({
+        success: false,
+        error: "speko_agent_draft_check_invalid_response",
+      });
+    }
+    const currentDraftVersion = currentDraft?.has_draft === true
+      && Number.isSafeInteger(Number(currentDraft?.draft_version_number))
+      && Number(currentDraft.draft_version_number) > 0
+      ? Number(currentDraft.draft_version_number)
+      : null;
+    if (currentDraft?.stale === true || currentDraftVersion !== expectedDraftVersion) {
+      releaseDraftLock();
+      return res.status(409).json({
+        success: false,
+        error: "speko_agent_draft_version_conflict",
+        expected_draft_version: expectedDraftVersion,
+        current_draft_version: currentDraftVersion,
+      });
+    }
+  }
+  const auditContext = {
+    operation: "draft_update",
+    agentId,
+    changedFields,
+    reasonCode: auditReason,
+  };
+  if (!await recordSpekoAgentLifecycleEvent(req, "started", auditContext)) {
+    releaseDraftLock();
+    return res.status(503).json({ success: false, error: "speko_agent_draft_audit_unavailable" });
+  }
+
   try {
     const draft = await getSpekoVoiceAdapter().updateAgentDraft(
-      req.params.agentId,
-      req.body,
+      agentId,
+      draftChanges,
     );
+    const draftVersion = Number(draft?.draft_version_number);
+    const auditRecorded = await recordSpekoAgentLifecycleEvent(req, "succeeded", {
+      ...auditContext,
+      ...(Number.isSafeInteger(draftVersion) && draftVersion > 0
+        ? { draftVersion }
+        : {}),
+    });
+    if (!auditRecorded) {
+      return res.status(503).json({
+        success: false,
+        error: "speko_agent_draft_audit_write_failed",
+        uncertain: true,
+        request_id: req.requestId || null,
+      });
+    }
     return res.json({ success: true, draft });
   } catch (error) {
+    const uncertain = error?.uncertain === true
+      || Number(error?.status) >= 500
+      || error?.name === "AbortError"
+      || error?.name === "TypeError";
+    await recordSpekoAgentLifecycleEvent(req, uncertain ? "uncertain" : "failed", {
+      ...auditContext,
+      errorCode: error?.code || "speko_agent_draft_failed",
+    });
     console.error("Failed to update Speko agent draft:", {
       code: error?.code || "speko_agent_draft_failed",
     });
     return res.status(error?.status || 502).json({
       success: false,
       error: error?.code || "speko_agent_draft_failed",
+      ...(uncertain ? { uncertain: true, request_id: req.requestId || null } : {}),
     });
+  } finally {
+    releaseDraftLock();
   }
 });
 
@@ -24061,9 +24288,68 @@ app.get("/admin/speko/agents/:agentId/versions", requireAdminToken, async (req, 
   }
 });
 
+app.get("/admin/speko/agents/:agentId/workflow", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+  try {
+    const workflow = await getSpekoVoiceAdapter().getAgentWorkflowGraph(agentId);
+    const revision = workflow?.revision;
+    const hasRevision = (Number.isSafeInteger(revision) && revision >= 0)
+      || (typeof revision === "string" && revision.trim().length > 0);
+    if (
+      !workflow
+      || typeof workflow !== "object"
+      || !workflow.graph
+      || typeof workflow.graph !== "object"
+      || !Array.isArray(workflow.graph.nodes)
+      || !Array.isArray(workflow.graph.edges)
+      || typeof workflow.graph.entryNodeId !== "string"
+      || !Number.isSafeInteger(workflow.version)
+      || workflow.version < 1
+      || !hasRevision
+    ) {
+      return res.status(502).json({ success: false, error: "speko_agent_workflow_invalid_response" });
+    }
+    if (Buffer.byteLength(JSON.stringify(workflow), "utf8") > 131072) {
+      return res.status(502).json({ success: false, error: "speko_agent_workflow_response_too_large" });
+    }
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, workflow });
+  } catch (error) {
+    console.error("Failed to read Speko agent workflow:", {
+      code: error?.code || "speko_agent_workflow_failed",
+    });
+    return res.status(error?.status || 502).json({
+      success: false,
+      error: error?.code || "speko_agent_workflow_failed",
+    });
+  }
+});
+
 async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
-  if (typeof db?.logServiceHealth !== "function") return;
+  if (typeof db?.logServiceHealth !== "function") return false;
   const actor = req?.adminIdentity || {};
+  const allowedDraftFields = new Set([
+    "name",
+    "systemPrompt",
+    "firstMessage",
+    "voiceInstructions",
+    "voice",
+    "timezone",
+    "intent",
+    "llmOptions",
+    "stackPreferences",
+    "sttOptions",
+    "ttsOptions",
+    "inboundFirstMessage",
+    "outboundFirstMessage",
+  ]);
+  const changedFields = Array.isArray(details.changedFields)
+    ? [...new Set(details.changedFields.filter((field) => allowedDraftFields.has(field)))].sort()
+    : [];
+  const allowedReasons = new Set(["manual_draft_edit", "template_import"]);
   const safeDetails = {
     operation: String(details.operation || "").slice(0, 40),
     agent_id: String(details.agentId || "").slice(0, 128),
@@ -24079,6 +24365,13 @@ async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
     ...(Number.isInteger(details.resultingVersion)
       ? { resulting_version: details.resultingVersion }
       : {}),
+    ...(Number.isSafeInteger(details.draftVersion) && details.draftVersion > 0
+      ? { draft_version: details.draftVersion }
+      : {}),
+    ...(changedFields.length ? { changed_fields: changedFields } : {}),
+    ...(allowedReasons.has(details.reasonCode)
+      ? { reason_code: details.reasonCode }
+      : {}),
     ...(details.releaseGatePassed === true ? { release_gate_passed: true } : {}),
     ...(details.errorCode
       ? { error_code: String(details.errorCode).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 100) }
@@ -24086,32 +24379,287 @@ async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
   };
   try {
     await db.logServiceHealth("speko_agent_lifecycle", status, safeDetails);
+    return true;
   } catch (error) {
     console.error("Failed to persist Speko agent lifecycle event:", {
       operation: safeDetails.operation,
       status,
       code: error?.code || "speko_agent_lifecycle_audit_failed",
     });
+    return false;
   }
 }
+
+async function listRecentSpekoAgentEvaluationReports(limit = 100) {
+  if (!db?.db) {
+    const error = new Error("Database unavailable");
+    error.code = "speko_agent_evaluation_store_unavailable";
+    error.status = 503;
+    throw error;
+  }
+  const rows = await new Promise((resolve, reject) => {
+    db.db.all(
+      `SELECT id, status, details, timestamp
+       FROM service_health_logs
+       WHERE service_name = ?
+       ORDER BY id DESC
+       LIMIT ?`,
+      ["speko_agent_evaluation", Math.max(1, Math.min(500, Number(limit) || 100))],
+      (error, result) => error ? reject(error) : resolve(result || []),
+    );
+  });
+  return rows.flatMap((row) => {
+    try {
+      const details = JSON.parse(row.details || "{}");
+      if (!details || typeof details !== "object" || Array.isArray(details)) return [];
+      return [{
+        report_id: String(details.report_id || ""),
+        agent_id: String(details.agent_id || ""),
+        target: String(details.target || ""),
+        version_number: Number(details.version_number),
+        outcome: String(row.status || ""),
+        source: String(details.source || "operator_report"),
+        reported_at: row.timestamp || null,
+        verified_by_speko: false,
+      }];
+    } catch (_error) {
+      return [];
+    }
+  }).filter((report) => report.report_id && report.agent_id);
+}
+
+app.get("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+  const requestedLimit = Number.parseInt(req.query?.limit, 10);
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.max(1, Math.min(50, requestedLimit))
+    : 10;
+  try {
+    const reports = await listRecentSpekoAgentEvaluationReports(500);
+    const versionNumber = req.query?.version_number === undefined
+      ? null
+      : Number(req.query.version_number);
+    if (versionNumber !== null && (!Number.isSafeInteger(versionNumber) || versionNumber < 1)) {
+      return res.status(400).json({ success: false, error: "speko_invalid_version_number" });
+    }
+    const filtered = reports
+      .filter((report) => report.agent_id === agentId)
+      .filter((report) => versionNumber === null || report.version_number === versionNumber)
+      .slice(0, limit);
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, reports: filtered });
+  } catch (error) {
+    console.error("Failed to read Speko agent evaluation reports:", {
+      code: error?.code || "speko_agent_evaluation_read_failed",
+    });
+    return res.status(error?.status || 500).json({
+      success: false,
+      error: error?.code || "speko_agent_evaluation_read_failed",
+    });
+  }
+});
+
+app.post("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+    ? req.body
+    : {};
+  const allowedFields = new Set(["target", "version_number", "outcome"]);
+  if (Object.keys(body).some((key) => !allowedFields.has(key))) {
+    return res.status(400).json({ success: false, error: "speko_invalid_evaluation_report_fields" });
+  }
+  const target = String(body.target || "");
+  const versionNumber = Number(body.version_number);
+  const outcome = String(body.outcome || "");
+  const allowedOutcomes = new Set([
+    "passed",
+    "regression",
+    "queued",
+    "inconclusive",
+    "incomplete",
+    "infrastructure_error",
+  ]);
+  if (
+    !["draft", "live"].includes(target)
+    || !Number.isSafeInteger(versionNumber)
+    || versionNumber < 1
+    || !allowedOutcomes.has(outcome)
+  ) {
+    return res.status(400).json({ success: false, error: "speko_invalid_evaluation_report" });
+  }
+  try {
+    const adapter = getSpekoVoiceAdapter();
+    const versionsResult = await adapter.listAgentVersions(agentId);
+    const versions = Array.isArray(versionsResult)
+      ? versionsResult
+      : Array.isArray(versionsResult?.versions)
+        ? versionsResult.versions
+        : null;
+    if (!versions) {
+      return res.status(502).json({ success: false, error: "speko_agent_versions_invalid_response" });
+    }
+    const matchingVersion = versions.find((entry) => Number(entry?.version_number) === versionNumber);
+    const expectedStatus = target === "draft" ? "draft" : "live";
+    if (!matchingVersion || String(matchingVersion.status || "") !== expectedStatus) {
+      return res.status(409).json({
+        success: false,
+        error: target === "draft"
+          ? "speko_evaluation_draft_version_not_current"
+          : "speko_evaluation_live_version_not_current",
+      });
+    }
+
+    const reportId = crypto.randomUUID();
+    const actor = req?.adminIdentity || {};
+    const details = {
+      report_id: reportId,
+      agent_id: agentId,
+      target,
+      version_number: versionNumber,
+      source: "operator_reported_cli",
+      actor_id: actor.actorId == null ? null : String(actor.actorId).slice(0, 128),
+      actor_source: String(actor.source || "unknown").slice(0, 40),
+    };
+    if (typeof db?.logServiceHealth !== "function") {
+      return res.status(503).json({ success: false, error: "speko_agent_evaluation_store_unavailable" });
+    }
+    await db.logServiceHealth("speko_agent_evaluation", outcome, details);
+    res.set("Cache-Control", "no-store");
+    return res.status(201).json({
+      success: true,
+      report: {
+        ...details,
+        outcome,
+        reported_at: new Date().toISOString(),
+        verified_by_speko: false,
+      },
+    });
+  } catch (error) {
+    console.error("Failed to record Speko agent evaluation report:", {
+      code: error?.code || "speko_agent_evaluation_write_failed",
+    });
+    return res.status(error?.status || 502).json({
+      success: false,
+      error: error?.code || "speko_agent_evaluation_write_failed",
+    });
+  }
+});
 
 app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res) => {
   if (!db?.db) {
     return res.status(503).json({ success: false, error: "Database unavailable" });
   }
-  const requestedLimit = Number.parseInt(req.query?.limit, 10);
-  const limit = Number.isFinite(requestedLimit)
-    ? Math.max(1, Math.min(100, requestedLimit))
-    : 25;
+  const rawLimit = req.query?.limit;
+  const requestedLimit = rawLimit === undefined ? 25 : Number(rawLimit);
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100) {
+    return res.status(400).json({ success: false, error: "invalid_audit_limit" });
+  }
+  const limit = requestedLimit;
+  const requestedAgentId = req.query?.agent_id;
+  if (
+    requestedAgentId !== undefined
+    && (typeof requestedAgentId !== "string"
+      || !requestedAgentId.trim()
+      || Buffer.byteLength(requestedAgentId, "utf8") > 128
+      || /[\u0000-\u001f\u007f]/.test(requestedAgentId))
+  ) {
+    return res.status(400).json({ success: false, error: "invalid_agent_id" });
+  }
+  const queryFilters = {
+    status: {
+      value: req.query?.status,
+      allowed: new Set(["started", "succeeded", "failed", "uncertain"]),
+      error: "invalid_audit_status",
+    },
+    operation: {
+      value: req.query?.operation,
+      allowed: new Set(["create", "draft_update", "deploy", "rollback"]),
+      error: "invalid_audit_operation",
+    },
+    reason_code: {
+      value: req.query?.reason_code,
+      allowed: new Set(["manual_draft_edit", "template_import"]),
+      error: "invalid_audit_reason",
+    },
+  };
+  for (const [field, filter] of Object.entries(queryFilters)) {
+    if (filter.value !== undefined
+      && (typeof filter.value !== "string" || !filter.allowed.has(filter.value))) {
+      return res.status(400).json({ success: false, error: filter.error });
+    }
+  }
+  const actorId = req.query?.actor_id;
+  if (
+    actorId !== undefined
+    && (typeof actorId !== "string"
+      || !actorId.trim()
+      || Buffer.byteLength(actorId, "utf8") > 128
+      || /[\u0000-\u001f\u007f]/.test(actorId))
+  ) {
+    return res.status(400).json({ success: false, error: "invalid_audit_actor" });
+  }
+  const parseAuditTimestamp = (field) => {
+    const value = req.query?.[field];
+    if (value === undefined) return null;
+    if (
+      typeof value !== "string"
+      || value.length > 64
+      || !Number.isFinite(Date.parse(value))
+    ) {
+      return false;
+    }
+    return new Date(Date.parse(value)).toISOString();
+  };
+  const from = parseAuditTimestamp("from");
+  const to = parseAuditTimestamp("to");
+  if (from === false || to === false || (from && to && Date.parse(from) > Date.parse(to))) {
+    return res.status(400).json({ success: false, error: "invalid_audit_date_range" });
+  }
+  const agentId = requestedAgentId?.trim();
+  const filters = ["service_name = ?"];
+  const params = ["speko_agent_lifecycle"];
+  if (agentId) {
+    filters.push("CASE WHEN json_valid(details) THEN json_extract(details, '$.agent_id') END = ?");
+    params.push(agentId);
+  }
+  if (queryFilters.status.value) {
+    filters.push("status = ?");
+    params.push(queryFilters.status.value);
+  }
+  for (const field of ["operation", "reason_code"]) {
+    if (queryFilters[field].value) {
+      filters.push(`CASE WHEN json_valid(details) THEN json_extract(details, '$.${field}') END = ?`);
+      params.push(queryFilters[field].value);
+    }
+  }
+  if (actorId) {
+    filters.push("CASE WHEN json_valid(details) THEN json_extract(details, '$.actor_id') END = ?");
+    params.push(actorId.trim());
+  }
+  if (from) {
+    filters.push("datetime(timestamp) >= datetime(?)");
+    params.push(from);
+  }
+  if (to) {
+    filters.push("datetime(timestamp) <= datetime(?)");
+    params.push(to);
+  }
+  params.push(limit);
   try {
     const rows = await new Promise((resolve, reject) => {
       db.db.all(
         `SELECT status, details, timestamp
          FROM service_health_logs
-         WHERE service_name = ?
+         WHERE ${filters.join(" AND ")}
          ORDER BY id DESC
          LIMIT ?`,
-        ["speko_agent_lifecycle", limit],
+        params,
         (error, result) => error ? reject(error) : resolve(result || []),
       );
     });
@@ -24123,12 +24671,63 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
           details = parsed;
         }
       } catch (_) {}
+      const allowedFields = new Set([
+        "operation",
+        "agent_id",
+        "actor_id",
+        "actor_source",
+        "request_id",
+        "reviewed_version",
+        "target_version",
+        "resulting_version",
+        "draft_version",
+        "changed_fields",
+        "reason_code",
+        "release_gate_passed",
+        "error_code",
+      ]);
+      const allowedDraftFields = new Set([
+        "name",
+        "systemPrompt",
+        "firstMessage",
+        "voiceInstructions",
+        "voice",
+        "timezone",
+        "intent",
+        "llmOptions",
+        "stackPreferences",
+        "sttOptions",
+        "ttsOptions",
+        "inboundFirstMessage",
+        "outboundFirstMessage",
+      ]);
+      const safeDetails = {};
+      for (const field of allowedFields) {
+        if (!Object.hasOwn(details, field)) continue;
+        if (field === "changed_fields" && Array.isArray(details.changed_fields)) {
+          safeDetails.changed_fields = details.changed_fields
+            .filter((entry) => allowedDraftFields.has(entry))
+            .slice(0, 20);
+        } else if ([
+          "reviewed_version",
+          "target_version",
+          "resulting_version",
+          "draft_version",
+        ].includes(field) && Number.isSafeInteger(details[field])) {
+          safeDetails[field] = details[field];
+        } else if (field === "release_gate_passed" && details[field] === true) {
+          safeDetails[field] = true;
+        } else if (typeof details[field] === "string") {
+          safeDetails[field] = details[field].replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 128);
+        }
+      }
       return {
         status: String(row.status || "unknown"),
         timestamp: row.timestamp || null,
-        details,
+        details: safeDetails,
       };
     });
+    res.set("Cache-Control", "no-store");
     return res.json({ success: true, events });
   } catch (error) {
     console.error("Failed to read Speko agent lifecycle audit:", {
@@ -24161,6 +24760,10 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
   ];
   const missingReleaseChecks = requiredReleaseChecks.filter((check) => releaseGate[check] !== true);
   const releaseGateRequired = config.speko?.agentReleaseGateRequired === true;
+  const evaluationReportId = String(releaseGate.evaluation_report_id || "").trim();
+  if (releaseGateRequired && !evaluationReportId) {
+    missingReleaseChecks.push("evaluation_report_id");
+  }
   if (releaseGateRequired && (Number(releaseGate.reviewed_draft_version_number) !== confirmedVersion || missingReleaseChecks.length)) {
     return res.status(400).json({
       success: false,
@@ -24168,6 +24771,32 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
       reviewed_draft_version_number: confirmedVersion,
       missing_checks: missingReleaseChecks,
     });
+  }
+  if (evaluationReportId) {
+    try {
+      const reports = await listRecentSpekoAgentEvaluationReports(500);
+      const report = reports.find((entry) => entry.report_id === evaluationReportId);
+      if (
+        !report
+        || report.agent_id !== agentId
+        || report.target !== "draft"
+        || report.version_number !== confirmedVersion
+        || report.outcome !== "passed"
+      ) {
+        return res.status(409).json({
+          success: false,
+          error: "speko_agent_evaluation_report_not_usable",
+        });
+      }
+    } catch (error) {
+      console.error("Failed to verify Speko agent evaluation report:", {
+        code: error?.code || "speko_agent_evaluation_verification_failed",
+      });
+      return res.status(error?.status || 500).json({
+        success: false,
+        error: error?.code || "speko_agent_evaluation_verification_failed",
+      });
+    }
   }
   const auditContext = {
     operation: "deploy",
@@ -25575,6 +26204,147 @@ function buildCallScriptLifecycleCard(script = null) {
   };
 }
 
+const CALL_SCRIPT_RELEASE_CHECKS = Object.freeze([
+  "draft_diff_reviewed",
+  "simulation_reviewed",
+  "failure_paths_reviewed",
+  "rollback_ready",
+]);
+
+function parseCallScriptReleaseEvidence(row) {
+  if (!row || typeof row.evidence !== "string") return null;
+  try {
+    const evidence = JSON.parse(row.evidence);
+    return evidence && typeof evidence === "object" && !Array.isArray(evidence)
+      ? { ...evidence, actor_id: row.actor_id || null, actor_source: row.actor_source || null, updated_at: row.updated_at || null }
+      : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function getCallScriptExpectedAgentVersion(script) {
+  const agentId = String(script?.speko_agent_id || "").trim();
+  if (!agentId) return null;
+  const result = await getSpekoVoiceAdapter().listAgentVersions(agentId);
+  const records = Array.isArray(result)
+    ? result
+    : Array.isArray(result?.versions)
+      ? result.versions
+      : null;
+  if (!records) {
+    const error = new Error("Speko returned an invalid agent version list");
+    error.code = "speko_agent_versions_invalid_response";
+    error.status = 502;
+    throw error;
+  }
+  const pinnedVersion = Number(script.speko_agent_version);
+  if (Number.isSafeInteger(pinnedVersion) && pinnedVersion > 0) {
+    const match = records.find((record) => Number(record?.version_number) === pinnedVersion);
+    if (!match) {
+      const error = new Error("The script's pinned Speko agent version is no longer available");
+      error.code = "speko_pinned_agent_version_unavailable";
+      error.status = 409;
+      throw error;
+    }
+    return pinnedVersion;
+  }
+  const liveRecord = records.find((record) => String(record?.status || "") === "live");
+  const liveVersion = Number(liveRecord?.version_number);
+  if (!Number.isSafeInteger(liveVersion) || liveVersion < 1) {
+    const error = new Error("Speko did not return a current live agent version");
+    error.code = "speko_live_agent_version_unavailable";
+    error.status = 409;
+    throw error;
+  }
+  return liveVersion;
+}
+
+async function getValidCallScriptReleaseEvidence(script) {
+  if (!db?.getCallTemplateReleaseEvidence) {
+    const error = new Error("Script release evidence is unavailable");
+    error.code = "call_script_release_evidence_unavailable";
+    error.status = 503;
+    throw error;
+  }
+  const scriptVersion = Number(script?.version);
+  const row = await db.getCallTemplateReleaseEvidence(script.id, scriptVersion);
+  const evidence = parseCallScriptReleaseEvidence(row);
+  if (
+    !evidence
+    || Number(evidence.tested_script_version) !== scriptVersion
+    || !/^[A-Za-z0-9._:/-]{1,160}$/.test(String(evidence.test_reference || ""))
+    || !CALL_SCRIPT_RELEASE_CHECKS.every((key) => (
+      evidence.checks?.[key]?.confirmed === true
+      && typeof evidence.checks[key].confirmed_at === "string"
+      && (evidence.checks[key].actor_source === "named_admin_token"
+        || evidence.checks[key].actor_source === "shared_admin_token")
+    ))
+  ) {
+    return null;
+  }
+  const expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
+  const testedAgentVersion = evidence.tested_agent_version === null
+    ? null
+    : Number(evidence.tested_agent_version);
+  if (testedAgentVersion !== expectedAgentVersion) {
+    return null;
+  }
+  const rollbackVersion = evidence.rollback_script_version;
+  if (scriptVersion === 1) {
+    if (rollbackVersion !== null || evidence.initial_release_no_rollback !== true) return null;
+  } else {
+    if (!Number.isSafeInteger(rollbackVersion) || rollbackVersion < 1 || rollbackVersion >= scriptVersion) {
+      return null;
+    }
+    const rollbackSnapshotRow = await db.getCallTemplateVersion(script.id, rollbackVersion);
+    const rollbackSnapshot = parseCallTemplateVersionSnapshot(rollbackSnapshotRow);
+    if (!rollbackSnapshot) return null;
+    const rollbackAgentId = String(rollbackSnapshot.speko_agent_id || "").trim();
+    const rollbackAgentVersion = Number.isSafeInteger(Number(rollbackSnapshot.speko_agent_version))
+      && Number(rollbackSnapshot.speko_agent_version) > 0
+      ? Number(rollbackSnapshot.speko_agent_version)
+      : null;
+    const attestedRollbackAgentVersion = evidence.rollback_agent_version === null
+      ? null
+      : Number(evidence.rollback_agent_version);
+    if (attestedRollbackAgentVersion !== rollbackAgentVersion) return null;
+    if (rollbackAgentId && rollbackAgentVersion !== null) {
+      const result = await getSpekoVoiceAdapter().listAgentVersions(rollbackAgentId);
+      const records = Array.isArray(result)
+        ? result
+        : Array.isArray(result?.versions)
+          ? result.versions
+          : null;
+      if (!records || !records.some((record) => Number(record?.version_number) === rollbackAgentVersion)) {
+        return null;
+      }
+    }
+  }
+  return evidence;
+}
+
+async function getCallScriptRollbackOptions(scriptId, currentVersion) {
+  const versions = await db.listCallTemplateVersions(scriptId, 50);
+  return versions
+    .map((row) => {
+      const version = Number(row.version);
+      const snapshot = parseCallTemplateVersionSnapshot(row);
+      if (!Number.isSafeInteger(version) || version < 1 || version >= currentVersion || !snapshot) {
+        return null;
+      }
+      return {
+        version,
+        speko_agent_id: String(snapshot.speko_agent_id || "").trim() || null,
+        speko_agent_version: Number.isSafeInteger(Number(snapshot.speko_agent_version))
+          && Number(snapshot.speko_agent_version) > 0
+          ? Number(snapshot.speko_agent_version)
+          : null,
+      };
+    })
+    .filter(Boolean);
+}
+
 // Call script endpoints for bot script management
 app.get("/api/call-scripts", requireAdminToken, async (req, res) => {
   try {
@@ -25828,6 +26598,27 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
     }
 
     const updates = { ...requestBody };
+    const expectedVersion = requestBody.expected_version;
+    delete updates.expected_version;
+    if (
+      expectedVersion !== undefined
+      && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
+    ) {
+      failCallScriptMutationIdempotency(idempotency);
+      return res.status(400).json({
+        success: false,
+        error: "expected_version must be a positive integer",
+      });
+    }
+    if (expectedVersion !== undefined && Number(existing.version) !== expectedVersion) {
+      failCallScriptMutationIdempotency(idempotency);
+      return res.status(409).json({
+        success: false,
+        error: "call_script_version_conflict",
+        expected_version: expectedVersion,
+        current_version: Number(existing.version) || 1,
+      });
+    }
     if (updates.name !== undefined) {
       const normalizedName = normalizeCallTemplateName(updates.name);
       if (!normalizedName) {
@@ -25954,12 +26745,18 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
         });
       }
     }
-    const updated = await db.updateCallTemplate(scriptId, updates);
+    const updated = await db.updateCallTemplate(scriptId, updates, expectedVersion);
     if (!updated) {
       failCallScriptMutationIdempotency(idempotency);
-      return res
-        .status(404)
-        .json({ success: false, error: "Script not found" });
+      const current = await db.getCallTemplateById(scriptId);
+      return res.status(current ? 409 : 404).json({
+        success: false,
+        error: current ? "call_script_version_conflict" : "Script not found",
+        ...(current ? {
+          expected_version: expectedVersion,
+          current_version: Number(current.version) || 1,
+        } : {}),
+      });
     }
     const previousLifecycle = normalizeCallScriptLifecycleState(
       existing.lifecycle_state,
@@ -26406,6 +27203,277 @@ app.post("/api/call-scripts/:id/rollback", requireAdminToken, async (req, res) =
   }
 });
 
+app.get("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req, res) => {
+  const scriptId = Number(req.params.id);
+  if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
+    return res.status(400).json({ success: false, error: "Invalid script id" });
+  }
+  try {
+    const script = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
+    if (!script) return res.status(404).json({ success: false, error: "Script not found" });
+    const expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
+    const [row, rollbackVersions] = await Promise.all([
+      db.getCallTemplateReleaseEvidence(scriptId, Number(script.version)),
+      getCallScriptRollbackOptions(scriptId, Number(script.version)),
+    ]);
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      evidence: parseCallScriptReleaseEvidence(row),
+      current_script_version: Number(script.version) || 1,
+      expected_agent_version: expectedAgentVersion,
+      rollback_versions: rollbackVersions,
+      initial_release_without_rollback_allowed: Number(script.version) === 1,
+    });
+  } catch (error) {
+    console.error("Failed to load call-script release evidence:", {
+      code: error?.code || "call_script_release_evidence_read_failed",
+    });
+    return res.status(error?.status || 500).json({
+      success: false,
+      error: error?.code || "call_script_release_evidence_read_failed",
+    });
+  }
+});
+
+app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req, res) => {
+  const scriptId = Number(req.params.id);
+  if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
+    return res.status(400).json({ success: false, error: "Invalid script id" });
+  }
+  const body = isPlainObject(req.body) ? req.body : {};
+  const allowedFields = new Set([
+    "expected_script_version",
+    "test_reference",
+    "tested_agent_version",
+    "rollback_script_version",
+    "rollback_agent_version",
+    "initial_release_no_rollback",
+    "checks",
+  ]);
+  if (Object.keys(body).some((field) => !allowedFields.has(field))) {
+    return res.status(400).json({ success: false, error: "invalid_call_script_release_evidence_fields" });
+  }
+  if (
+    !Number.isSafeInteger(body.expected_script_version)
+    || body.expected_script_version < 1
+    || typeof body.test_reference !== "string"
+    || !/^[A-Za-z0-9._:/-]{1,160}$/.test(body.test_reference)
+    || !isPlainObject(body.checks)
+    || Object.keys(body.checks).some((key) => !CALL_SCRIPT_RELEASE_CHECKS.includes(key))
+    || !CALL_SCRIPT_RELEASE_CHECKS.every((key) => body.checks[key] === true)
+    || (body.tested_agent_version !== null
+      && (!Number.isSafeInteger(body.tested_agent_version) || body.tested_agent_version < 1))
+    || (body.rollback_agent_version !== null
+      && (!Number.isSafeInteger(body.rollback_agent_version) || body.rollback_agent_version < 1))
+    || (body.rollback_script_version !== null
+      && (!Number.isSafeInteger(body.rollback_script_version) || body.rollback_script_version < 1))
+    || (body.initial_release_no_rollback !== undefined
+      && typeof body.initial_release_no_rollback !== "boolean")
+  ) {
+    return res.status(400).json({ success: false, error: "invalid_call_script_release_evidence" });
+  }
+  try {
+    const script = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
+    if (!script) return res.status(404).json({ success: false, error: "Script not found" });
+    const currentScriptVersion = Number(script.version) || 1;
+    if (currentScriptVersion !== body.expected_script_version) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_version_conflict",
+        expected_version: body.expected_script_version,
+        current_version: currentScriptVersion,
+      });
+    }
+
+    const expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
+    if (body.tested_agent_version !== expectedAgentVersion) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_release_agent_version_conflict",
+        expected_agent_version: expectedAgentVersion,
+      });
+    }
+
+    const initialRelease = currentScriptVersion === 1;
+    const rollbackScriptVersion = body.rollback_script_version;
+    let rollbackAgentVersion = null;
+    if (initialRelease) {
+      if (rollbackScriptVersion !== null || body.initial_release_no_rollback !== true) {
+        return res.status(400).json({
+          success: false,
+          error: "initial_release_requires_no_rollback_attestation",
+        });
+      }
+    } else {
+      if (body.initial_release_no_rollback === true || !Number.isSafeInteger(rollbackScriptVersion)
+        || rollbackScriptVersion < 1 || rollbackScriptVersion >= currentScriptVersion) {
+        return res.status(400).json({ success: false, error: "invalid_call_script_rollback_target" });
+      }
+      const rollbackSnapshotRow = await db.getCallTemplateVersion(scriptId, rollbackScriptVersion);
+      const rollbackSnapshot = parseCallTemplateVersionSnapshot(rollbackSnapshotRow);
+      if (!rollbackSnapshot) {
+        return res.status(409).json({ success: false, error: "call_script_rollback_target_unavailable" });
+      }
+      const snapshotAgentId = String(rollbackSnapshot.speko_agent_id || "").trim();
+      rollbackAgentVersion = Number.isSafeInteger(Number(rollbackSnapshot.speko_agent_version))
+        && Number(rollbackSnapshot.speko_agent_version) > 0
+        ? Number(rollbackSnapshot.speko_agent_version)
+        : null;
+      if (snapshotAgentId) {
+        const agentVersions = await getSpekoVoiceAdapter().listAgentVersions(snapshotAgentId);
+        const records = Array.isArray(agentVersions)
+          ? agentVersions
+          : Array.isArray(agentVersions?.versions)
+            ? agentVersions.versions
+            : [];
+        if (rollbackAgentVersion !== null
+          && !records.some((record) => Number(record?.version_number) === rollbackAgentVersion)) {
+          return res.status(409).json({ success: false, error: "call_script_rollback_agent_version_unavailable" });
+        }
+      }
+      if (body.rollback_agent_version !== rollbackAgentVersion) {
+        return res.status(409).json({
+          success: false,
+          error: "call_script_rollback_agent_version_conflict",
+          expected_agent_version: rollbackAgentVersion,
+        });
+      }
+    }
+
+    const actor = req.adminIdentity || {};
+    const actorSource = ["named_admin_token", "shared_admin_token"].includes(actor.source)
+      ? actor.source
+      : "shared_admin_token";
+    const confirmedAt = new Date().toISOString();
+    const checks = Object.fromEntries(CALL_SCRIPT_RELEASE_CHECKS.map((key) => [
+      key,
+      {
+        confirmed: true,
+        confirmed_by: actor.actorId == null ? null : String(actor.actorId).slice(0, 128),
+        actor_source: actorSource,
+        confirmed_at: confirmedAt,
+      },
+    ]));
+    const evidence = {
+      tested_script_version: currentScriptVersion,
+      test_reference: body.test_reference,
+      tested_agent_version: expectedAgentVersion,
+      rollback_script_version: rollbackScriptVersion,
+      rollback_agent_version: rollbackAgentVersion,
+      initial_release_no_rollback: initialRelease,
+      checks,
+      source: "operator_attested",
+    };
+    await db.saveCallTemplateReleaseEvidence(scriptId, currentScriptVersion, evidence, {
+      actor_id: actor.actorId,
+      actor_source: actorSource,
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      evidence: {
+        ...evidence,
+        actor_id: actor.actorId == null ? null : String(actor.actorId).slice(0, 128),
+        actor_source: actorSource,
+        updated_at: confirmedAt,
+      },
+    });
+  } catch (error) {
+    console.error("Failed to save call-script release evidence:", {
+      code: error?.code || "call_script_release_evidence_write_failed",
+    });
+    return res.status(error?.status || 500).json({
+      success: false,
+      error: error?.code || "call_script_release_evidence_write_failed",
+    });
+  }
+});
+
+app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) => {
+  const scriptId = Number(req.params.id);
+  if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
+    return res.status(400).json({ success: false, error: "Invalid script id" });
+  }
+  const hours = req.query?.hours === undefined ? 24 * 30 : Number(req.query.hours);
+  if (!Number.isSafeInteger(hours) || hours < 1 || hours > 24 * 90) {
+    return res.status(400).json({ success: false, error: "hours must be between 1 and 2160" });
+  }
+  try {
+    const script = await db.getCallTemplateById(scriptId);
+    if (!script) return res.status(404).json({ success: false, error: "Script not found" });
+    const rows = await db.getCallTemplateOutcomeAnalytics(scriptId, { hours, limit: 100 });
+    const versions = new Map();
+    for (const row of rows) {
+      const version = Number(row.script_version);
+      if (!Number.isSafeInteger(version) || version < 1) continue;
+      const aggregate = versions.get(version) || {
+        script_version: version,
+        calls_total: 0,
+        completed: 0,
+        unsuccessful: 0,
+        other_status: 0,
+        calls_with_disposition: 0,
+        duration_weighted_seconds: 0,
+        duration_count: 0,
+        calls_missing_agent_version: 0,
+      };
+      const calls = Math.max(0, Number(row.calls_total) || 0);
+      const averageDuration = Number(row.average_duration_seconds);
+      const durationCount = Math.max(0, Number(row.duration_count) || 0);
+      aggregate.calls_total += calls;
+      aggregate.completed += Math.max(0, Number(row.completed) || 0);
+      aggregate.unsuccessful += Math.max(0, Number(row.unsuccessful) || 0);
+      aggregate.other_status += Math.max(0, Number(row.other_status) || 0);
+      aggregate.calls_with_disposition += Math.max(0, Number(row.calls_with_disposition) || 0);
+      if (Number.isFinite(averageDuration) && durationCount > 0) {
+        aggregate.duration_weighted_seconds += averageDuration * durationCount;
+        aggregate.duration_count += durationCount;
+      }
+      if (!row.speko_agent_id || !row.speko_agent_version) {
+        aggregate.calls_missing_agent_version += calls;
+      }
+      versions.set(version, aggregate);
+    }
+
+    const visibleVersions = [];
+    let suppressedVersionCount = 0;
+    for (const aggregate of versions.values()) {
+      if (aggregate.calls_total < 5) {
+        suppressedVersionCount += 1;
+        continue;
+      }
+      visibleVersions.push({
+        script_version: aggregate.script_version,
+        calls_total: aggregate.calls_total,
+        completed: aggregate.completed,
+        unsuccessful: aggregate.unsuccessful,
+        other_status: aggregate.other_status,
+        calls_with_disposition: aggregate.calls_with_disposition,
+        average_duration_seconds: aggregate.duration_count
+          ? Math.round(aggregate.duration_weighted_seconds / aggregate.duration_count)
+          : null,
+        calls_missing_agent_version: aggregate.calls_missing_agent_version,
+      });
+    }
+    visibleVersions.sort((left, right) => right.script_version - left.script_version);
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      window_hours: hours,
+      minimum_sample_size: 5,
+      suppressed_version_cohorts: suppressedVersionCount,
+      versions: visibleVersions,
+      note: "Aggregates only; small cohorts are suppressed. Historical calls without agent-version metadata are reported as missing, not inferred.",
+    });
+  } catch (error) {
+    console.error("Failed to load call-script analytics:", {
+      code: error?.code || "call_script_analytics_failed",
+    });
+    return res.status(500).json({ success: false, error: "Failed to load call-script analytics" });
+  }
+});
+
 app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
@@ -26440,6 +27508,14 @@ app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, r
         error: `Only draft scripts can be submitted for review (current state: ${lifecycleState})`,
       });
     }
+    const releaseEvidence = await getValidCallScriptReleaseEvidence(script);
+    if (!releaseEvidence) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_release_evidence_required",
+        current_script_version: Number(script.version) || 1,
+      });
+    }
     await db.setCallTemplateLifecycle(scriptId, {
       lifecycle_state: "review",
       submitted_for_review_at: new Date().toISOString(),
@@ -26455,9 +27531,9 @@ app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, r
       script: { ...updated, lifecycle: buildCallScriptLifecycleCard(updated) },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error?.status || 500).json({
       success: false,
-      error: "Failed to submit script for review",
+      error: error?.status ? error.code : "Failed to submit script for review",
     });
   }
 });
@@ -26555,6 +27631,14 @@ app.post("/api/call-scripts/:id/promote-live", requireAdminToken, async (req, re
         error: "Script must be approved before it can be promoted to live",
       });
     }
+    const releaseEvidence = await getValidCallScriptReleaseEvidence(script);
+    if (!releaseEvidence) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_release_evidence_required",
+        current_script_version: Number(script.version) || 1,
+      });
+    }
     const actor = req.headers?.["x-admin-user"] || null;
     await db.promoteCallTemplateLive(scriptId, actor);
     const updated = normalizeScriptTemplateRecord(
@@ -26565,9 +27649,9 @@ app.post("/api/call-scripts/:id/promote-live", requireAdminToken, async (req, re
       script: { ...updated, lifecycle: buildCallScriptLifecycleCard(updated) },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error?.status || 500).json({
       success: false,
-      error: "Failed to promote script to live",
+      error: error?.status ? error.code : "Failed to promote script to live",
     });
   }
 });
@@ -28548,6 +29632,8 @@ async function placeOutboundCall(
     script: script || null,
     script_id: normalizedScriptId || null,
     script_version: resolvedScriptVersion || null,
+    speko_agent_id: resolvedScriptTemplate?.speko_agent_id || null,
+    speko_agent_version: resolvedScriptTemplate?.speko_agent_version || null,
     emotion: emotion || null,
     urgency: urgency || null,
     technical_level: technical_level || null,

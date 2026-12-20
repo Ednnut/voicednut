@@ -497,6 +497,16 @@ class EnhancedDatabase {
                 UNIQUE(template_id, version),
                 FOREIGN KEY(template_id) REFERENCES call_templates(id) ON DELETE CASCADE
             )`,
+            `CREATE TABLE IF NOT EXISTS call_template_release_evidence (
+                template_id INTEGER NOT NULL,
+                template_version INTEGER NOT NULL,
+                evidence TEXT NOT NULL,
+                actor_id TEXT,
+                actor_source TEXT,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(template_id, template_version),
+                FOREIGN KEY(template_id) REFERENCES call_templates(id) ON DELETE CASCADE
+            )`,
 
             // Enhanced webhook notifications table with delivery metrics
             `CREATE TABLE IF NOT EXISTS webhook_notifications (
@@ -2144,6 +2154,71 @@ class EnhancedDatabase {
         });
     }
 
+    async getCallTemplateOutcomeAnalytics(templateId, options = {}) {
+        const hours = Number.isFinite(Number(options.hours))
+            ? Math.max(1, Math.min(24 * 90, Math.floor(Number(options.hours))))
+            : 24 * 30;
+        const limit = Number.isFinite(Number(options.limit))
+            ? Math.max(1, Math.min(100, Math.floor(Number(options.limit))))
+            : 50;
+
+        return new Promise((resolve, reject) => {
+            const sql = `
+                WITH created AS (
+                    SELECT
+                        cs.call_sid,
+                        MAX(CASE WHEN json_valid(cs.data)
+                            THEN CAST(json_extract(cs.data, '$.script_id') AS TEXT)
+                            ELSE NULL END) AS script_id,
+                        MAX(CASE WHEN json_valid(cs.data)
+                            THEN CAST(COALESCE(json_extract(cs.data, '$.script_version'), 1) AS INTEGER)
+                            ELSE NULL END) AS script_version,
+                        MAX(CASE WHEN json_valid(cs.data)
+                            THEN CAST(json_extract(cs.data, '$.speko_agent_id') AS TEXT)
+                            ELSE NULL END) AS speko_agent_id,
+                        MAX(CASE WHEN json_valid(cs.data)
+                            THEN CAST(json_extract(cs.data, '$.speko_agent_version') AS TEXT)
+                            ELSE NULL END) AS speko_agent_version,
+                        MIN(cs.timestamp) AS created_at
+                    FROM call_states cs
+                    WHERE cs.state = 'call_created'
+                      AND cs.timestamp >= datetime('now', '-' || ? || ' hours')
+                    GROUP BY cs.call_sid
+                )
+                SELECT
+                    created.script_id,
+                    created.script_version,
+                    created.speko_agent_id,
+                    created.speko_agent_version,
+                    COUNT(*) AS calls_total,
+                    SUM(CASE WHEN lower(COALESCE(c.status, '')) = 'completed' THEN 1 ELSE 0 END) AS completed,
+                    SUM(CASE WHEN lower(COALESCE(c.status, '')) IN ('failed', 'busy', 'no-answer', 'voicemail', 'canceled') THEN 1 ELSE 0 END) AS unsuccessful,
+                    SUM(CASE WHEN lower(COALESCE(c.status, '')) NOT IN ('completed', 'failed', 'busy', 'no-answer', 'voicemail', 'canceled') THEN 1 ELSE 0 END) AS other_status,
+                    SUM(CASE WHEN o.call_sid IS NOT NULL AND o.disposition IS NOT NULL THEN 1 ELSE 0 END) AS calls_with_disposition,
+                    AVG(CASE WHEN c.duration >= 0 THEN c.duration ELSE NULL END) AS average_duration_seconds,
+                    SUM(CASE WHEN c.duration >= 0 THEN 1 ELSE 0 END) AS duration_count
+                FROM created
+                LEFT JOIN calls c ON c.call_sid = created.call_sid
+                LEFT JOIN call_outcomes o ON o.call_sid = created.call_sid
+                WHERE created.script_id = ?
+                GROUP BY
+                    created.script_id,
+                    created.script_version,
+                    created.speko_agent_id,
+                    created.speko_agent_version
+                ORDER BY calls_total DESC, created.script_version DESC
+                LIMIT ?
+            `;
+            this.db.all(sql, [hours, String(templateId), limit], (err, rows) => {
+                if (err) {
+                    reject(err);
+                    return;
+                }
+                resolve(rows || []);
+            });
+        });
+    }
+
     async getCallerFlag(phone_number) {
         if (!phone_number) return null;
         return new Promise((resolve, reject) => {
@@ -2472,7 +2547,7 @@ class EnhancedDatabase {
         });
     }
 
-    async updateCallTemplate(id, payload) {
+    async updateCallTemplate(id, payload, expectedVersion = null) {
         const fields = [];
         const values = [];
         const mapping = {
@@ -2595,8 +2670,10 @@ class EnhancedDatabase {
         fields.push('version = COALESCE(version, 1) + 1');
         fields.push('updated_at = CURRENT_TIMESTAMP');
         values.push(id);
+        const versionGuard = Number.isSafeInteger(Number(expectedVersion)) && Number(expectedVersion) > 0;
+        if (versionGuard) values.push(Number(expectedVersion));
         return new Promise((resolve, reject) => {
-            const sql = `UPDATE call_templates SET ${fields.join(', ')} WHERE id = ?`;
+            const sql = `UPDATE call_templates SET ${fields.join(', ')} WHERE id = ?${versionGuard ? ' AND version = ?' : ''}`;
             this.db.run(sql, values, function(err) {
                 if (err) {
                     reject(err);
@@ -2616,6 +2693,39 @@ class EnhancedDatabase {
                     resolve(this.changes);
                 }
             });
+        });
+    }
+
+    async getCallTemplateReleaseEvidence(templateId, version) {
+        return new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT template_id, template_version, evidence, actor_id, actor_source, updated_at
+                 FROM call_template_release_evidence
+                 WHERE template_id = ? AND template_version = ?
+                 LIMIT 1`,
+                [templateId, version],
+                (err, row) => err ? reject(err) : resolve(row || null),
+            );
+        });
+    }
+
+    async saveCallTemplateReleaseEvidence(templateId, version, evidence, actor = {}) {
+        const serializedEvidence = JSON.stringify(evidence || {});
+        const actorId = actor.actor_id ? String(actor.actor_id).slice(0, 128) : null;
+        const actorSource = actor.actor_source ? String(actor.actor_source).slice(0, 40) : null;
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT INTO call_template_release_evidence (
+                    template_id, template_version, evidence, actor_id, actor_source, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 ON CONFLICT(template_id, template_version) DO UPDATE SET
+                    evidence = excluded.evidence,
+                    actor_id = excluded.actor_id,
+                    actor_source = excluded.actor_source,
+                    updated_at = CURRENT_TIMESTAMP`,
+                [templateId, version, serializedEvidence, actorId, actorSource],
+                (err) => err ? reject(err) : resolve(),
+            );
         });
     }
 

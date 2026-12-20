@@ -26,6 +26,7 @@ const {
   guardAgainstCommandInterrupt
 } = require('../utils/sessionState');
 const { emailTemplatesFlow } = require('./email');
+const { createAgentFlowsMenu } = require('./agentFlows');
 const {
   clearMenuMessages,
   upsertMenuMessage,
@@ -97,6 +98,13 @@ async function scriptsApiRequest(options) {
       apiError.reason = 'api_failure';
       apiError.endpoint = endpoint;
       throw apiError;
+    }
+    if (options.includeRequestId === true) {
+      const requestId = response.headers?.['x-request-id'] || response.headers?.['x-requestid'];
+      return {
+        ...response.data,
+        request_id: typeof requestId === 'string' ? requestId.replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 80) : null,
+      };
     }
     return response.data;
   } catch (error) {
@@ -1471,6 +1479,199 @@ async function fetchSpekoAgentCatalog() {
   return normalizeSpekoAgentCatalog(data);
 }
 
+async function fetchSpekoAgentDetails(agentId) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}`,
+  });
+  return data.agent;
+}
+
+async function fetchSpekoAgentVersions(agentId) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/versions`,
+  });
+  if (!Array.isArray(data?.versions)) {
+    throw new Error('Speko returned an invalid agent version list.');
+  }
+  return data.versions;
+}
+
+async function fetchSpekoAgentCalls(agentId, cursor, since) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/calls`,
+    params: {
+      limit: 10,
+      ...(cursor ? { cursor } : {}),
+      ...(since ? { since } : {}),
+    },
+  });
+  if (!Array.isArray(data?.calls) || (data.next_cursor !== null && typeof data.next_cursor !== 'string')) {
+    throw new Error('Speko returned an invalid agent call list.');
+  }
+  return { calls: data.calls, nextCursor: data.next_cursor };
+}
+
+async function fetchSpekoAgentWorkflowGraph(agentId) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/workflow`,
+  });
+  return data.workflow;
+}
+
+async function fetchSpekoAgentDraftSummary(agentId) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/draft/summary`,
+  });
+  return data.summary;
+}
+
+async function fetchSpekoAgentCatalogValidation(agentId, phoneCall = true) {
+  try {
+    const data = await scriptsApiRequest({
+      method: 'get',
+      url: `/admin/speko/agents/${encodeURIComponent(agentId)}/catalog-validation`,
+      params: phoneCall ? { phone_call: '1' } : undefined,
+    });
+    return data.validation;
+  } catch (error) {
+    if (error.response?.status === 409 && error.response.data?.validation) {
+      return error.response.data.validation;
+    }
+    throw error;
+  }
+}
+
+async function fetchSpekoAgentTools(agentId, available = true) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/tools`,
+    params: available ? { available: '1' } : undefined,
+  });
+  return data.tools;
+}
+
+async function fetchSpekoVoiceCatalog() {
+  const data = await scriptsApiRequest({ method: 'get', url: '/admin/speko/voices' });
+  return data.catalog;
+}
+
+async function fetchSpekoRouterModels(kind) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: '/admin/speko/models',
+    params: kind ? { kind } : undefined,
+  });
+  const models = Array.isArray(data?.models?.models)
+    ? data.models.models
+    : data?.models;
+  if (!Array.isArray(models)) {
+    throw new Error('Speko returned an invalid language-model catalog.');
+  }
+  return models;
+}
+
+async function fetchSpekoAgentEvaluationReports(agentId, versionNumber) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/evaluation-reports`,
+    params: versionNumber ? { version_number: versionNumber, limit: 10 } : { limit: 10 },
+  });
+  return data.reports;
+}
+
+async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: '/admin/speko/agent-lifecycle-audit',
+    params: {
+      limit: 100,
+      agent_id: agentId,
+      ...Object.fromEntries(
+        Object.entries(filters).filter(([, value]) => value !== null && value !== undefined && value !== ''),
+      ),
+    },
+  });
+  if (!Array.isArray(data?.events)) {
+    throw new Error('The Speko lifecycle audit returned an invalid event list.');
+  }
+  return data.events;
+}
+
+async function recordSpekoAgentEvaluationReport(agentId, payload) {
+  const data = await scriptsApiRequest({
+    method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/evaluation-reports`,
+    data: payload,
+    retry: { retries: 0 },
+  });
+  return data.report;
+}
+
+async function fetchSpekoAgentKnowledgeBases(agentId) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: '/admin/speko/knowledge-bases',
+    params: { agentId },
+  });
+  return data.knowledge_bases;
+}
+
+async function fetchSpekoKnowledgeBaseDetails(knowledgeBaseId) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`,
+  });
+  return { knowledgeBase: data.knowledge_base, documents: data.documents };
+}
+
+async function updateSpekoAgentDraft(
+  agentId,
+  payload,
+  auditReason = 'manual_draft_edit',
+  expectedDraftVersion,
+) {
+  const data = await scriptsApiRequest({
+    method: 'put',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/draft`,
+    data: {
+      ...payload,
+      audit_reason: auditReason,
+      ...(expectedDraftVersion !== undefined
+        ? { expected_draft_version: expectedDraftVersion }
+        : {}),
+    },
+    retry: { retries: 0 },
+  });
+  return data.draft;
+}
+
+async function deploySpekoAgentDraft(agentId, payload) {
+  const data = await scriptsApiRequest({
+    method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/deploy`,
+    data: payload,
+    includeRequestId: true,
+    retry: { retries: 0 },
+  });
+  return { ...data.deployment, request_id: data.request_id };
+}
+
+async function rollbackSpekoAgent(agentId, payload) {
+  const data = await scriptsApiRequest({
+    method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/rollback`,
+    data: payload,
+    includeRequestId: true,
+    retry: { retries: 0 },
+  });
+  return { ...data.rollback, request_id: data.request_id };
+}
+
 async function createSpekoAgentFromScript(payload) {
   const data = await scriptsApiRequest({
     method: 'post',
@@ -1481,8 +1682,13 @@ async function createSpekoAgentFromScript(payload) {
   return data.agent;
 }
 
-async function updateCallScript(id, payload) {
-  const data = await scriptsApiRequest({ method: 'put', url: `/api/call-scripts/${id}`, data: payload });
+async function updateCallScript(id, payload, requestOptions = {}) {
+  const data = await scriptsApiRequest({
+    ...requestOptions,
+    method: 'put',
+    url: `/api/call-scripts/${id}`,
+    data: payload,
+  });
   return data.script;
 }
 
@@ -1520,6 +1726,33 @@ async function promoteCallScriptLive(id) {
     data: {},
   });
   return data.script;
+}
+
+async function fetchCallScriptReleaseEvidence(id) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/api/call-scripts/${id}/release-evidence`,
+  });
+  return data;
+}
+
+async function saveCallScriptReleaseEvidence(id, payload) {
+  const data = await scriptsApiRequest({
+    method: 'put',
+    url: `/api/call-scripts/${id}/release-evidence`,
+    data: payload,
+    retry: { retries: 0 },
+  });
+  return data.evidence;
+}
+
+async function fetchCallScriptAnalytics(id, hours = 24 * 30) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/api/call-scripts/${id}/analytics`,
+    params: { hours },
+  });
+  return data;
 }
 
 async function listCallScriptApiVersions(id) {
@@ -2084,7 +2317,8 @@ async function createCallScriptFlow(conversation, ctx, ensureActive) {
           default_profile: scriptPayload.default_profile,
           expected_length: scriptPayload.expected_length,
           allow_terminator: scriptPayload.allow_terminator,
-          terminator_char: scriptPayload.terminator_char
+          terminator_char: scriptPayload.terminator_char,
+          expected_version: Number(script.version) || 1,
         }));
       } catch (updateError) {
         console.warn('Capture settings update failed:', updateError.message);
@@ -2277,9 +2511,39 @@ async function editCallScriptFlow(conversation, ctx, script, ensureActive) {
     return;
   }
 
+  const changedFields = Object.entries(updates)
+    .filter(([field, value]) => stableStringify(script[field] ?? null) !== stableStringify(value ?? null))
+    .map(([field]) => field);
+  if (!changedFields.length) {
+    await ctx.reply('ℹ️ No effective changes detected.');
+    return;
+  }
+  const lifecycleState = getCallScriptLifecycleState(script);
+  const impactLines = [
+    `Script version: v${Number(script.version) || 1} → v${(Number(script.version) || 1) + 1}`,
+    `Changed fields: ${changedFields.join(', ')}`,
+    `Lifecycle: ${lifecycleState === 'draft' ? 'remains Draft' : `${lifecycleState} resets to Draft`}`,
+    'Release evidence for the current version will not apply to the new version.',
+  ];
+  if (Object.prototype.hasOwnProperty.call(updates, 'speko_agent_id')
+    || Object.prototype.hasOwnProperty.call(updates, 'speko_agent_version')) {
+    impactLines.push('The script-to-agent binding changes; this will not deploy or mutate the Speko agent.');
+  }
+  const proceedWithChanges = await confirm(
+    conversation,
+    ctx,
+    `Review change impact before saving:\n${impactLines.map((line) => `• ${line}`).join('\n')}\n\nContinue?`,
+    safeEnsureActive,
+  );
+  if (!proceedWithChanges) {
+    await ctx.reply('❌ Update cancelled.');
+    return;
+  }
+
   try {
     const apiUpdates = stripUndefined({ ...updates });
     delete apiUpdates.capture_group;
+    apiUpdates.expected_version = Number(script.version) || 1;
     if (!apiUpdates.flow_type) {
       delete apiUpdates.flow_type;
     }
@@ -2367,6 +2631,219 @@ async function deleteCallScriptFlow(conversation, ctx, script, ensureActive) {
   }
 }
 
+async function collectCallScriptReleaseEvidence(conversation, ctx, script, ensureActive) {
+  const safeEnsureActive = typeof ensureActive === 'function'
+    ? ensureActive
+    : () => ensureOperationActive(ctx, getCurrentOpId(ctx));
+  const release = await fetchCallScriptReleaseEvidence(script.id);
+  safeEnsureActive();
+  const version = Number(release.current_script_version);
+  if (!Number.isSafeInteger(version) || version !== Number(script.version)) {
+    throw new Error('Script version changed. Refresh the script before preparing release evidence.');
+  }
+
+  const testReference = await promptText(
+    conversation,
+    ctx,
+    'Enter the completed test or simulation reference for this exact script version. This reference is operator-attested, not independently verified.',
+    {
+      allowEmpty: false,
+      allowSkip: false,
+      parse: (value) => value.trim(),
+      ensureActive: safeEnsureActive,
+    },
+  );
+  if (testReference === null || testReference === undefined) return false;
+  if (!/^[A-Za-z0-9._:/-]{1,160}$/.test(testReference)) {
+    await ctx.reply('❌ Use 1–160 letters, numbers, dots, underscores, colons, slashes, or hyphens for the test reference.');
+    return false;
+  }
+
+  const checks = [
+    ['draft_diff_reviewed', 'I reviewed the current script diff.'],
+    ['simulation_reviewed', 'I reviewed the test/simulation result for this version.'],
+    ['failure_paths_reviewed', 'I checked the expected failure and escalation paths.'],
+  ];
+  for (const [, prompt] of checks) {
+    const confirmed = await confirm(conversation, ctx, prompt, safeEnsureActive);
+    if (!confirmed) {
+      await ctx.reply('Release evidence was not saved; every checklist item must be confirmed.');
+      return false;
+    }
+  }
+
+  const initialRelease = version === 1;
+  let rollbackScriptVersion = null;
+  let rollbackAgentVersion = null;
+  if (initialRelease) {
+    const acknowledged = await confirm(
+      conversation,
+      ctx,
+      'This is the initial script version. Confirm there is no prior script version available for rollback.',
+      safeEnsureActive,
+    );
+    if (!acknowledged) return false;
+  } else {
+    const options = Array.isArray(release.rollback_versions) ? release.rollback_versions : [];
+    if (!options.length) {
+      await ctx.reply('❌ No valid prior version is available. Create/repair a version snapshot before review.');
+      return false;
+    }
+    const selection = await askOptionWithButtons(
+      conversation,
+      ctx,
+      'Choose a prior script version as the rollback target.',
+      [
+        ...options.slice(0, 12).map((entry) => ({
+          id: String(entry.version),
+          label: `Rollback to v${entry.version}${entry.speko_agent_version ? ` · agent v${entry.speko_agent_version}` : ''}`,
+        })),
+        { id: 'back', label: '⬅️ Cancel' },
+      ],
+      { prefix: 'call-script-release-rollback', columns: 2, ensureActive: safeEnsureActive },
+    );
+    if (!selection || selection.id === 'back') return false;
+    rollbackScriptVersion = Number(selection.id);
+    const rollback = options.find((entry) => Number(entry.version) === rollbackScriptVersion);
+    if (!rollback) {
+      await ctx.reply('❌ Invalid rollback target.');
+      return false;
+    }
+    rollbackAgentVersion = rollback.speko_agent_version ?? null;
+  }
+
+  const rollbackConfirmed = await confirm(
+    conversation,
+    ctx,
+    initialRelease
+      ? 'Confirm the rollback plan is understood for this initial release.'
+      : `Confirm script v${rollbackScriptVersion} is an acceptable rollback target.`,
+    safeEnsureActive,
+  );
+  if (!rollbackConfirmed) return false;
+
+  await saveCallScriptReleaseEvidence(script.id, {
+    expected_script_version: version,
+    test_reference: testReference,
+    tested_agent_version: release.expected_agent_version ?? null,
+    rollback_script_version: rollbackScriptVersion,
+    rollback_agent_version: rollbackAgentVersion,
+    initial_release_no_rollback: initialRelease,
+    checks: Object.fromEntries([...checks, ['rollback_ready', '']].map(([key]) => [key, true])),
+  });
+  safeEnsureActive();
+  await ctx.reply(`✅ Version-bound release evidence saved for script v${version}.`);
+  return true;
+}
+
+async function showCallScriptCompatibility(conversation, ctx, script, ensureActive) {
+  const safeEnsureActive = typeof ensureActive === 'function'
+    ? ensureActive
+    : () => ensureOperationActive(ctx, getCurrentOpId(ctx));
+  const agentId = String(script.speko_agent_id || '').trim();
+  if (!agentId) {
+    await ctx.reply('ℹ️ No Speko agent is linked. Link an agent to run the phone-call compatibility checks.');
+    return;
+  }
+  try {
+    const results = await Promise.allSettled([
+      fetchSpekoAgentDetails(agentId),
+      fetchSpekoAgentVersions(agentId),
+      fetchSpekoAgentCatalogValidation(agentId, true),
+    ]);
+    safeEnsureActive();
+    const labels = ['Agent profile', 'Agent versions', 'Phone-call catalog validation'];
+    const lines = [`🔎 Compatibility for script v${Number(script.version) || 1} · agent ${agentId}`];
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        lines.push(`${labels[index]}: unavailable (${formatScriptsApiError(result.reason, 'check failed')})`);
+      }
+    });
+
+    const [profile, versions, validation] = results.map((result) => (
+      result.status === 'fulfilled' ? result.value : null
+    ));
+    const liveVersion = Number(profile?.version_number ?? profile?.versionNumber);
+    const pinnedVersion = Number(script.speko_agent_version);
+    const pinned = Number.isSafeInteger(pinnedVersion) && pinnedVersion > 0;
+    const boundVersion = pinned ? pinnedVersion : liveVersion;
+    if (profile) {
+      lines.push(`Agent: ${profile.name || agentId}${Number.isSafeInteger(liveVersion) ? ` · live v${liveVersion}` : ''}`);
+    } else if (results[0].status === 'fulfilled') {
+      lines.push('Agent profile: invalid response');
+    }
+    if (Array.isArray(versions)) {
+      const versionRecord = pinned
+        ? versions.find((entry) => Number(entry?.version_number) === pinnedVersion)
+        : versions.find((entry) => String(entry?.status || '').toLowerCase() === 'live');
+      lines.push(pinned
+        ? `Pinned agent version: v${pinnedVersion} ${versionRecord ? '(available)' : '(missing)'}`
+        : `Agent binding: follows live version${versionRecord ? ` v${versionRecord.version_number}` : ' (unavailable)'}`);
+    } else if (results[1].status === 'fulfilled') {
+      lines.push('Agent versions: invalid response');
+    }
+    const comparisonVersions = [...new Set([boundVersion, liveVersion]
+      .filter((version) => Number.isSafeInteger(version) && version > 0))];
+    if (comparisonVersions.length) {
+      const reportResults = await Promise.allSettled(comparisonVersions.map((version) => (
+        fetchSpekoAgentEvaluationReports(agentId, version)
+      )));
+      safeEnsureActive();
+      lines.push(`Script agent binding: ${pinned ? `pinned to v${pinnedVersion}` : 'follows the current live version'}${Number.isSafeInteger(liveVersion) ? ` · current live v${liveVersion}` : ''}`);
+      for (const [index, reportResult] of reportResults.entries()) {
+        const version = comparisonVersions[index];
+        if (reportResult.status === 'rejected') {
+          lines.push(`Evaluation v${version}: unavailable (${formatScriptsApiError(reportResult.reason, 'check failed')})`);
+          continue;
+        }
+        const reports = Array.isArray(reportResult.value) ? reportResult.value : [];
+        const latest = reports
+          .filter((report) => Number(report?.version_number) === version)
+          .sort((left, right) => String(right?.reported_at || '').localeCompare(String(left?.reported_at || '')))[0];
+        lines.push(latest
+          ? `Evaluation v${version}: ${String(latest.outcome || 'unknown')} · ${latest.target || 'target unknown'} · ${latest.verified_by_speko === true ? 'Speko-verified' : 'operator-reported'}${latest.report_id ? ` · ${String(latest.report_id).slice(0, 64)}` : ''}`
+          : `Evaluation v${version}: no exact-version report recorded`);
+      }
+    } else {
+      lines.push('Version comparison: unavailable because neither the script binding nor the live profile supplied a valid version number.');
+    }
+    if (validation && typeof validation === 'object') {
+      const checks = Array.isArray(validation.checks)
+        ? validation.checks.map((check) => `${check.layer}: ${check.status}`).join(', ')
+        : '';
+      lines.push(`Current live-agent phone-call compatibility: ${validation.status || 'unknown'}${checks ? ` · ${checks}` : ''}`);
+      if (validation.reason) lines.push(`Reason: ${String(validation.reason).slice(0, 240)}`);
+    } else if (results[2].status === 'fulfilled') {
+      lines.push('Phone-call catalog validation: invalid response');
+    }
+    lines.push('This checks the current live agent/catalog, not historical pinned configuration; it does not deploy or place a call.');
+    await ctx.reply(lines.join('\n'));
+  } catch (error) {
+    await ctx.reply(formatScriptsApiError(error, 'Compatibility check failed'));
+  }
+}
+
+async function showCallScriptAnalytics(ctx, script) {
+  try {
+    const analytics = await fetchCallScriptAnalytics(script.id);
+    if (!Array.isArray(analytics?.versions)) {
+      throw new Error('Analytics response was invalid.');
+    }
+    if (!analytics.versions.length) {
+      await ctx.reply(`ℹ️ No version cohorts meet the minimum sample of ${analytics.minimum_sample_size || 5} calls.`);
+      return;
+    }
+    const lines = analytics.versions.map((row) => (
+      `• v${row.script_version}: ${row.calls_total} calls · ${row.completed} completed · ${row.unsuccessful} unsuccessful · avg ${row.average_duration_seconds ?? 'n/a'}s · agent version missing ${row.calls_missing_agent_version}`
+    ));
+    await ctx.reply(
+      `📊 Privacy-safe call insights (${analytics.window_hours}h)\n${lines.join('\n')}\n${analytics.note || ''}`,
+    );
+  } catch (error) {
+    await ctx.reply(formatScriptsApiError(error, 'Failed to load call insights'));
+  }
+}
+
 async function showCallScriptVersions(conversation, ctx, script, ensureActive) {
   const safeEnsureActive = typeof ensureActive === 'function'
     ? ensureActive
@@ -2378,11 +2855,13 @@ async function showCallScriptVersions(conversation, ctx, script, ensureActive) {
       await ctx.reply('ℹ️ No governance versions found yet.');
       return;
     }
+    const currentVersion = Number(script.version);
     const lines = versions.map((v) => {
       const reason = v.reason ? ` • ${v.reason}` : '';
-      return `v${v.version} • ${new Date(v.created_at).toLocaleString()}${reason}`;
+      const current = Number(v.version) === currentVersion ? ' • current' : '';
+      return `v${v.version}${current} • ${new Date(v.created_at).toLocaleString()}${reason}`;
     });
-    await ctx.reply(`🗂️ API versions\n${lines.join('\n')}`);
+    await ctx.reply(`🗂️ API versions (restore creates a new Draft version)\n${lines.join('\n')}`);
   } catch (error) {
     console.error('Version list failed:', error);
     await ctx.reply(formatScriptsApiError(error, 'Failed to list versions'));
@@ -2418,10 +2897,20 @@ async function rollbackCallScriptVersionFlow(conversation, ctx, script, ensureAc
       await ctx.reply('❌ Invalid version selected.');
       return script;
     }
+    const currentVersion = Number(script.version);
+    const diff = Number.isSafeInteger(currentVersion) && currentVersion > versionNumber
+      ? await diffCallScriptApiVersions(script.id, currentVersion, versionNumber)
+      : null;
+    const changedFields = Array.isArray(diff?.changes)
+      ? diff.changes.map((entry) => entry.field).slice(0, 12)
+      : [];
+    const preview = changedFields.length
+      ? `\nFields to restore: ${changedFields.join(', ')}${diff.changes.length > 12 ? ', …' : ''}`
+      : '';
     const ok = await confirm(
       conversation,
       ctx,
-      `Rollback *${escapeMarkdown(script.name)}* to v${versionNumber}?`,
+      `Restore *${escapeMarkdown(script.name)}* from v${currentVersion || 'current'} to v${versionNumber}?${preview}\nThis creates a new script version as Draft; existing history is retained.`,
       safeEnsureActive
     );
     if (!ok) {
@@ -2582,6 +3071,8 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
       const actions = [
         { id: 'preview', label: '📞 Preview' },
         { id: 'simulate', label: '🧪 Simulate' },
+        { id: 'compatibility', label: '🔎 Compatibility' },
+        { id: 'analytics', label: '📊 Insights' },
         { id: 'edit', label: '✏️ Edit' },
         { id: 'clone', label: '🧬 Clone' },
         { id: 'versions', label: '🗂️ Versions' },
@@ -2624,6 +3115,12 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
         case 'simulate':
           await simulateCallScriptFlow(conversation, ctx, script, safeEnsureActive);
           break;
+        case 'compatibility':
+          await showCallScriptCompatibility(conversation, ctx, script, safeEnsureActive);
+          break;
+        case 'analytics':
+          await showCallScriptAnalytics(ctx, script);
+          break;
         case 'edit':
           await editCallScriptFlow(conversation, ctx, script, safeEnsureActive);
           try {
@@ -2648,6 +3145,13 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
           break;
         case 'submit_review':
           try {
+            const evidenceSaved = await collectCallScriptReleaseEvidence(
+              conversation,
+              ctx,
+              script,
+              safeEnsureActive,
+            );
+            if (!evidenceSaved) break;
             script = await submitCallScriptForReview(script.id);
             await ctx.reply('✅ Script submitted for review.');
           } catch (error) {
@@ -3896,6 +4400,38 @@ async function smsScriptsMenu(conversation, ctx) {
   }
 }
 
+const agentFlowsMenu = createAgentFlowsMenu({
+  fetchAgentCatalog: fetchSpekoAgentCatalog,
+  fetchAgentDetails: fetchSpekoAgentDetails,
+  fetchAgentVersions: fetchSpekoAgentVersions,
+  fetchAgentCalls: fetchSpekoAgentCalls,
+  fetchDraftSummary: fetchSpekoAgentDraftSummary,
+  fetchVoiceCatalog: fetchSpekoVoiceCatalog,
+  fetchModelCatalog: fetchSpekoRouterModels,
+  fetchCatalogValidation: fetchSpekoAgentCatalogValidation,
+  fetchAgentTools: (agentId) => fetchSpekoAgentTools(agentId, false),
+  fetchAvailableAgentTools: (agentId) => fetchSpekoAgentTools(agentId, true),
+  fetchEvaluationReports: fetchSpekoAgentEvaluationReports,
+  fetchLifecycleEvents: fetchSpekoAgentLifecycleEvents,
+  recordEvaluationReport: recordSpekoAgentEvaluationReport,
+  fetchAgentWorkflowGraph: fetchSpekoAgentWorkflowGraph,
+  fetchKnowledgeBases: fetchSpekoAgentKnowledgeBases,
+  fetchKnowledgeBaseDetails: fetchSpekoKnowledgeBaseDetails,
+  fetchCallScripts,
+  updateCallScript,
+  updateAgentDraft: updateSpekoAgentDraft,
+  deployAgentDraft: deploySpekoAgentDraft,
+  rollbackAgent: rollbackSpekoAgent,
+  askOptionWithButtons,
+  askScriptSelectionWithPagination,
+  confirm,
+  promptText,
+  previewCallScript: simulateCallScriptFlow,
+  formatApiError: formatScriptsApiError,
+  escapeMarkdown,
+  getCallScriptLifecycleState,
+});
+
 async function scriptsFlow(conversation, ctx) {
   const opId = startOperation(ctx, 'scripts');
   const ensureActive = () => ensureOperationActive(ctx, opId);
@@ -3929,6 +4465,7 @@ async function scriptsFlow(conversation, ctx) {
           { id: 'call', label: '☎️ Call scripts' },
           { id: 'sms', label: '💬 SMS scripts' },
           { id: 'email', label: '📧 Email templates' },
+          { id: 'agents', label: '🤖 Agent flows' },
           { id: 'exit', label: '⬅️ Main Menu' }
         ],
         { prefix: 'script-channel', columns: 1, ensureActive }
@@ -3948,6 +4485,9 @@ async function scriptsFlow(conversation, ctx) {
           break;
         case 'email':
           await emailTemplatesFlow(conversation, ctx, { ensureActive });
+          break;
+        case 'agents':
+          await agentFlowsMenu(conversation, ctx, ensureActive);
           break;
         case 'exit':
           active = false;

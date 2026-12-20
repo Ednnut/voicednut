@@ -35,6 +35,7 @@ tests/
 !bot/tests/
 bot/tests/*
 !bot/tests/callCommand.test.js
+!bot/tests/agentFlows.test.js
 
 # Local overrides/secrets
 *.local

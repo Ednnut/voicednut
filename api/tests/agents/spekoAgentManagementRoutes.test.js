@@ -13,6 +13,7 @@ describe("Speko agent management routes", () => {
     agentVersion: config.speko.agentVersion,
     agentToolsEnabled: config.speko.agentToolsEnabled,
     agentToolWebhookSecret: config.speko.agentToolWebhookSecret,
+    agentReleaseGateRequired: config.speko.agentReleaseGateRequired,
   };
   const priorOperators = config.telegram.operatorUserIds;
   const priorPublicHttpBaseUrl = config.server.publicHttpBaseUrl;
@@ -51,6 +52,7 @@ describe("Speko agent management routes", () => {
     config.speko.agentVersion = priorSpekoConfig.agentVersion;
     config.speko.agentToolsEnabled = priorSpekoConfig.agentToolsEnabled;
     config.speko.agentToolWebhookSecret = priorSpekoConfig.agentToolWebhookSecret;
+    config.speko.agentReleaseGateRequired = priorSpekoConfig.agentReleaseGateRequired;
     config.telegram.operatorUserIds = priorOperators;
     config.server.publicHttpBaseUrl = priorPublicHttpBaseUrl;
     config.server.publicWsBaseUrl = priorPublicWsBaseUrl;
@@ -274,6 +276,109 @@ describe("Speko agent management routes", () => {
     assert.equal(response.status, 200);
     assert.deepEqual(response.body.agents, [{ id: "agent_1", name: "Agent One" }]);
     assert.equal(response.body.default_agent_id, "agent_1");
+  });
+
+  it("returns bounded metadata-only call history for the selected agent", async () => {
+    let requestArgs;
+    adapter.listAgentCalls = async (agentId, params) => {
+      requestArgs = { agentId, params };
+      return {
+        calls: [{
+          id: "session_123",
+          call_id: "internal_call_123",
+          agent_id: agentId,
+          status: "ended",
+          kind: "cascade",
+          language: "en-US",
+          created_at: "2026-12-15T12:00:00.000Z",
+          ended_at: "2026-12-15T12:01:00.000Z",
+          duration_seconds: 60,
+          recording_status: "ready",
+          phone_number: "+12015550123",
+          transcript: { entries: [{ text: "private call content" }] },
+        }],
+        next_cursor: "2026-12-15T12:00:00.000Z",
+      };
+    };
+
+    const denied = await request(app).get("/admin/speko/agents/agent_1/calls");
+    assert.equal(denied.status, 403);
+
+    const response = await request(app)
+      .get("/admin/speko/agents/agent_1/calls?limit=8&cursor=2026-12-15T12%3A00%3A00.000Z&since=2026-12-01T00%3A00%3A00.000Z")
+      .set("x-admin-token", adminToken);
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.deepEqual(requestArgs, {
+      agentId: "agent_1",
+      params: {
+        limit: 8,
+        cursor: "2026-12-15T12:00:00.000Z",
+        since: "2026-12-01T00:00:00.000Z",
+      },
+    });
+    assert.deepEqual(response.body.calls, [{
+      id: "session_123",
+      status: "ended",
+      kind: "cascade",
+      language: "en-US",
+      created_at: "2026-12-15T12:00:00.000Z",
+      ended_at: "2026-12-15T12:01:00.000Z",
+      duration_seconds: 60,
+      recording_status: "ready",
+    }]);
+    assert.doesNotMatch(JSON.stringify(response.body), /internal_call_123|12015550123|private call content/);
+  });
+
+  it("rejects invalid agent-call pagination before contacting Speko", async () => {
+    let requested = false;
+    adapter.listAgentCalls = async () => {
+      requested = true;
+      return { calls: [], next_cursor: null };
+    };
+
+    const response = await request(app)
+      .get("/admin/speko/agents/agent_1/calls?limit=101")
+      .set("x-admin-token", adminToken);
+
+    assert.equal(response.status, 400);
+    assert.equal(requested, false);
+  });
+
+  it("rejects provider call pages that exceed the requested bound", async () => {
+    adapter.listAgentCalls = async () => ({
+      calls: [
+        {
+          id: "session_1",
+          status: "ended",
+          kind: "cascade",
+          language: "en-US",
+          created_at: "2026-12-15T12:00:00.000Z",
+          ended_at: null,
+          duration_seconds: null,
+          recording_status: null,
+        },
+        {
+          id: "session_2",
+          status: "ended",
+          kind: "cascade",
+          language: "en-US",
+          created_at: "2026-12-15T12:00:00.000Z",
+          ended_at: null,
+          duration_seconds: null,
+          recording_status: null,
+        },
+      ],
+      next_cursor: null,
+    });
+
+    const response = await request(app)
+      .get("/admin/speko/agents/agent_1/calls?limit=1")
+      .set("x-admin-token", adminToken);
+
+    assert.equal(response.status, 502);
+    assert.equal(response.body.error, "speko_agent_calls_invalid_response");
   });
 
   it("does not query the provider for tool evidence outside the explicit staging gate", async () => {
@@ -828,53 +933,344 @@ describe("Speko agent management routes", () => {
 
   it("authenticates and delegates Speko draft and version operations", async () => {
     const calls = [];
-    adapter.updateAgentDraft = async (agentId, body) => {
-      calls.push(["update", agentId, body]);
-      return { has_draft: true, draft_version_number: 5, changed_fields: Object.keys(body) };
+    __testables.setDbForTests({ logServiceHealth: async () => {} });
+    try {
+      adapter.updateAgentDraft = async (agentId, body) => {
+        calls.push(["update", agentId, body]);
+        return { has_draft: true, draft_version_number: 5, changed_fields: Object.keys(body) };
+      };
+      adapter.discardAgentDraft = async (agentId) => {
+        calls.push(["discard", agentId]);
+        return { has_draft: false };
+      };
+      adapter.listAgentVersions = async (agentId) => {
+        calls.push(["versions", agentId]);
+        return [{ version_number: 3 }];
+      };
+
+      const deniedUpdate = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .send({ systemPrompt: "Draft only" });
+      const deniedDiscard = await request(app)
+        .delete("/admin/speko/agents/agent_1/draft");
+      const deniedVersions = await request(app)
+        .get("/admin/speko/agents/agent_1/versions");
+      assert.equal(deniedUpdate.status, 403);
+      assert.equal(deniedDiscard.status, 403);
+      assert.equal(deniedVersions.status, 403);
+      assert.deepEqual(calls, []);
+
+      const updated = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken)
+        .send({ systemPrompt: "Draft only" });
+      const discarded = await request(app)
+        .delete("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken);
+      const versions = await request(app)
+        .get("/admin/speko/agents/agent_1/versions")
+        .set("x-admin-token", adminToken);
+
+      assert.equal(updated.status, 200);
+      assert.equal(updated.headers["cache-control"], "no-store");
+      assert.equal(discarded.status, 200);
+      assert.equal(discarded.headers["cache-control"], "no-store");
+      assert.equal(versions.status, 200);
+      assert.equal(versions.headers["cache-control"], "no-store");
+      assert.deepEqual(calls, [
+        ["update", "agent_1", { systemPrompt: "Draft only" }],
+        ["discard", "agent_1"],
+        ["versions", "agent_1"],
+      ]);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("rejects a stale expected draft version before any provider update or audit write", async () => {
+    let providerWrites = 0;
+    let auditWrites = 0;
+    adapter.getAgentDraft = async () => ({
+      has_draft: true,
+      stale: false,
+      draft_version_number: 6,
+    });
+    adapter.updateAgentDraft = async () => {
+      providerWrites += 1;
+      return { has_draft: true, draft_version_number: 7 };
     };
-    adapter.discardAgentDraft = async (agentId) => {
-      calls.push(["discard", agentId]);
-      return { has_draft: false };
+    __testables.setDbForTests({
+      logServiceHealth: async (serviceName) => {
+        if (serviceName === "speko_agent_lifecycle") auditWrites += 1;
+      },
+    });
+    try {
+      const response = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken)
+        .send({
+          name: "Updated",
+          expected_draft_version: 5,
+          audit_reason: "manual_draft_edit",
+        });
+
+      assert.equal(response.status, 409);
+      assert.equal(response.body.error, "speko_agent_draft_version_conflict");
+      assert.equal(response.body.expected_draft_version, 5);
+      assert.equal(response.body.current_draft_version, 6);
+      assert.equal(providerWrites, 0);
+      assert.equal(auditWrites, 0);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("serializes concurrent draft updates for an agent within this API process", async () => {
+    let providerWrites = 0;
+    let enterUpdate;
+    let releaseUpdate;
+    const updateEntered = new Promise((resolve) => {
+      enterUpdate = resolve;
+    });
+    const updateGate = new Promise((resolve) => {
+      releaseUpdate = resolve;
+    });
+    adapter.getAgentDraft = async () => ({
+      has_draft: true,
+      stale: false,
+      draft_version_number: 4,
+    });
+    adapter.updateAgentDraft = async () => {
+      providerWrites += 1;
+      enterUpdate();
+      await updateGate;
+      return { has_draft: true, draft_version_number: 5 };
     };
-    adapter.listAgentVersions = async (agentId) => {
-      calls.push(["versions", agentId]);
-      return [{ version_number: 3 }];
+    __testables.setDbForTests({ logServiceHealth: async () => {} });
+    try {
+      const firstPromise = request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken)
+        .send({ name: "First", expected_draft_version: 4 })
+        .then((response) => response);
+      await updateEntered;
+      const second = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken)
+        .send({ name: "Second", expected_draft_version: 4 });
+      releaseUpdate();
+      const first = await firstPromise;
+
+      assert.equal(first.status, 200);
+      assert.equal(second.status, 409);
+      assert.equal(second.body.error, "speko_agent_draft_update_in_progress");
+      assert.equal(providerWrites, 1);
+    } finally {
+      releaseUpdate();
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("audits draft edits by authenticated actor without storing configuration values", async () => {
+    const previousUserTokens = config.admin.userTokens;
+    config.admin.userTokens = {
+      "agent-editor": "named-agent-editor-token-with-at-least-32-chars",
+    };
+    const rows = [];
+    let updatePayload;
+    __testables.setDbForTests({
+      logServiceHealth: async (serviceName, status, details) => {
+        rows.unshift({
+          service_name: serviceName,
+          status,
+          details: JSON.stringify(details),
+          timestamp: "2026-12-16T00:00:00.000Z",
+        });
+      },
+      db: {
+        all: (_sql, params, callback) => callback(null, rows
+          .filter((row) => row.service_name === params[0])
+          .filter((row) => JSON.parse(row.details).agent_id === params[1])
+          .slice(0, params[2])),
+      },
+    });
+    adapter.updateAgentDraft = async (_agentId, payload) => {
+      updatePayload = payload;
+      return { has_draft: true, draft_version_number: 6, changed_fields: ["systemPrompt"] };
     };
 
-    const deniedUpdate = await request(app)
-      .put("/admin/speko/agents/agent_1/draft")
-      .send({ systemPrompt: "Draft only" });
-    const deniedDiscard = await request(app)
-      .delete("/admin/speko/agents/agent_1/draft");
-    const deniedVersions = await request(app)
-      .get("/admin/speko/agents/agent_1/versions");
-    assert.equal(deniedUpdate.status, 403);
-    assert.equal(deniedDiscard.status, 403);
-    assert.equal(deniedVersions.status, 403);
-    assert.deepEqual(calls, []);
+    try {
+      const response = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", "named-agent-editor-token-with-at-least-32-chars")
+        .send({
+          systemPrompt: "private prompt content must not enter audit logs",
+          audit_reason: "manual_draft_edit",
+          expected_draft_version: 4,
+        });
 
-    const updated = await request(app)
+        it("filters lifecycle audit records in SQL and returns only redacted metadata", async () => {
+          let query;
+          let params;
+          __testables.setDbForTests({
+            db: {
+              all: (sql, queryParams, callback) => {
+                query = sql;
+                params = queryParams;
+                callback(null, [{
+                  status: "failed",
+                  timestamp: "2026-12-15 12:00:00",
+                  details: JSON.stringify({
+                    operation: "draft_update",
+                    agent_id: "agent_1",
+                    actor_id: "named-admin",
+                    actor_source: "named_admin_token",
+                    reason_code: "template_import",
+                    changed_fields: ["voice"],
+                    request_id: "request-1",
+                    configuration_value: "private prompt content",
+                  }),
+                }]);
+              },
+            },
+          });
+          try {
+            const response = await request(app)
+              .get("/admin/speko/agent-lifecycle-audit?limit=10&agent_id=agent_1&status=failed&operation=draft_update&reason_code=template_import&actor_id=named-admin&from=2026-12-01T00%3A00%3A00.000Z&to=2026-12-31T23%3A59%3A59.000Z")
+              .set("x-admin-token", adminToken);
+
+            assert.equal(response.status, 200);
+            assert.equal(response.headers["cache-control"], "no-store");
+            assert.match(query, /json_extract\(details, '\$\.operation'\)/);
+            assert.match(query, /json_extract\(details, '\$\.reason_code'\)/);
+            assert.match(query, /json_extract\(details, '\$\.actor_id'\)/);
+            assert.match(query, /datetime\(timestamp\) >= datetime\(\?\)/);
+            assert.deepEqual(params, [
+              "speko_agent_lifecycle",
+              "agent_1",
+              "failed",
+              "draft_update",
+              "template_import",
+              "named-admin",
+              "2026-12-01T00:00:00.000Z",
+              "2026-12-31T23:59:59.000Z",
+              10,
+            ]);
+            assert.deepEqual(response.body.events[0].details, {
+              operation: "draft_update",
+              agent_id: "agent_1",
+              actor_id: "named-admin",
+              actor_source: "named_admin_token",
+              request_id: "request-1",
+              changed_fields: ["voice"],
+              reason_code: "template_import",
+            });
+            assert.doesNotMatch(JSON.stringify(response.body), /private prompt content|configuration_value/);
+          } finally {
+            __testables.setDbForTests(null);
+          }
+        });
+
+      assert.equal(response.status, 200);
+      assert.equal(response.headers["cache-control"], "no-store");
+      assert.deepEqual(updatePayload, {
+        systemPrompt: "private prompt content must not enter audit logs",
+      });
+      const lifecycleRows = rows.filter((row) => row.service_name === "speko_agent_lifecycle");
+      assert.deepEqual(lifecycleRows.map((row) => row.status), ["succeeded", "started"]);
+      const succeeded = JSON.parse(lifecycleRows[0].details);
+      assert.equal(succeeded.actor_id, "agent-editor");
+      assert.equal(succeeded.actor_source, "named_admin_token");
+      assert.equal(succeeded.operation, "draft_update");
+      assert.equal(succeeded.reason_code, "manual_draft_edit");
+      assert.equal(succeeded.draft_version, 6);
+      assert.deepEqual(succeeded.changed_fields, ["systemPrompt"]);
+      assert.equal(JSON.stringify(lifecycleRows).includes("private prompt content"), false);
+
+      const history = await request(app)
+        .get("/admin/speko/agent-lifecycle-audit?agent_id=agent_1&limit=10")
+        .set("x-admin-token", adminToken);
+      assert.equal(history.status, 200);
+      assert.equal(history.body.events.length, 2);
+      assert.equal(history.body.events[0].details.actor_id, "agent-editor");
+    } finally {
+      config.admin.userTokens = previousUserTokens;
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("fails closed when draft edit audit persistence is unavailable", async () => {
+    let providerWrites = 0;
+    __testables.setDbForTests({
+      logServiceHealth: async () => {
+        throw new Error("audit store unavailable");
+      },
+    });
+    adapter.updateAgentDraft = async () => {
+      providerWrites += 1;
+      return { has_draft: true, draft_version_number: 5 };
+    };
+
+    try {
+      const response = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken)
+        .send({ name: "Updated" });
+
+      assert.equal(response.status, 503);
+      assert.equal(response.body.error, "speko_agent_draft_audit_unavailable");
+      assert.equal(providerWrites, 0);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("rejects free-form draft audit reasons before provider writes", async () => {
+    let providerWrites = 0;
+    adapter.updateAgentDraft = async () => {
+      providerWrites += 1;
+      return { has_draft: true, draft_version_number: 5 };
+    };
+
+    const response = await request(app)
       .put("/admin/speko/agents/agent_1/draft")
       .set("x-admin-token", adminToken)
-      .send({ systemPrompt: "Draft only" });
-    const discarded = await request(app)
-      .delete("/admin/speko/agents/agent_1/draft")
-      .set("x-admin-token", adminToken);
-    const versions = await request(app)
-      .get("/admin/speko/agents/agent_1/versions")
-      .set("x-admin-token", adminToken);
+      .send({ name: "Updated", audit_reason: "do whatever I want" });
 
-    assert.equal(updated.status, 200);
-    assert.equal(updated.headers["cache-control"], "no-store");
-    assert.equal(discarded.status, 200);
-    assert.equal(discarded.headers["cache-control"], "no-store");
-    assert.equal(versions.status, 200);
-    assert.equal(versions.headers["cache-control"], "no-store");
-    assert.deepEqual(calls, [
-      ["update", "agent_1", { systemPrompt: "Draft only" }],
-      ["discard", "agent_1"],
-      ["versions", "agent_1"],
-    ]);
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, "speko_invalid_draft_audit_reason");
+    assert.equal(providerWrites, 0);
+  });
+
+  it("reports an uncertain outcome when a successful draft write cannot be audited", async () => {
+    let auditWrites = 0;
+    let providerWrites = 0;
+    __testables.setDbForTests({
+      logServiceHealth: async (serviceName) => {
+        if (serviceName !== "speko_agent_lifecycle") return;
+        auditWrites += 1;
+        if (auditWrites === 2) throw new Error("audit completion unavailable");
+      },
+    });
+    adapter.updateAgentDraft = async () => {
+      providerWrites += 1;
+      return { has_draft: true, draft_version_number: 5 };
+    };
+
+    try {
+      const response = await request(app)
+        .put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken)
+        .send({ name: "Updated" });
+
+      assert.equal(response.status, 503);
+      assert.equal(response.body.error, "speko_agent_draft_audit_write_failed");
+      assert.equal(response.body.uncertain, true);
+      assert.equal(providerWrites, 1);
+      assert.equal(auditWrites, 2);
+    } finally {
+      __testables.setDbForTests(null);
+    }
   });
 
   it("blocks Speko admin mutations without authentication and explicit confirmation", async () => {
@@ -1175,6 +1571,203 @@ describe("Speko agent management routes", () => {
     assert.equal(deployments, 1);
   });
 
+  it("reads a bounded, authenticated workflow graph without publishing changes", async () => {
+    let graphReads = 0;
+    adapter.getAgentWorkflowGraph = async () => {
+      graphReads += 1;
+      return {
+        version: 4,
+        revision: 3,
+        graph: {
+          entryNodeId: "intro",
+          nodes: [{ id: "intro", kind: "message" }, { id: "finish", kind: "end" }],
+          edges: [{ id: "next", from: "intro", to: "finish", condition: { type: "unconditional" } }],
+        },
+      };
+    };
+
+    const denied = await request(app).get("/admin/speko/agents/agent_1/workflow");
+    assert.equal(denied.status, 403);
+    assert.equal(graphReads, 0);
+
+    const invalidAgent = await request(app)
+      .get("/admin/speko/agents/invalid%2Fagent/workflow")
+      .set("x-admin-token", adminToken);
+    assert.equal(invalidAgent.status, 400);
+    assert.equal(graphReads, 0);
+
+    const response = await request(app)
+      .get("/admin/speko/agents/agent_1/workflow")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.equal(response.body.workflow.revision, 3);
+    assert.equal(response.body.workflow.graph.nodes.length, 2);
+    assert.equal(graphReads, 1);
+
+    adapter.getAgentWorkflowGraph = async () => ({ version: 4, revision: 3, graph: { nodes: [], edges: [] } });
+    const invalidShape = await request(app)
+      .get("/admin/speko/agents/agent_1/workflow")
+      .set("x-admin-token", adminToken);
+    assert.equal(invalidShape.status, 502);
+    assert.equal(invalidShape.body.error, "speko_agent_workflow_invalid_response");
+  });
+
+  it("authenticates, validates, and stores sanitized version-specific evaluation reports", async () => {
+    const rows = [];
+    let nextId = 1;
+    __testables.setDbForTests({
+      db: {
+        all: (sql, params, callback) => {
+          const filtered = rows
+            .filter((row) => row.service_name === params[0])
+            .slice(0, params[1]);
+          callback(null, filtered);
+        },
+      },
+      logServiceHealth: async (serviceName, status, details) => {
+        rows.unshift({
+          id: nextId++,
+          service_name: serviceName,
+          status,
+          details: JSON.stringify(details),
+          timestamp: "2025-01-01T00:00:00.000Z",
+        });
+      },
+    });
+    adapter.listAgentVersions = async () => [
+      { version_number: 4, status: "draft" },
+      { version_number: 3, status: "live" },
+    ];
+
+    try {
+      const denied = await request(app)
+        .post("/admin/speko/agents/agent_1/evaluation-reports")
+        .send({ target: "draft", version_number: 4, outcome: "passed" });
+      assert.equal(denied.status, 403);
+
+      const staleVersion = await request(app)
+        .post("/admin/speko/agents/agent_1/evaluation-reports")
+        .set("x-admin-token", adminToken)
+        .send({ target: "draft", version_number: 3, outcome: "passed" });
+      assert.equal(staleVersion.status, 409);
+
+      const invalidFields = await request(app)
+        .post("/admin/speko/agents/agent_1/evaluation-reports")
+        .set("x-admin-token", adminToken)
+        .send({ target: "draft", version_number: 4, outcome: "passed", cli_output: "private" });
+      assert.equal(invalidFields.status, 400);
+
+      const created = await request(app)
+        .post("/admin/speko/agents/agent_1/evaluation-reports")
+        .set("x-admin-token", adminToken)
+        .send({ target: "draft", version_number: 4, outcome: "passed" });
+      assert.equal(created.status, 201);
+      assert.equal(created.body.report.verified_by_speko, false);
+      const evaluationRow = rows.find((row) => row.service_name === "speko_agent_evaluation");
+      assert.ok(evaluationRow);
+      assert.equal(evaluationRow.status, "passed");
+      const persistedDetails = JSON.parse(evaluationRow.details);
+      assert.deepEqual(
+        Object.keys(persistedDetails).sort(),
+        ["actor_id", "actor_source", "agent_id", "report_id", "source", "target", "version_number"].sort(),
+      );
+      assert.equal(persistedDetails.version_number, 4);
+
+      const listed = await request(app)
+        .get("/admin/speko/agents/agent_1/evaluation-reports?version_number=4")
+        .set("x-admin-token", adminToken);
+      assert.equal(listed.status, 200);
+      assert.equal(listed.headers["cache-control"], "no-store");
+      assert.equal(listed.body.reports.length, 1);
+      assert.equal(listed.body.reports[0].report_id, created.body.report.report_id);
+      assert.equal(listed.body.reports[0].verified_by_speko, false);
+      assert.equal(listed.body.reports[0].actor_id, undefined);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("allows deployment only with a passing report for the exact draft version", async () => {
+    const rows = [];
+    config.speko.agentReleaseGateRequired = true;
+    __testables.setDbForTests({
+      db: {
+        all: (_sql, params, callback) => callback(null, rows
+          .filter((row) => row.service_name === params[0])
+          .slice(0, params[1])),
+      },
+      logServiceHealth: async (serviceName, status, details) => {
+        rows.unshift({
+          service_name: serviceName,
+          status,
+          details: JSON.stringify(details),
+          timestamp: new Date().toISOString(),
+        });
+      },
+    });
+
+    const releaseGate = {
+      draft_diff_reviewed: true,
+      simulated_test_reviewed: true,
+      failure_paths_reviewed: true,
+      rollback_ready: true,
+      reviewed_draft_version_number: 4,
+      evaluation_report_id: "report-exact-v4",
+    };
+    const deploy = () => request(app)
+      .post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", adminToken)
+      .send({
+        confirm_live_deploy: "agent_1",
+        confirmed_draft_version_number: 4,
+        release_gate: releaseGate,
+      });
+
+    try {
+      let deployments = 0;
+      adapter.deployAgentDraft = async () => {
+        deployments += 1;
+        return { published_draft: true, version_number: 5 };
+      };
+      const missing = await deploy();
+      assert.equal(missing.status, 409);
+
+      rows.unshift({
+        service_name: "speko_agent_evaluation",
+        status: "passed",
+        details: JSON.stringify({
+          report_id: "report-exact-v4",
+          agent_id: "agent_1",
+          target: "draft",
+          version_number: 3,
+        }),
+        timestamp: new Date().toISOString(),
+      });
+      const wrongVersion = await deploy();
+      assert.equal(wrongVersion.status, 409);
+
+      const evaluationRow = rows.find((row) => row.service_name === "speko_agent_evaluation");
+      evaluationRow.details = JSON.stringify({
+        report_id: "report-exact-v4",
+        agent_id: "agent_1",
+        target: "draft",
+        version_number: 4,
+      });
+      evaluationRow.status = "regression";
+      const nonPassing = await deploy();
+      assert.equal(nonPassing.status, 409);
+
+      evaluationRow.status = "passed";
+      const accepted = await deploy();
+      assert.equal(accepted.status, 200);
+      assert.equal(deployments, 1);
+    } finally {
+      __testables.setDbForTests(null);
+      config.speko.agentReleaseGateRequired = priorSpekoConfig.agentReleaseGateRequired;
+    }
+  });
+
   it("requires a version-specific confirmation before rollback", async () => {
     let rollbacks = 0;
     adapter.rollbackAgent = async (_agentId, version) => {
@@ -1194,5 +1787,161 @@ describe("Speko agent management routes", () => {
       .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
     assert.equal(accepted.status, 200);
     assert.equal(rollbacks, 1);
+  });
+
+  it("requires version-bound release evidence before script review", async () => {
+    const script = {
+      id: 27,
+      name: "Release-gated script",
+      prompt: "Follow the approved flow.",
+      first_message: "Hello.",
+      version: 1,
+      lifecycle_state: "draft",
+    };
+    let evidenceRow = null;
+    let savedEvidence;
+    __testables.setDbForTests({
+      getCallTemplateById: async () => ({ ...script }),
+      getCallTemplateReleaseEvidence: async () => evidenceRow,
+      saveCallTemplateReleaseEvidence: async (_id, _version, evidence, actor) => {
+        savedEvidence = { evidence, actor };
+        evidenceRow = {
+          evidence: JSON.stringify(evidence),
+          actor_id: actor.actor_id,
+          actor_source: actor.actor_source,
+          updated_at: new Date().toISOString(),
+        };
+      },
+      setCallTemplateLifecycle: async (_id, updates) => {
+        Object.assign(script, updates);
+      },
+      getCallTemplateVersion: async () => null,
+      listCallTemplateVersions: async () => [],
+    });
+
+    try {
+      const missing = await request(app)
+        .post(`/api/call-scripts/${script.id}/submit-review`)
+        .set("x-admin-token", adminToken)
+        .send({});
+      assert.equal(missing.status, 409);
+      assert.equal(missing.body.error, "call_script_release_evidence_required");
+
+      const evidence = await request(app)
+        .put(`/api/call-scripts/${script.id}/release-evidence`)
+        .set("x-admin-token", adminToken)
+        .send({
+          expected_script_version: 1,
+          test_reference: "simulation:run-17",
+          tested_agent_version: null,
+          rollback_script_version: null,
+          rollback_agent_version: null,
+          initial_release_no_rollback: true,
+          checks: {
+            draft_diff_reviewed: true,
+            simulation_reviewed: true,
+            failure_paths_reviewed: true,
+            rollback_ready: true,
+          },
+        });
+      assert.equal(evidence.status, 200);
+      assert.equal(evidence.body.evidence.tested_script_version, 1);
+      assert.equal(savedEvidence.actor.actor_source, "shared_admin_token");
+
+      const submitted = await request(app)
+        .post(`/api/call-scripts/${script.id}/submit-review`)
+        .set("x-admin-token", adminToken)
+        .send({});
+      assert.equal(submitted.status, 200);
+      assert.equal(submitted.body.script.lifecycle_state, "review");
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("rejects stale call-script edits before persisting the update", async () => {
+    let updateCalls = 0;
+    __testables.setDbForTests({
+      getCallTemplateById: async () => ({
+        id: 29,
+        name: "Current",
+        prompt: "Prompt",
+        first_message: "Greeting",
+        version: 4,
+        lifecycle_state: "draft",
+      }),
+      updateCallTemplate: async () => {
+        updateCalls += 1;
+        return 1;
+      },
+    });
+
+    try {
+      const response = await request(app)
+        .put("/api/call-scripts/29")
+        .set("x-admin-token", adminToken)
+        .send({ name: "Stale edit", expected_version: 3 });
+      assert.equal(response.status, 409);
+      assert.equal(response.body.error, "call_script_version_conflict");
+      assert.equal(response.body.current_version, 4);
+      assert.equal(updateCalls, 0);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("suppresses small call-script analytics cohorts and omits agent identifiers", async () => {
+    __testables.setDbForTests({
+      getCallTemplateById: async () => ({ id: 28 }),
+      getCallTemplateOutcomeAnalytics: async () => [
+        {
+          script_version: 4,
+          calls_total: 4,
+          completed: 3,
+          unsuccessful: 1,
+          other_status: 0,
+          calls_with_disposition: 2,
+          average_duration_seconds: 30,
+          duration_count: 4,
+          speko_agent_id: "private-agent-id",
+          speko_agent_version: "7",
+        },
+        {
+          script_version: 3,
+          calls_total: 6,
+          completed: 4,
+          unsuccessful: 1,
+          other_status: 1,
+          calls_with_disposition: 2,
+          average_duration_seconds: 25,
+          duration_count: 4,
+          calls_missing_agent_version: 6,
+          speko_agent_id: null,
+          speko_agent_version: null,
+        },
+      ],
+    });
+
+    try {
+      const response = await request(app)
+        .get("/api/call-scripts/28/analytics?hours=720")
+        .set("x-admin-token", adminToken);
+      assert.equal(response.status, 200);
+      assert.equal(response.body.minimum_sample_size, 5);
+      assert.equal(response.body.suppressed_version_cohorts, 1);
+      assert.deepEqual(response.body.versions, [{
+        script_version: 3,
+        calls_total: 6,
+        completed: 4,
+        unsuccessful: 1,
+        other_status: 1,
+        calls_with_disposition: 2,
+        average_duration_seconds: 25,
+        calls_missing_agent_version: 6,
+      }]);
+      assert.doesNotMatch(JSON.stringify(response.body), /private-agent-id/);
+    } finally {
+      __testables.setDbForTests(null);
+    }
   });
 });

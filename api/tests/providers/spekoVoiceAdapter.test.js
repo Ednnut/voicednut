@@ -1668,6 +1668,11 @@ describe("Speko webhook verification and lifecycle mapping", () => {
       { has_draft: false, agent_id: "agent_1" },
       { has_draft: true, changed_fields: ["systemPrompt"], draft_version_number: 2 },
       [{ version_number: 1, status: "live" }],
+      {
+        version: 2,
+        revision: 1,
+        graph: { entryNodeId: "intro", nodes: [{ id: "intro", kind: "end" }], edges: [] },
+      },
       { published_draft: true, version_number: 2 },
       { version_number: 3, status: "live" },
     ];
@@ -1680,8 +1685,15 @@ describe("Speko webhook verification and lifecycle mapping", () => {
     });
 
     await adapter.getAgentDraft("agent/1");
-    await adapter.updateAgentDraft("agent/1", { systemPrompt: "Updated prompt" });
+    const draftChanges = {
+      systemPrompt: "Updated prompt",
+      voice: "voice_123",
+      intent: { language: "en-US", optimizeFor: "quality" },
+      llmOptions: { temperature: 0.3, maxTokens: 400, reasoningEffort: "medium" },
+    };
+    await adapter.updateAgentDraft("agent/1", draftChanges);
     await adapter.listAgentVersions("agent/1");
+    await adapter.getAgentWorkflowGraph("agent/1");
     await adapter.deployAgentDraft("agent/1");
     await adapter.rollbackAgent("agent/1", 1);
 
@@ -1692,12 +1704,13 @@ describe("Speko webhook verification and lifecycle mapping", () => {
       ["/v1/agents/agent%2F1/draft", "GET"],
       ["/v1/agents/agent%2F1/draft", "PUT"],
       ["/v1/agents/agent%2F1/versions", "GET"],
+      ["/v1/agents/agent%2F1/graph", "GET"],
       ["/v1/agents/agent%2F1/deploy", "POST"],
       ["/v1/agents/agent%2F1/rollback", "POST"],
     ]);
-    assert.deepEqual(JSON.parse(requests[1].options.body), { systemPrompt: "Updated prompt" });
-    assert.deepEqual(JSON.parse(requests[3].options.body), {});
-    assert.deepEqual(JSON.parse(requests[4].options.body), { target_version_number: 1 });
+    assert.deepEqual(JSON.parse(requests[1].options.body), draftChanges);
+    assert.deepEqual(JSON.parse(requests[4].options.body), {});
+    assert.deepEqual(JSON.parse(requests[5].options.body), { target_version_number: 1 });
     assert.equal(requests.some(({ url }) => /\/v1\/agents\/agent%2F1$/.test(url)), false);
   });
 

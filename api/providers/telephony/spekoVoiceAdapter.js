@@ -1056,6 +1056,10 @@ class SpekoVoiceAdapter {
     return this.requestAgentLifecycle(agentId, "versions");
   }
 
+  async getAgentWorkflowGraph(agentId) {
+    return this.requestAgentLifecycle(agentId, "graph");
+  }
+
   async resolveAgentVersion(agentId, versionNumber) {
     const version = Number(versionNumber);
     if (!Number.isInteger(version) || version < 1) {

@@ -8,6 +8,7 @@ describe("Speko agent lifecycle audit", () => {
   const previousUserTokens = config.admin.userTokens;
   const adminToken = "speko-lifecycle-audit-test-token";
   let events;
+  let auditQuery;
   let adapter;
 
   before(() => {
@@ -17,6 +18,7 @@ describe("Speko agent lifecycle audit", () => {
 
   beforeEach(() => {
     events = [];
+    auditQuery = null;
     __testables.setDbForTests({
       async logServiceHealth(service, status, details) {
         if (service === "speko_agent_lifecycle") {
@@ -24,8 +26,13 @@ describe("Speko agent lifecycle audit", () => {
         }
       },
       db: {
-        all(_sql, params, callback) {
-          assert.deepEqual(params, ["speko_agent_lifecycle", 25]);
+        all(sql, params, callback) {
+          auditQuery = { sql, params };
+          if (params.length === 2) {
+            assert.deepEqual(params, ["speko_agent_lifecycle", 25]);
+          } else {
+            assert.deepEqual(params, ["speko_agent_lifecycle", "agent_1", 100]);
+          }
           callback(null, [
             {
               status: "succeeded",
@@ -109,5 +116,23 @@ describe("Speko agent lifecycle audit", () => {
       timestamp: "2026-11-22 14:00:00",
       details: { operation: "deploy", agent_id: "agent_1" },
     });
+  });
+
+  it("filters lifecycle history by agent ID with a parameterized query", async () => {
+    const response = await request(app)
+      .get("/admin/speko/agent-lifecycle-audit?limit=100&agent_id=agent_1")
+      .set("x-admin-token", adminToken);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(auditQuery.params, ["speko_agent_lifecycle", "agent_1", 100]);
+    assert.match(auditQuery.sql, /json_extract\(details, '\$\.agent_id'\) END = \?/);
+  });
+
+  it("rejects malformed agent filters before querying the audit store", async () => {
+    const response = await request(app)
+      .get("/admin/speko/agent-lifecycle-audit?agent_id=%0A")
+      .set("x-admin-token", adminToken);
+    assert.equal(response.status, 400);
+    assert.equal(auditQuery, null);
   });
 });
