@@ -1602,6 +1602,19 @@ async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
   return data.events;
 }
 
+async function recordSpekoAgentReadinessAcknowledgements(agentId, findingKeys, liveVersion) {
+  const data = await scriptsApiRequest({
+    method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/readiness-acknowledgements`,
+    data: {
+      finding_keys: findingKeys,
+      ...(Number.isSafeInteger(liveVersion) && liveVersion > 0 ? { live_version: liveVersion } : {}),
+    },
+    retry: { retries: 0 },
+  });
+  return data;
+}
+
 async function recordSpekoAgentEvaluationReport(agentId, payload) {
   const data = await scriptsApiRequest({
     method: 'post',
@@ -4413,6 +4426,7 @@ const agentFlowsMenu = createAgentFlowsMenu({
   fetchAvailableAgentTools: (agentId) => fetchSpekoAgentTools(agentId, true),
   fetchEvaluationReports: fetchSpekoAgentEvaluationReports,
   fetchLifecycleEvents: fetchSpekoAgentLifecycleEvents,
+  recordReadinessAcknowledgements: recordSpekoAgentReadinessAcknowledgements,
   recordEvaluationReport: recordSpekoAgentEvaluationReport,
   fetchAgentWorkflowGraph: fetchSpekoAgentWorkflowGraph,
   fetchKnowledgeBases: fetchSpekoAgentKnowledgeBases,

@@ -27,6 +27,20 @@ describe("Speko agent lifecycle audit", () => {
       },
       db: {
         all(sql, params, callback) {
+          if (params[0] === "speko_agent_evaluation") {
+            callback(null, [{
+              status: "passed",
+              timestamp: "2026-12-20 14:00:00",
+              details: JSON.stringify({
+                report_id: "eval-4",
+                agent_id: "agent_1",
+                target: "draft",
+                version_number: 4,
+                source: "operator_report",
+              }),
+            }]);
+            return;
+          }
           auditQuery = { sql, params };
           if (params.length === 2) {
             assert.deepEqual(params, ["speko_agent_lifecycle", 25]);
@@ -37,7 +51,18 @@ describe("Speko agent lifecycle audit", () => {
             {
               status: "succeeded",
               timestamp: "2026-11-22 14:00:00",
-              details: JSON.stringify({ operation: "deploy", agent_id: "agent_1" }),
+              details: JSON.stringify({
+                operation: "deploy",
+                agent_id: "agent_1",
+                evaluation_report_id: "eval-4",
+                release_checks: { draft_diff_reviewed: true, unexpected: true },
+                script_bindings: [
+                  { script_id: "script_1", version: null, lifecycle_state: "live" },
+                  { script_id: "bad id", version: 1, lifecycle_state: "live" },
+                ],
+                finding_keys: ["b".repeat(64), "not-a-hash"],
+                systemPrompt: "must not be exposed",
+              }),
             },
           ]);
         },
@@ -75,7 +100,22 @@ describe("Speko agent lifecycle audit", () => {
     const response = await request(app)
       .post("/admin/speko/agents/agent_1/deploy")
       .set("x-admin-token", adminToken)
-      .send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4 });
+      .send({
+        confirm_live_deploy: "agent_1",
+        confirmed_draft_version_number: 4,
+        release_gate: {
+          evaluation_report_id: "eval-4",
+          draft_diff_reviewed: true,
+          simulated_test_reviewed: true,
+          failure_paths_reviewed: true,
+          rollback_ready: true,
+          script_bindings: [
+            { script_id: "script_1", version: null, lifecycle_state: "live" },
+            { script_id: "script_2", version: 3, lifecycle_state: "review" },
+            { script_id: "bad id", version: 3, lifecycle_state: "review" },
+          ],
+        },
+      });
 
     assert.equal(response.status, 200);
     assert.deepEqual(events.map((event) => event.status), ["started", "succeeded"]);
@@ -86,6 +126,43 @@ describe("Speko agent lifecycle audit", () => {
     assert.equal(events[1].details.resulting_version, 5);
     assert.equal(events[1].details.actor_source, "shared_admin_token");
     assert.equal(events[1].details.actor_id, null);
+    assert.equal(events[0].details.evaluation_report_id, "eval-4");
+    assert.deepEqual(events[0].details.release_checks, {
+      draft_diff_reviewed: true,
+      simulated_test_reviewed: true,
+      failure_paths_reviewed: true,
+      rollback_ready: true,
+    });
+    assert.deepEqual(events[0].details.script_bindings, [
+      { script_id: "script_1", version: null, lifecycle_state: "live" },
+      { script_id: "script_2", version: 3, lifecycle_state: "review" },
+    ]);
+  });
+
+  it("persists hashed readiness acknowledgements behind admin auth and rejects raw findings", async () => {
+    const denied = await request(app)
+      .post("/admin/speko/agents/agent_1/readiness-acknowledgements")
+      .send({ finding_keys: ["a".repeat(64)] });
+    assert.equal(denied.status, 403);
+
+    const invalid = await request(app)
+      .post("/admin/speko/agents/agent_1/readiness-acknowledgements")
+      .set("x-admin-token", adminToken)
+      .send({ finding_keys: ["private provider finding text"] });
+    assert.equal(invalid.status, 400);
+    assert.equal(events.length, 0);
+
+    const key = "a".repeat(64);
+    const saved = await request(app)
+      .post("/admin/speko/agents/agent_1/readiness-acknowledgements")
+      .set("x-admin-token", adminToken)
+      .send({ finding_keys: [key, key], live_version: 4 });
+    assert.equal(saved.status, 201);
+    assert.equal(saved.body.acknowledged_count, 1);
+    assert.equal(events[0].status, "acknowledged");
+    assert.equal(events[0].details.operation, "readiness_review");
+    assert.deepEqual(events[0].details.finding_keys, [key]);
+    assert.equal(events[0].details.reviewed_version, 4);
   });
 
   it("records ambiguous rollback outcomes without storing provider error text", async () => {
@@ -114,7 +191,14 @@ describe("Speko agent lifecycle audit", () => {
     assert.deepEqual(response.body.events[0], {
       status: "succeeded",
       timestamp: "2026-11-22 14:00:00",
-      details: { operation: "deploy", agent_id: "agent_1" },
+      details: {
+        operation: "deploy",
+        agent_id: "agent_1",
+        evaluation_report_id: "eval-4",
+        release_checks: { draft_diff_reviewed: true },
+        script_bindings: [{ script_id: "script_1", version: null, lifecycle_state: "live" }],
+        finding_keys: ["b".repeat(64)],
+      },
     });
   });
 

@@ -24373,6 +24373,31 @@ async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
       ? { reason_code: details.reasonCode }
       : {}),
     ...(details.releaseGatePassed === true ? { release_gate_passed: true } : {}),
+    ...(typeof details.evaluationReportId === "string"
+      && /^[A-Za-z0-9._:-]{1,128}$/.test(details.evaluationReportId)
+      ? { evaluation_report_id: details.evaluationReportId }
+      : {}),
+    ...(details.releaseChecks && typeof details.releaseChecks === "object"
+      ? { release_checks: Object.fromEntries(
+        ["draft_diff_reviewed", "simulated_test_reviewed", "failure_paths_reviewed", "rollback_ready"]
+          .filter((key) => details.releaseChecks[key] === true)
+          .map((key) => [key, true]),
+      ) }
+      : {}),
+    ...(Array.isArray(details.scriptBindings)
+      ? { script_bindings: details.scriptBindings.slice(0, 50).flatMap((binding) => {
+        const scriptId = String(binding?.script_id || "");
+        const version = binding?.version;
+        const lifecycleState = String(binding?.lifecycle_state || "").toLowerCase();
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(scriptId)
+          || !(version === null || (Number.isSafeInteger(version) && version > 0))
+          || !["draft", "review", "approved", "live"].includes(lifecycleState)) return [];
+        return [{ script_id: scriptId, version, lifecycle_state: lifecycleState }];
+      }) }
+      : {}),
+    ...(Array.isArray(details.findingKeys)
+      ? { finding_keys: [...new Set(details.findingKeys.filter((key) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key)))].slice(0, 50) }
+      : {}),
     ...(details.errorCode
       ? { error_code: String(details.errorCode).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 100) }
       : {}),
@@ -24551,6 +24576,36 @@ app.post("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, a
   }
 });
 
+app.post("/admin/speko/agents/:agentId/readiness-acknowledgements", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params?.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+  const keys = req.body?.finding_keys;
+  if (!Array.isArray(keys)
+    || keys.length < 1
+    || keys.length > 50
+    || keys.some((key) => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))) {
+    return res.status(400).json({ success: false, error: "speko_invalid_readiness_acknowledgements" });
+  }
+  const reviewedVersion = req.body?.live_version;
+  if (reviewedVersion !== undefined
+    && (!Number.isSafeInteger(reviewedVersion) || reviewedVersion < 1)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_readiness_version" });
+  }
+  const saved = await recordSpekoAgentLifecycleEvent(req, "acknowledged", {
+    operation: "readiness_review",
+    agentId,
+    reviewedVersion,
+    findingKeys: [...new Set(keys)].slice(0, 50),
+  });
+  if (!saved) {
+    return res.status(503).json({ success: false, error: "speko_readiness_acknowledgement_store_failed" });
+  }
+  res.set("Cache-Control", "no-store");
+  return res.status(201).json({ success: true, acknowledged_count: new Set(keys).size });
+});
+
 app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res) => {
   if (!db?.db) {
     return res.status(503).json({ success: false, error: "Database unavailable" });
@@ -24574,12 +24629,12 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
   const queryFilters = {
     status: {
       value: req.query?.status,
-      allowed: new Set(["started", "succeeded", "failed", "uncertain"]),
+      allowed: new Set(["started", "succeeded", "failed", "uncertain", "acknowledged"]),
       error: "invalid_audit_status",
     },
     operation: {
       value: req.query?.operation,
-      allowed: new Set(["create", "draft_update", "deploy", "rollback"]),
+      allowed: new Set(["create", "draft_update", "deploy", "rollback", "readiness_review"]),
       error: "invalid_audit_operation",
     },
     reason_code: {
@@ -24684,6 +24739,10 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
         "changed_fields",
         "reason_code",
         "release_gate_passed",
+        "evaluation_report_id",
+        "release_checks",
+        "script_bindings",
+        "finding_keys",
         "error_code",
       ]);
       const allowedDraftFields = new Set([
@@ -24717,6 +24776,29 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
           safeDetails[field] = details[field];
         } else if (field === "release_gate_passed" && details[field] === true) {
           safeDetails[field] = true;
+        } else if (field === "evaluation_report_id"
+          && typeof details[field] === "string"
+          && /^[A-Za-z0-9._:-]{1,128}$/.test(details[field])) {
+          safeDetails[field] = details[field];
+        } else if (field === "release_checks" && details[field] && typeof details[field] === "object") {
+          safeDetails[field] = Object.fromEntries(
+            ["draft_diff_reviewed", "simulated_test_reviewed", "failure_paths_reviewed", "rollback_ready"]
+              .filter((key) => details[field][key] === true)
+              .map((key) => [key, true]),
+          );
+        } else if (field === "script_bindings" && Array.isArray(details[field])) {
+          safeDetails[field] = details[field].slice(0, 50).flatMap((binding) => {
+            const scriptId = String(binding?.script_id || "");
+            const version = binding?.version;
+            const lifecycleState = String(binding?.lifecycle_state || "").toLowerCase();
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(scriptId)
+              || !(version === null || (Number.isSafeInteger(version) && version > 0))
+              || !["draft", "review", "approved", "live"].includes(lifecycleState)) return [];
+            return [{ script_id: scriptId, version, lifecycle_state: lifecycleState }];
+          });
+        } else if (field === "finding_keys" && Array.isArray(details[field])) {
+          safeDetails.finding_keys = [...new Set(details[field]
+            .filter((entry) => typeof entry === "string" && /^[a-f0-9]{64}$/.test(entry)))].slice(0, 50);
         } else if (typeof details[field] === "string") {
           safeDetails[field] = details[field].replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 128);
         }
@@ -24803,6 +24885,9 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
     agentId,
     reviewedVersion: confirmedVersion,
     releaseGatePassed: releaseGateRequired,
+    evaluationReportId: String(releaseGate.evaluation_report_id || ""),
+    releaseChecks: releaseGate,
+    scriptBindings: Array.isArray(releaseGate.script_bindings) ? releaseGate.script_bindings : [],
   };
   await recordSpekoAgentLifecycleEvent(req, "started", auditContext);
   try {

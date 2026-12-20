@@ -18,6 +18,7 @@ const REQUIRED_FUNCTIONS = [
   'fetchKnowledgeBaseDetails',
   'fetchEvaluationReports',
   'fetchLifecycleEvents',
+  'recordReadinessAcknowledgements',
   'recordEvaluationReport',
   'fetchAgentWorkflowGraph',
   'fetchCallScripts',
@@ -43,6 +44,7 @@ function createHarness(overrides = {}) {
   const prompts = [...(overrides.prompts || [])];
   const confirmations = [...(overrides.confirmations || [])];
   const draftSummaries = [...(overrides.draftSummaries || [])];
+  let lifecycleEvents = [...(overrides.lifecycleEvents || [])];
   const dependencies = Object.fromEntries(REQUIRED_FUNCTIONS.map((name) => [name, async () => undefined]));
 
   dependencies.fetchAgentCatalog = async () => {
@@ -66,6 +68,16 @@ function createHarness(overrides = {}) {
   dependencies.fetchEvaluationReports = async (_agentId, version) => {
     calls.push({ type: 'reports', version });
     return overrides.reports || [];
+  };
+  dependencies.fetchLifecycleEvents = async () => lifecycleEvents;
+  dependencies.recordReadinessAcknowledgements = async (agentId, findingKeys, liveVersion) => {
+    calls.push({ type: 'readiness-ack', agentId, findingKeys, liveVersion });
+    if (overrides.acknowledgementError) throw overrides.acknowledgementError;
+    lifecycleEvents = [{
+      status: 'acknowledged',
+      details: { agent_id: agentId, operation: 'readiness_review', finding_keys: findingKeys, reviewed_version: liveVersion },
+    }, ...lifecycleEvents];
+    return { success: true };
   };
   dependencies.fetchAgentDetails = async () => {
     calls.push('fetchAgentDetails');
@@ -267,6 +279,102 @@ async function runTest(name, test) {
     assert.ok(sessionMenus[1].message.includes('Showing 1-2 of 2 matches across 2 loaded page(s)'));
     assert.ok(sessionMenus[1].message.includes('2026-12-01 to 2026-12-02'));
     assert.deepEqual(harness.calls.filter((call) => call?.type === 'calls').map((call) => call.cursor), [null, 'cursor-2']);
+  });
+
+  await runTest('resume reconciles uncertain operations from durable history without retrying', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'resume' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      lifecycleEvents: [{
+        status: 'uncertain',
+        timestamp: '2026-12-20T10:00:00Z',
+        details: { agent_id: 'agent-1', operation: 'deploy', reviewed_version: 4, request_id: 'req-4' },
+      }],
+      profile: { version_number: 5 },
+      versions: [{ version_number: 5, status: 'live' }],
+      draftSummary: { has_draft: false },
+    });
+    await harness.menu({}, harness.ctx);
+    assert.ok(
+      harness.calls.some((call) => call?.type === 'menu' && call.message.includes('Last activity:* deploy · uncertain')),
+      JSON.stringify(harness.calls.filter((call) => call?.type === 'menu')),
+    );
+    assert.ok(harness.replies.some((reply) => reply.includes('Read-only reconciliation')));
+    assert.ok(harness.replies.some((reply) => reply.includes('Observed live version: v5')));
+    assert.equal(harness.calls.some((call) => call?.type === 'deploy' || call?.type === 'rollback'), false);
+  });
+
+  await runTest('version health exports linked script impact without call or prompt data', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'version-health' }, { id: 'export' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      scripts: [{ id: 'script_1', name: 'Welcome', speko_agent_id: 'agent-1', speko_agent_version: 1, lifecycle_state: 'live' }],
+      versions: [6, 5, 4, 3, 2, 1].map((version) => ({ version_number: version, status: version === 6 ? 'live' : 'historical' })),
+      profile: { version_number: 6 },
+      reports: [6, 5, 4, 3, 2, 1].map((version) => ({ report_id: `eval-${version}`, target: 'live', version_number: version, outcome: 'passed', reported_at: '2026-12-20T12:00:00Z' })),
+    });
+    await harness.menu({}, harness.ctx);
+    assert.ok(harness.replies.some((reply) => reply.includes('Linked script impact:')));
+    assert.ok(harness.replies.some((reply) => reply.includes('script_id,name,binding,agent_version')));
+    assert.ok(harness.replies.some((reply) => reply.includes('script_1') && reply.includes('passed')));
+    assert.ok(harness.calls.some((call) => call?.type === 'reports' && call.version === 1));
+    assert.equal(harness.replies.some((reply) => reply.includes('systemPrompt')), false);
+  });
+
+  await runTest('readiness acknowledgements persist and appear after rerunning checks', async () => {
+    const harness = createHarness({
+      actions: [
+        { id: 'browse' }, { id: 'readiness' }, { id: 'checklist' }, { id: 'finding-0' },
+        { id: 'rerun' }, { id: 'back' }, { id: 'back' }, { id: 'back' },
+      ],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      profile: { version_number: 4 },
+    });
+    await harness.menu({}, harness.ctx);
+    const saved = harness.calls.find((call) => call?.type === 'readiness-ack');
+    assert.equal(saved.agentId, 'agent-1');
+    assert.equal(saved.findingKeys.length, 1);
+    assert.match(saved.findingKeys[0], /^[a-f0-9]{64}$/);
+    assert.ok(harness.replies.some((reply) => reply.includes('operator-marked addressed: 1')));
+  });
+
+  await runTest('readiness acknowledgement storage failure leaves the finding open', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'readiness' }, { id: 'checklist' }, { id: 'finding-0' }, { id: 'back' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      acknowledgementError: new Error('audit unavailable'),
+    });
+    await harness.menu({}, harness.ctx);
+    assert.ok(harness.replies.some((reply) => reply.includes('Could not save the readiness acknowledgement')));
+    assert.ok(harness.replies.some((reply) => reply.includes('operator-marked addressed: 0')));
+  });
+
+  await runTest('release history labels evidence stale after the live version changes', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'history' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      profile: { version_number: 6 },
+      draftSummary: { has_draft: false },
+      lifecycleEvents: [{
+        status: 'succeeded',
+        timestamp: '2026-12-20T10:00:00Z',
+        details: {
+          agent_id: 'agent-1',
+          operation: 'deploy',
+          reviewed_version: 4,
+          resulting_version: 5,
+          evaluation_report_id: 'eval-4',
+          script_bindings: [],
+        },
+      }],
+    });
+    await harness.menu({}, harness.ctx);
+    assert.ok(harness.calls.some((call) => call?.type === 'menu' && call.prefix === 'agent-flow-lifecycle-history' && call.message.includes('STALE for current live v6')));
   });
 })().catch((error) => {
   console.error(error);
