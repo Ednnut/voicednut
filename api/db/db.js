@@ -348,6 +348,26 @@ class EnhancedDatabase {
                 FOREIGN KEY(release_id) REFERENCES customer_agent_release_manifests(id) ON DELETE RESTRICT,
                 FOREIGN KEY(actor_id) REFERENCES customer_users(id) ON DELETE RESTRICT
             )`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_release_approvals (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                release_id TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL,
+                decision TEXT NOT NULL CHECK(decision IN ('requested', 'approved', 'rejected')),
+                actor_id TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(release_id) REFERENCES customer_agent_release_manifests(id) ON DELETE RESTRICT,
+                FOREIGN KEY(actor_id) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_customer_agent_release_approvals_latest
+                ON customer_agent_release_approvals(organization_id, release_id, created_at DESC, id DESC)`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_approvals_no_update
+                BEFORE UPDATE ON customer_agent_release_approvals
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_approvals_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_approvals_no_delete
+                BEFORE DELETE ON customer_agent_release_approvals
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_approvals_are_immutable'); END`,
             `CREATE TRIGGER IF NOT EXISTS customer_agent_release_events_no_update
                 BEFORE UPDATE ON customer_agent_release_events
                 BEGIN SELECT RAISE(ABORT, 'customer_agent_release_events_are_immutable'); END`,

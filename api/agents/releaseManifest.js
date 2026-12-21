@@ -52,4 +52,20 @@ function createReleaseManifest({ organizationId, agentId, revision, knowledgeBas
   return { manifest: canonical, digest: `sha256:${digest}` };
 }
 
-module.exports = { canonicalize, createReleaseManifest };
+function digestReleaseManifest(manifest) {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new TypeError("A release manifest is required");
+  }
+  const canonical = canonicalize(manifest);
+  const digestInput = { ...canonical };
+  delete digestInput.creator_id;
+  delete digestInput.created_at;
+  return `sha256:${crypto.createHash("sha256").update(JSON.stringify(digestInput)).digest("hex")}`;
+}
+
+function verifyReleaseManifest(manifest, digest) {
+  return typeof digest === "string" && /^sha256:[a-f0-9]{64}$/.test(digest) &&
+    digestReleaseManifest(manifest) === digest;
+}
+
+module.exports = { canonicalize, createReleaseManifest, digestReleaseManifest, verifyReleaseManifest };

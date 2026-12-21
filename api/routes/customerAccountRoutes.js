@@ -8,7 +8,7 @@ const { createMiniAppSessionToken, verifyMiniAppSessionToken } = require("../mid
 const { createAgentService } = require("../agents/AgentService");
 const { createCustomerStagingCallService } = require("../agents/CustomerStagingCallService");
 const { createCustomerKnowledgeService } = require("../agents/CustomerKnowledgeService");
-const { createReleaseManifest } = require("../agents/releaseManifest");
+const { createReleaseManifest, verifyReleaseManifest } = require("../agents/releaseManifest");
 const { PROVIDER_CHANNELS, listSupportedProviders, listProviderCapabilities, getProviderToolCallingMode } = require("../providers/providerFlowPolicy");
 
 const scryptAsync = promisify(crypto.scrypt);
@@ -1393,14 +1393,136 @@ function createCustomerAccountRouter(options = {}) {
         WHERE organization_id = ? AND release_id = ?
         ORDER BY created_at, id
       `, [req.customer.organizationId, release.id]);
+      const latestApproval = await queryOne(rawDb(), `
+        SELECT id, decision, manifest_digest, actor_id, created_at
+        FROM customer_agent_release_approvals
+        WHERE organization_id = ? AND release_id = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1
+      `, [req.customer.organizationId, release.id]);
+      const manifest = parseJsonValue(release.manifest_json, null);
+      if (!verifyReleaseManifest(manifest, release.manifest_digest)) {
+        console.error("customer_agent_release_integrity_failed", { request_id: req.requestId || null, release_id: release.id });
+        return sendError(res, 500, "customer_agent_release_integrity_failed", "Release manifest integrity check failed");
+      }
       return res.json({
         success: true,
-        release: { ...release, status: "previewed", manifest: parseJsonValue(release.manifest_json, {}), events },
+        release: { ...release, status: latestApproval?.decision || "previewed", manifest, events,
+          latest_approval: latestApproval || null },
         request_id: req.requestId || null,
       });
     } catch (error) {
       console.error("customer_agent_release_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
       return sendError(res, 500, "customer_agent_release_load_failed", "Unable to load release");
+    }
+  });
+
+  router.post("/agents/:agentId/releases/:releaseId/approval", requireOwner, async (req, res) => {
+    const body = req.body;
+    if (!isPlainObject(body) || Object.keys(body).some((key) => !["decision", "manifest_digest"].includes(key)) ||
+        !["requested", "approved", "rejected"].includes(body.decision) ||
+        typeof body.manifest_digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(body.manifest_digest)) {
+      return sendError(res, 400, "validation_error", "A valid decision and manifest_digest are required");
+    }
+    try {
+      const release = await queryOne(rawDb(), `
+        SELECT r.id, r.agent_version_id, r.manifest_digest, r.manifest_json, r.created_by,
+          v.version_number
+        FROM customer_agent_release_manifests r
+        JOIN customer_agent_versions v ON v.id = r.agent_version_id
+          AND v.agent_id = r.agent_id AND v.organization_id = r.organization_id
+        WHERE r.organization_id = ? AND r.agent_id = ? AND r.id = ?
+      `, [req.customer.organizationId, req.params.agentId, req.params.releaseId]);
+      if (!release) return sendError(res, 404, "customer_agent_release_not_found", "Release not found");
+      if (release.manifest_digest !== body.manifest_digest ||
+          !verifyReleaseManifest(parseJsonValue(release.manifest_json, null), release.manifest_digest)) {
+        return sendError(res, 409, "customer_agent_manifest_changed", "Release manifest does not match the reviewed digest");
+      }
+      const latest = await queryOne(rawDb(), `
+        SELECT id FROM customer_agent_versions WHERE organization_id = ? AND agent_id = ?
+        ORDER BY version_number DESC LIMIT 1
+      `, [req.customer.organizationId, req.params.agentId]);
+      if (body.decision !== "rejected" && latest?.id !== release.agent_version_id) {
+        return sendError(res, 409, "customer_agent_release_stale", "A newer revision exists; create and review a new release preview");
+      }
+      const validation = await agentService.validateRevision({
+        organizationId: req.customer.organizationId,
+        agentId: req.params.agentId,
+        versionNumber: Number(release.version_number),
+      });
+      if (!validation) return sendError(res, 404, "customer_agent_version_not_found", "Release revision not found");
+      if (body.decision === "approved" && !validation.valid) {
+        return res.status(422).json({ success: false, error: "customer_agent_release_validation_failed",
+          validation, request_id: req.requestId || null });
+      }
+      if (body.decision === "approved" && release.created_by === req.customer.userId) {
+        return sendError(res, 403, "customer_release_separation_required", "The release creator cannot approve their own release");
+      }
+      if (body.decision === "approved") {
+        return res.status(422).json({ success: false, error: "customer_agent_release_evaluation_unverified",
+          message: "Approval requires evaluation evidence cryptographically bound to this manifest; existing evaluation records do not provide that proof.",
+          request_id: req.requestId || null });
+      }
+      const id = crypto.randomUUID();
+      await execute(rawDb(), `INSERT INTO customer_agent_release_approvals
+        (id, organization_id, release_id, manifest_digest, decision, actor_id)
+        VALUES (?, ?, ?, ?, ?, ?)`, [id, req.customer.organizationId, release.id,
+        release.manifest_digest, body.decision, req.customer.userId]);
+      return res.status(201).json({ success: true, approval: {
+        id, decision: body.decision, manifest_digest: release.manifest_digest,
+        actor_id: req.customer.userId, validation, deployment_enabled: false,
+      }, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_release_approval_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_release_approval_failed", "Unable to record release decision");
+    }
+  });
+
+  router.get("/agents/:agentId/releases/:releaseId/evaluations", async (req, res) => {
+    try {
+      const release = await queryOne(rawDb(), `
+        SELECT r.id, r.agent_version_id, r.manifest_digest, r.manifest_json
+        FROM customer_agent_release_manifests r
+        WHERE r.organization_id = ? AND r.agent_id = ? AND r.id = ?
+      `, [req.customer.organizationId, req.params.agentId, req.params.releaseId]);
+      if (!release) return sendError(res, 404, "customer_agent_release_not_found", "Release not found");
+      const manifest = parseJsonValue(release.manifest_json, null);
+      if (!verifyReleaseManifest(manifest, release.manifest_digest)) {
+        return sendError(res, 500, "customer_agent_release_integrity_failed", "Release manifest integrity check failed");
+      }
+      const rows = await queryAll(rawDb(), `
+        SELECT r.id, r.agent_revision_id, r.evaluation_type, r.status, r.score,
+          r.passed, r.shadow_mode, r.profile, r.rubric_version, r.started_at,
+          r.completed_at, r.findings, r.recommendations
+        FROM call_quality_evaluation_runs r
+        WHERE r.organization_id = ? AND r.agent_id = ? AND r.agent_revision_id = ?
+        ORDER BY r.started_at DESC, r.id DESC
+        LIMIT 100
+      `, [req.customer.organizationId, req.params.agentId, release.agent_version_id]);
+      const evaluations = rows.map((row) => ({
+        evaluation_run_id: row.id,
+        agent_revision_id: row.agent_revision_id,
+        manifest_digest: release.manifest_digest,
+        evaluation_type: row.evaluation_type,
+        status: row.status,
+        passed: row.status === "scored" && row.passed === 1,
+        score: row.score,
+        shadow_mode: row.shadow_mode === 1,
+        profile: row.profile,
+        rubric_version: row.rubric_version,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        findings: parseJsonValue(row.findings, []),
+        recommendations: parseJsonValue(row.recommendations, []),
+        verification_status: "incomplete",
+        verified: false,
+        limitation: "Stored evaluation runs are revision-scoped but are not cryptographically bound to a release manifest or independently verified suite provenance.",
+      }));
+      return res.json({ success: true, release_id: release.id,
+        manifest_digest: release.manifest_digest, evaluations,
+        approval_eligible: false, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_release_evaluations_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_release_evaluations_failed", "Unable to load release evaluation evidence");
     }
   });
 
