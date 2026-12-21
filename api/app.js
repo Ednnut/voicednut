@@ -8689,6 +8689,27 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
       }
       const requestBody = isPlainObject(bodyInput) ? bodyInput : {};
       const updates = { ...requestBody };
+      const expectedVersion = requestBody.expected_version;
+      delete updates.expected_version;
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+        return {
+          ok: false,
+          status: 400,
+          data: { success: false, error: "expected_version must be a positive integer" },
+        };
+      }
+      if (Number(existing.version) !== expectedVersion) {
+        return {
+          ok: false,
+          status: 409,
+          data: {
+            success: false,
+            error: "call_script_version_conflict",
+            expected_version: expectedVersion,
+            current_version: Number(existing.version) || 1,
+          },
+        };
+      }
       if (updates.name !== undefined) {
         const normalizedName = normalizeCallTemplateName(updates.name);
         if (!normalizedName) {
@@ -8795,28 +8816,34 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
       Object.assign(updates, objectiveMetadata.normalized);
       warnings = [...warnings, ...objectiveMetadata.warnings];
 
-      const updatedRows = await db.updateCallTemplate(scriptId, updates);
-      if (!updatedRows) {
-        return {
-          ok: false,
-          status: 404,
-          data: { success: false, error: "Script not found" },
-        };
-      }
       const previousLifecycle = normalizeCallScriptLifecycleState(
         existing.lifecycle_state,
         "draft",
       );
-      if (["review", "approved", "live"].includes(previousLifecycle)) {
-        await db.setCallTemplateLifecycle(scriptId, {
-          lifecycle_state: "draft",
-          submitted_for_review_at: null,
-          reviewed_at: null,
-          reviewed_by: null,
-          review_note: null,
-          live_at: null,
-          live_by: null,
-        });
+      const actor = getMiniAppScriptActor(options);
+      const updatedRows = await db.updateCallTemplate(
+        scriptId,
+        updates,
+        expectedVersion,
+        previousLifecycle,
+        {
+          type: ["review", "approved", "live"].includes(previousLifecycle)
+            ? "script_updated_reset_to_draft"
+            : "script_updated",
+          actor_id: actor,
+          actor_source: "miniapp_bridge",
+          details: {
+            changed_fields: Object.keys(updates).sort(),
+            ...(previousLifecycle !== "draft" ? { previous_state: previousLifecycle } : {}),
+          },
+        },
+      );
+      if (!updatedRows) {
+        return {
+          ok: false,
+          status: 409,
+          data: { success: false, error: "call_script_version_or_lifecycle_conflict" },
+        };
       }
       const script = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
       if (inboundDefaultScriptId === scriptId) {
@@ -8849,6 +8876,26 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
           data: { success: false, error: "Method not allowed for submit-review" },
         };
       }
+      const expectedVersion = bodyInput.expected_version;
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+        return {
+          ok: false,
+          status: 400,
+          data: { success: false, error: "expected_version must be a positive integer" },
+        };
+      }
+      if (Number(existing.version) !== expectedVersion) {
+        return {
+          ok: false,
+          status: 409,
+          data: {
+            success: false,
+            error: "call_script_version_conflict",
+            expected_version: expectedVersion,
+            current_version: Number(existing.version) || 1,
+          },
+        };
+      }
       if (!existing.prompt || !existing.first_message) {
         return {
           ok: false,
@@ -8873,14 +8920,40 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
           },
         };
       }
+      const evidence = await getValidCallScriptReleaseEvidence(existing);
+      if (!evidence) {
+        return {
+          ok: false,
+          status: 409,
+          data: { success: false, error: "call_script_release_evidence_required" },
+        };
+      }
       if (lifecycleState === "draft") {
-        await db.setCallTemplateLifecycle(scriptId, {
-          lifecycle_state: "review",
-          submitted_for_review_at: new Date().toISOString(),
-          reviewed_at: null,
-          reviewed_by: null,
-          review_note: null,
+        const actor = getMiniAppScriptActor(options);
+        const changed = await db.transitionCallTemplateLifecycle(scriptId, {
+          expectedVersion,
+          expectedState: "draft",
+          updates: {
+            lifecycle_state: "review",
+            submitted_for_review_at: new Date().toISOString(),
+            reviewed_at: null,
+            reviewed_by: null,
+            review_note: null,
+          },
+          event: {
+            type: "submitted_for_review",
+            actor_id: actor,
+            actor_source: "miniapp_bridge",
+            details: { test_run_id: evidence.test_run_id },
+          },
         });
+        if (!changed) {
+          return {
+            ok: false,
+            status: 409,
+            data: { success: false, error: "call_script_lifecycle_conflict" },
+          };
+        }
       }
       const updated = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
       return {
@@ -8902,11 +8975,31 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
         };
       }
       const decision = String(bodyInput?.decision || "").trim().toLowerCase();
+      const expectedVersion = bodyInput.expected_version;
       if (!["approve", "reject"].includes(decision)) {
         return {
           ok: false,
           status: 400,
           data: { success: false, error: "decision must be approve or reject" },
+        };
+      }
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+        return {
+          ok: false,
+          status: 400,
+          data: { success: false, error: "expected_version must be a positive integer" },
+        };
+      }
+      if (Number(existing.version) !== expectedVersion) {
+        return {
+          ok: false,
+          status: 409,
+          data: {
+            success: false,
+            error: "call_script_version_conflict",
+            expected_version: expectedVersion,
+            current_version: Number(existing.version) || 1,
+          },
         };
       }
       const lifecycleState = normalizeCallScriptLifecycleState(
@@ -8923,25 +9016,51 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
           },
         };
       }
+      if (decision === "approve" && !(await getValidCallScriptReleaseEvidence(existing))) {
+        return {
+          ok: false,
+          status: 409,
+          data: { success: false, error: "call_script_release_evidence_required" },
+        };
+      }
       const note = bodyInput?.note ?? null;
+      if (note !== null && typeof note !== "string") {
+        return { ok: false, status: 400, data: { success: false, error: "note must be a string or null" } };
+      }
       const actor = getMiniAppScriptActor(options);
-      if (decision === "approve") {
-        await db.setCallTemplateLifecycle(scriptId, {
+      const updates = decision === "approve"
+        ? {
           lifecycle_state: "approved",
           reviewed_at: new Date().toISOString(),
           reviewed_by: actor,
-          review_note: note,
-        });
-      } else {
-        await db.setCallTemplateLifecycle(scriptId, {
+          review_note: note === null ? null : note.slice(0, 500),
+        }
+        : {
           lifecycle_state: "draft",
           reviewed_at: new Date().toISOString(),
           reviewed_by: actor,
           review_note:
             note === null || note === undefined || String(note).trim() === ""
               ? "Returned to draft during review."
-              : note,
-        });
+              : note.slice(0, 500),
+        };
+      const changed = await db.transitionCallTemplateLifecycle(scriptId, {
+        expectedVersion,
+        expectedState: "review",
+        updates,
+        event: {
+          type: decision === "approve" ? "approved" : "rejected",
+          actor_id: actor,
+          actor_source: "miniapp_bridge",
+          details: { decision },
+        },
+      });
+      if (!changed) {
+        return {
+          ok: false,
+          status: 409,
+          data: { success: false, error: "call_script_lifecycle_conflict" },
+        };
       }
       const updated = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
       return {
@@ -8963,6 +9082,26 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
           data: { success: false, error: "Method not allowed for promote-live" },
         };
       }
+      const expectedVersion = bodyInput.expected_version;
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+        return {
+          ok: false,
+          status: 400,
+          data: { success: false, error: "expected_version must be a positive integer" },
+        };
+      }
+      if (Number(existing.version) !== expectedVersion) {
+        return {
+          ok: false,
+          status: 409,
+          data: {
+            success: false,
+            error: "call_script_version_conflict",
+            expected_version: expectedVersion,
+            current_version: Number(existing.version) || 1,
+          },
+        };
+      }
       const lifecycleState = normalizeCallScriptLifecycleState(
         existing.lifecycle_state,
         "draft",
@@ -8978,7 +9117,27 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
         };
       }
       if (lifecycleState !== "live") {
-        await db.promoteCallTemplateLive(scriptId, getMiniAppScriptActor(options));
+        const actor = getMiniAppScriptActor(options);
+        const releaseEvidence = await getValidCallScriptReleaseEvidence(existing);
+        if (!releaseEvidence) {
+          return {
+            ok: false,
+            status: 409,
+            data: { success: false, error: "call_script_release_evidence_required" },
+          };
+        }
+        const promoted = await db.promoteCallTemplateLiveIfVersion(
+          scriptId,
+          { actor_id: actor, actor_source: "miniapp_bridge" },
+          expectedVersion,
+        );
+        if (!promoted) {
+          return {
+            ok: false,
+            status: 409,
+            data: { success: false, error: "call_script_lifecycle_conflict" },
+          };
+        }
       }
       const updated = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
       return {
@@ -9022,12 +9181,34 @@ async function runMiniAppCallScriptLocalBridgeInternal(options = {}) {
         existing.first_message || "",
         variables,
       );
+      const simulatedAgentVersion = await getCallScriptExpectedAgentVersion(existing);
+      const validationStatus = missingVariables.length === 0
+        && Boolean(String(existing.prompt || "").trim())
+        && Boolean(String(existing.first_message || "").trim())
+        ? "passed"
+        : "failed";
+      const testRunId = crypto.randomUUID();
+      await db.createCallTemplateTestRun({
+        run_id: testRunId,
+        template_id: scriptId,
+        template_version: Number(existing.version) || 1,
+        speko_agent_id: String(existing.speko_agent_id || "").trim() || null,
+        speko_agent_version: simulatedAgentVersion,
+        validation_type: "template_render",
+        status: validationStatus,
+        required_variable_count: requiredVariables.length,
+        missing_variable_count: missingVariables.length,
+      });
       return {
         ok: true,
         status: 200,
         data: {
           success: true,
           simulation: {
+            test_run_id: testRunId,
+            validation_type: "template_render",
+            validation_status: validationStatus,
+            validation_note: "Deterministic template rendering only; not a conversational or production call evaluation.",
             script_id: existing.id,
             script_name: existing.name,
             lifecycle_state: existing.lifecycle_state,
@@ -20406,8 +20587,12 @@ function buildMiniAppActionSpec(action, payload = {}) {
 
   if (normalizedAction === "callscript.update") {
     const scriptId = Number(input.id || input.script_id || input.scriptId);
+    const expectedVersion = Number(input.expected_version ?? input.expectedVersion);
     if (!Number.isFinite(scriptId) || scriptId <= 0) {
       return { error: "Valid script id is required" };
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return { error: "expected_version must be a positive integer" };
     }
     const updates = {};
     if (input.name !== undefined) updates.name = String(input.name || "").trim();
@@ -20443,6 +20628,7 @@ function buildMiniAppActionSpec(action, payload = {}) {
     if (Object.keys(updates).length === 0) {
       return { error: "At least one script field must be provided for update" };
     }
+    updates.expected_version = expectedVersion;
     return {
       capability: "caller_flags_manage",
       method: "PUT",
@@ -20453,19 +20639,24 @@ function buildMiniAppActionSpec(action, payload = {}) {
 
   if (normalizedAction === "callscript.submit_review") {
     const scriptId = Number(input.id || input.script_id || input.scriptId);
+    const expectedVersion = Number(input.expected_version ?? input.expectedVersion);
     if (!Number.isFinite(scriptId) || scriptId <= 0) {
       return { error: "Valid script id is required" };
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return { error: "expected_version must be a positive integer" };
     }
     return {
       capability: "caller_flags_manage",
       method: "POST",
       path: `/api/call-scripts/${Math.trunc(scriptId)}/submit-review`,
-      body: {},
+      body: { expected_version: expectedVersion },
     };
   }
 
   if (normalizedAction === "callscript.review") {
     const scriptId = Number(input.id || input.script_id || input.scriptId);
+    const expectedVersion = Number(input.expected_version ?? input.expectedVersion);
     const decision = String(input.decision || "").trim().toLowerCase();
     const note = input.note === undefined ? null : String(input.note || "");
     if (!Number.isFinite(scriptId) || scriptId <= 0) {
@@ -20474,11 +20665,15 @@ function buildMiniAppActionSpec(action, payload = {}) {
     if (!["approve", "reject"].includes(decision)) {
       return { error: "decision must be approve or reject" };
     }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return { error: "expected_version must be a positive integer" };
+    }
     return {
       capability: "caller_flags_manage",
       method: "POST",
       path: `/api/call-scripts/${Math.trunc(scriptId)}/review`,
       body: {
+        expected_version: expectedVersion,
         decision,
         note,
       },
@@ -20487,14 +20682,18 @@ function buildMiniAppActionSpec(action, payload = {}) {
 
   if (normalizedAction === "callscript.promote_live") {
     const scriptId = Number(input.id || input.script_id || input.scriptId);
+    const expectedVersion = Number(input.expected_version ?? input.expectedVersion);
     if (!Number.isFinite(scriptId) || scriptId <= 0) {
       return { error: "Valid script id is required" };
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return { error: "expected_version must be a positive integer" };
     }
     return {
       capability: "caller_flags_manage",
       method: "POST",
       path: `/api/call-scripts/${Math.trunc(scriptId)}/promote-live`,
-      body: {},
+      body: { expected_version: expectedVersion },
     };
   }
 
@@ -24385,7 +24584,7 @@ async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
       ) }
       : {}),
     ...(Array.isArray(details.scriptBindings)
-      ? { script_bindings: details.scriptBindings.slice(0, 50).flatMap((binding) => {
+      ? { script_bindings: details.scriptBindings.slice(0, 500).flatMap((binding) => {
         const scriptId = String(binding?.script_id || "");
         const version = binding?.version;
         const lifecycleState = String(binding?.lifecycle_state || "").toLowerCase();
@@ -24395,8 +24594,29 @@ async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
         return [{ script_id: scriptId, version, lifecycle_state: lifecycleState }];
       }) }
       : {}),
+    ...(Number.isSafeInteger(details.scriptBindingsTotal) && details.scriptBindingsTotal >= 0
+      ? { script_bindings_total: details.scriptBindingsTotal }
+      : {}),
+    ...(details.scriptBindingsTruncated === true || details.scriptBindingsTotal > 500
+      ? { script_bindings_truncated: true }
+      : {}),
     ...(Array.isArray(details.findingKeys)
       ? { finding_keys: [...new Set(details.findingKeys.filter((key) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key)))].slice(0, 50) }
+      : {}),
+    ...(typeof details.snapshotFingerprint === "string" && /^[a-f0-9]{64}$/.test(details.snapshotFingerprint)
+      ? { snapshot_fingerprint: details.snapshotFingerprint }
+      : {}),
+    ...(typeof details.relatedRequestId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(details.relatedRequestId)
+      ? { related_request_id: details.relatedRequestId }
+      : {}),
+    ...(new Set(["confirmed_succeeded", "confirmed_not_applied", "unresolved"]).has(details.reconciliationOutcome)
+      ? { reconciliation_outcome: details.reconciliationOutcome }
+      : {}),
+    ...(Number.isSafeInteger(details.observedLiveVersion) && details.observedLiveVersion > 0
+      ? { observed_live_version: details.observedLiveVersion }
+      : {}),
+    ...(Number.isSafeInteger(details.observedDraftVersion) && details.observedDraftVersion > 0
+      ? { observed_draft_version: details.observedDraftVersion }
       : {}),
     ...(details.errorCode
       ? { error_code: String(details.errorCode).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 100) }
@@ -24458,10 +24678,17 @@ app.get("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, as
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
     return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
   }
-  const requestedLimit = Number.parseInt(req.query?.limit, 10);
-  const limit = Number.isFinite(requestedLimit)
-    ? Math.max(1, Math.min(50, requestedLimit))
-    : 10;
+  const rawLimit = req.query?.limit;
+  const requestedLimit = rawLimit === undefined ? 10 : Number(rawLimit);
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 50) {
+    return res.status(400).json({ success: false, error: "speko_invalid_evaluation_limit" });
+  }
+  const limit = requestedLimit;
+  const rawCursor = req.query?.cursor;
+  const offset = rawCursor === undefined ? 0 : Number(rawCursor);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > 5000) {
+    return res.status(400).json({ success: false, error: "speko_invalid_evaluation_cursor" });
+  }
   try {
     const reports = await listRecentSpekoAgentEvaluationReports(500);
     const versionNumber = req.query?.version_number === undefined
@@ -24472,10 +24699,11 @@ app.get("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, as
     }
     const filtered = reports
       .filter((report) => report.agent_id === agentId)
-      .filter((report) => versionNumber === null || report.version_number === versionNumber)
-      .slice(0, limit);
+      .filter((report) => versionNumber === null || report.version_number === versionNumber);
+    const page = filtered.slice(offset, offset + limit);
+    const nextCursor = offset + page.length < filtered.length ? String(offset + page.length) : null;
     res.set("Cache-Control", "no-store");
-    return res.json({ success: true, reports: filtered });
+    return res.json({ success: true, reports: page, next_cursor: nextCursor });
   } catch (error) {
     console.error("Failed to read Speko agent evaluation reports:", {
       code: error?.code || "speko_agent_evaluation_read_failed",
@@ -24582,10 +24810,13 @@ app.post("/admin/speko/agents/:agentId/readiness-acknowledgements", requireAdmin
     return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
   }
   const keys = req.body?.finding_keys;
+  const snapshotFingerprint = req.body?.snapshot_fingerprint;
   if (!Array.isArray(keys)
     || keys.length < 1
     || keys.length > 50
-    || keys.some((key) => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))) {
+    || keys.some((key) => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))
+    || typeof snapshotFingerprint !== "string"
+    || !/^[a-f0-9]{64}$/.test(snapshotFingerprint)) {
     return res.status(400).json({ success: false, error: "speko_invalid_readiness_acknowledgements" });
   }
   const reviewedVersion = req.body?.live_version;
@@ -24598,12 +24829,41 @@ app.post("/admin/speko/agents/:agentId/readiness-acknowledgements", requireAdmin
     agentId,
     reviewedVersion,
     findingKeys: [...new Set(keys)].slice(0, 50),
+    snapshotFingerprint,
   });
   if (!saved) {
     return res.status(503).json({ success: false, error: "speko_readiness_acknowledgement_store_failed" });
   }
   res.set("Cache-Control", "no-store");
   return res.status(201).json({ success: true, acknowledged_count: new Set(keys).size });
+});
+
+app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params?.agentId || "").trim();
+  const requestId = String(req.body?.related_request_id || "").trim();
+  const outcome = req.body?.outcome;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)
+    || !/^[A-Za-z0-9._:-]{1,128}$/.test(requestId)
+    || !new Set(["confirmed_succeeded", "confirmed_not_applied", "unresolved"]).has(outcome)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_lifecycle_reconciliation" });
+  }
+  const observedLiveVersion = req.body?.observed_live_version;
+  const observedDraftVersion = req.body?.observed_draft_version;
+  if ((observedLiveVersion !== undefined && (!Number.isSafeInteger(observedLiveVersion) || observedLiveVersion < 1))
+    || (observedDraftVersion !== undefined && (!Number.isSafeInteger(observedDraftVersion) || observedDraftVersion < 1))) {
+    return res.status(400).json({ success: false, error: "speko_invalid_reconciliation_version" });
+  }
+  const saved = await recordSpekoAgentLifecycleEvent(req, "reconciled", {
+    operation: "reconcile",
+    agentId,
+    relatedRequestId: requestId,
+    reconciliationOutcome: outcome,
+    observedLiveVersion,
+    observedDraftVersion,
+  });
+  if (!saved) return res.status(503).json({ success: false, error: "speko_lifecycle_reconciliation_store_failed" });
+  res.set("Cache-Control", "no-store");
+  return res.status(201).json({ success: true, outcome });
 });
 
 app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res) => {
@@ -24629,12 +24889,12 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
   const queryFilters = {
     status: {
       value: req.query?.status,
-      allowed: new Set(["started", "succeeded", "failed", "uncertain", "acknowledged"]),
+      allowed: new Set(["started", "succeeded", "failed", "uncertain", "acknowledged", "reconciled"]),
       error: "invalid_audit_status",
     },
     operation: {
       value: req.query?.operation,
-      allowed: new Set(["create", "draft_update", "deploy", "rollback", "readiness_review"]),
+      allowed: new Set(["create", "draft_update", "deploy", "rollback", "readiness_review", "reconcile"]),
       error: "invalid_audit_operation",
     },
     reason_code: {
@@ -24742,7 +25002,14 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
         "evaluation_report_id",
         "release_checks",
         "script_bindings",
+        "script_bindings_total",
+        "script_bindings_truncated",
         "finding_keys",
+        "snapshot_fingerprint",
+        "related_request_id",
+        "reconciliation_outcome",
+        "observed_live_version",
+        "observed_draft_version",
         "error_code",
       ]);
       const allowedDraftFields = new Set([
@@ -24772,6 +25039,9 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
           "target_version",
           "resulting_version",
           "draft_version",
+          "script_bindings_total",
+          "observed_live_version",
+          "observed_draft_version",
         ].includes(field) && Number.isSafeInteger(details[field])) {
           safeDetails[field] = details[field];
         } else if (field === "release_gate_passed" && details[field] === true) {
@@ -24787,7 +25057,7 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
               .map((key) => [key, true]),
           );
         } else if (field === "script_bindings" && Array.isArray(details[field])) {
-          safeDetails[field] = details[field].slice(0, 50).flatMap((binding) => {
+          safeDetails[field] = details[field].slice(0, 500).flatMap((binding) => {
             const scriptId = String(binding?.script_id || "");
             const version = binding?.version;
             const lifecycleState = String(binding?.lifecycle_state || "").toLowerCase();
@@ -24796,9 +25066,22 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
               || !["draft", "review", "approved", "live"].includes(lifecycleState)) return [];
             return [{ script_id: scriptId, version, lifecycle_state: lifecycleState }];
           });
+        } else if (field === "script_bindings_truncated" && details[field] === true) {
+          safeDetails[field] = true;
+        } else if (field === "reconciliation_outcome"
+          && ["confirmed_succeeded", "confirmed_not_applied", "unresolved"].includes(details[field])) {
+          safeDetails[field] = details[field];
+        } else if (field === "related_request_id"
+          && typeof details[field] === "string"
+          && /^[A-Za-z0-9._:-]{1,128}$/.test(details[field])) {
+          safeDetails[field] = details[field];
         } else if (field === "finding_keys" && Array.isArray(details[field])) {
           safeDetails.finding_keys = [...new Set(details[field]
             .filter((entry) => typeof entry === "string" && /^[a-f0-9]{64}$/.test(entry)))].slice(0, 50);
+        } else if (field === "snapshot_fingerprint"
+          && typeof details[field] === "string"
+          && /^[a-f0-9]{64}$/.test(details[field])) {
+          safeDetails.snapshot_fingerprint = details[field];
         } else if (typeof details[field] === "string") {
           safeDetails[field] = details[field].replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 128);
         }
@@ -24888,6 +25171,10 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
     evaluationReportId: String(releaseGate.evaluation_report_id || ""),
     releaseChecks: releaseGate,
     scriptBindings: Array.isArray(releaseGate.script_bindings) ? releaseGate.script_bindings : [],
+    scriptBindingsTotal: Number.isSafeInteger(releaseGate.script_bindings_total)
+      ? releaseGate.script_bindings_total
+      : Array.isArray(releaseGate.script_bindings) ? releaseGate.script_bindings.length : 0,
+    scriptBindingsTruncated: releaseGate.script_bindings_truncated === true,
   };
   await recordSpekoAgentLifecycleEvent(req, "started", auditContext);
   try {
@@ -26358,7 +26645,8 @@ async function getValidCallScriptReleaseEvidence(script) {
   if (
     !evidence
     || Number(evidence.tested_script_version) !== scriptVersion
-    || !/^[A-Za-z0-9._:/-]{1,160}$/.test(String(evidence.test_reference || ""))
+    || typeof evidence.test_run_id !== "string"
+    || evidence.source !== "api_verified_template_simulation"
     || !CALL_SCRIPT_RELEASE_CHECKS.every((key) => (
       evidence.checks?.[key]?.confirmed === true
       && typeof evidence.checks[key].confirmed_at === "string"
@@ -26369,10 +26657,33 @@ async function getValidCallScriptReleaseEvidence(script) {
     return null;
   }
   const expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
+  const agentId = String(script?.speko_agent_id || "").trim();
+  if (agentId) {
+    const compatibility = await getSpekoVoiceAdapter().validateAgentModelCatalog(
+      agentId,
+      { phoneCall: true },
+    );
+    if (compatibility?.status !== "valid") return null;
+  }
   const testedAgentVersion = evidence.tested_agent_version === null
     ? null
     : Number(evidence.tested_agent_version);
   if (testedAgentVersion !== expectedAgentVersion) {
+    return null;
+  }
+  const testRun = await db.getCallTemplateTestRun(evidence.test_run_id);
+  if (
+    !testRun
+    || Number(testRun.template_id) !== Number(script.id)
+    || Number(testRun.template_version) !== scriptVersion
+    || testRun.status !== "passed"
+    || testRun.validation_type !== "template_render"
+    || Number(testRun.missing_variable_count) !== 0
+    || String(testRun.speko_agent_id || "") !== String(script.speko_agent_id || "")
+    || (testRun.speko_agent_version == null
+      ? null
+      : Number(testRun.speko_agent_version)) !== expectedAgentVersion
+  ) {
     return null;
   }
   const rollbackVersion = evidence.rollback_script_version;
@@ -26386,48 +26697,52 @@ async function getValidCallScriptReleaseEvidence(script) {
     const rollbackSnapshot = parseCallTemplateVersionSnapshot(rollbackSnapshotRow);
     if (!rollbackSnapshot) return null;
     const rollbackAgentId = String(rollbackSnapshot.speko_agent_id || "").trim();
-    const rollbackAgentVersion = Number.isSafeInteger(Number(rollbackSnapshot.speko_agent_version))
-      && Number(rollbackSnapshot.speko_agent_version) > 0
-      ? Number(rollbackSnapshot.speko_agent_version)
-      : null;
+    const rollbackAgentVersion = await getCallScriptExpectedAgentVersion(rollbackSnapshot);
     const attestedRollbackAgentVersion = evidence.rollback_agent_version === null
       ? null
       : Number(evidence.rollback_agent_version);
     if (attestedRollbackAgentVersion !== rollbackAgentVersion) return null;
-    if (rollbackAgentId && rollbackAgentVersion !== null) {
-      const result = await getSpekoVoiceAdapter().listAgentVersions(rollbackAgentId);
-      const records = Array.isArray(result)
-        ? result
-        : Array.isArray(result?.versions)
-          ? result.versions
-          : null;
-      if (!records || !records.some((record) => Number(record?.version_number) === rollbackAgentVersion)) {
-        return null;
-      }
-    }
+    if (rollbackAgentId && rollbackAgentVersion === null) return null;
   }
   return evidence;
 }
 
 async function getCallScriptRollbackOptions(scriptId, currentVersion) {
   const versions = await db.listCallTemplateVersions(scriptId, 50);
-  return versions
-    .map((row) => {
-      const version = Number(row.version);
-      const snapshot = parseCallTemplateVersionSnapshot(row);
-      if (!Number.isSafeInteger(version) || version < 1 || version >= currentVersion || !snapshot) {
-        return null;
+  const resolvedAgentVersions = new Map();
+  const rollbackOptions = [];
+  for (const row of versions) {
+    const version = Number(row.version);
+    const snapshot = parseCallTemplateVersionSnapshot(row);
+    if (!Number.isSafeInteger(version) || version < 1 || version >= currentVersion || !snapshot) {
+      continue;
+    }
+    const agentId = String(snapshot.speko_agent_id || "").trim() || null;
+    let agentVersion = null;
+    if (agentId) {
+      const pinnedVersion = Number.isSafeInteger(Number(snapshot.speko_agent_version))
+        && Number(snapshot.speko_agent_version) > 0
+        ? Number(snapshot.speko_agent_version)
+        : null;
+      const cacheKey = `${agentId}:${pinnedVersion || "live"}`;
+      if (!resolvedAgentVersions.has(cacheKey)) {
+        resolvedAgentVersions.set(
+          cacheKey,
+          getCallScriptExpectedAgentVersion({
+            speko_agent_id: agentId,
+            speko_agent_version: pinnedVersion,
+          }),
+        );
       }
-      return {
-        version,
-        speko_agent_id: String(snapshot.speko_agent_id || "").trim() || null,
-        speko_agent_version: Number.isSafeInteger(Number(snapshot.speko_agent_version))
-          && Number(snapshot.speko_agent_version) > 0
-          ? Number(snapshot.speko_agent_version)
-          : null,
-      };
-    })
-    .filter(Boolean);
+      agentVersion = await resolvedAgentVersions.get(cacheKey);
+    }
+    rollbackOptions.push({
+      version,
+      speko_agent_id: agentId,
+      speko_agent_version: agentVersion,
+    });
+  }
+  return rollbackOptions;
 }
 
 // Call script endpoints for bot script management
@@ -26685,17 +27000,14 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
     const updates = { ...requestBody };
     const expectedVersion = requestBody.expected_version;
     delete updates.expected_version;
-    if (
-      expectedVersion !== undefined
-      && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
-    ) {
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
       failCallScriptMutationIdempotency(idempotency);
       return res.status(400).json({
         success: false,
         error: "expected_version must be a positive integer",
       });
     }
-    if (expectedVersion !== undefined && Number(existing.version) !== expectedVersion) {
+    if (Number(existing.version) !== expectedVersion) {
       failCallScriptMutationIdempotency(idempotency);
       return res.status(409).json({
         success: false,
@@ -26830,7 +27142,28 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
         });
       }
     }
-    const updated = await db.updateCallTemplate(scriptId, updates, expectedVersion);
+    const previousLifecycle = normalizeCallScriptLifecycleState(
+      existing.lifecycle_state,
+      "draft",
+    );
+    const actor = req.adminIdentity || {};
+    const updated = await db.updateCallTemplate(
+      scriptId,
+      updates,
+      expectedVersion,
+      previousLifecycle,
+      {
+        type: ["review", "approved", "live"].includes(previousLifecycle)
+          ? "script_updated_reset_to_draft"
+          : "script_updated",
+        actor_id: actor.actorId,
+        actor_source: actor.source,
+        details: {
+          changed_fields: Object.keys(updates).sort(),
+          ...(previousLifecycle !== "draft" ? { previous_state: previousLifecycle } : {}),
+        },
+      },
+    );
     if (!updated) {
       failCallScriptMutationIdempotency(idempotency);
       const current = await db.getCallTemplateById(scriptId);
@@ -26843,21 +27176,6 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
         } : {}),
       });
     }
-    const previousLifecycle = normalizeCallScriptLifecycleState(
-      existing.lifecycle_state,
-      "draft",
-    );
-    if (["review", "approved", "live"].includes(previousLifecycle)) {
-      await db.setCallTemplateLifecycle(scriptId, {
-        lifecycle_state: "draft",
-        submitted_for_review_at: null,
-        reviewed_at: null,
-        reviewed_by: null,
-        review_note: null,
-        live_at: null,
-        live_by: null,
-      });
-    }
     const script = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
@@ -26867,7 +27185,7 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
     }
     await persistCallTemplateVersionSnapshot(script, {
       reason: "update",
-      actor: req.headers?.["x-admin-user"] || null,
+      actor: actor.actorId || null,
     });
     const responseBody = {
       success: true,
@@ -27212,9 +27530,14 @@ app.post("/api/call-scripts/:id/rollback", requireAdminToken, async (req, res) =
   try {
     const scriptId = Number(req.params.id);
     const version = Number(req.body?.version);
-    if (!Number.isFinite(scriptId)) {
+    const expectedVersion = req.body?.expected_version;
+    if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
       failCallScriptMutationIdempotency(idempotency);
       return res.status(400).json({ success: false, error: "Invalid script id" });
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      failCallScriptMutationIdempotency(idempotency);
+      return res.status(400).json({ success: false, error: "expected_version must be a positive integer" });
     }
     if (!Number.isFinite(version) || version < 1) {
       failCallScriptMutationIdempotency(idempotency);
@@ -27229,6 +27552,15 @@ app.post("/api/call-scripts/:id/rollback", requireAdminToken, async (req, res) =
     if (!existing) {
       failCallScriptMutationIdempotency(idempotency);
       return res.status(404).json({ success: false, error: "Script not found" });
+    }
+    if (Number(existing.version) !== expectedVersion) {
+      failCallScriptMutationIdempotency(idempotency);
+      return res.status(409).json({
+        success: false,
+        error: "call_script_version_conflict",
+        expected_version: expectedVersion,
+        current_version: Number(existing.version) || 1,
+      });
     }
     const versionRow = await db.getCallTemplateVersion(scriptId, version);
     if (!versionRow) {
@@ -27245,24 +27577,33 @@ app.post("/api/call-scripts/:id/rollback", requireAdminToken, async (req, res) =
     }
     const rollbackPayload = { ...snapshot };
     delete rollbackPayload.lifecycle_state;
-    const updatedRows = await db.updateCallTemplate(scriptId, rollbackPayload);
-    if (!updatedRows) {
-      failCallScriptMutationIdempotency(idempotency);
-      return res.status(404).json({ success: false, error: "Script not found" });
-    }
     const previousLifecycle = normalizeCallScriptLifecycleState(
       existing.lifecycle_state,
       "draft",
     );
-    if (["review", "approved", "live"].includes(previousLifecycle)) {
-      await db.setCallTemplateLifecycle(scriptId, {
-        lifecycle_state: "draft",
-        submitted_for_review_at: null,
-        reviewed_at: null,
-        reviewed_by: null,
-        review_note: null,
-        live_at: null,
-        live_by: null,
+    const actor = req.adminIdentity || {};
+    const updatedRows = await db.updateCallTemplate(
+      scriptId,
+      rollbackPayload,
+      expectedVersion,
+      previousLifecycle,
+      {
+        type: "version_restored",
+        actor_id: actor.actorId,
+        actor_source: actor.source,
+        details: { restored_from_version: version },
+      },
+    );
+    if (!updatedRows) {
+      failCallScriptMutationIdempotency(idempotency);
+      const current = await db.getCallTemplateById(scriptId);
+      return res.status(current ? 409 : 404).json({
+        success: false,
+        error: current ? "call_script_version_or_lifecycle_conflict" : "Script not found",
+        ...(current ? {
+          expected_version: expectedVersion,
+          current_version: Number(current.version) || 1,
+        } : {}),
       });
     }
     const script = normalizeScriptTemplateRecord(
@@ -27270,7 +27611,7 @@ app.post("/api/call-scripts/:id/rollback", requireAdminToken, async (req, res) =
     );
     await persistCallTemplateVersionSnapshot(script, {
       reason: `rollback_to_v${version}`,
-      actor: req.headers?.["x-admin-user"] || null,
+      actor: actor.actorId || null,
     });
     const responseBody = {
       success: true,
@@ -27297,9 +27638,10 @@ app.get("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
     const script = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
     if (!script) return res.status(404).json({ success: false, error: "Script not found" });
     const expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
-    const [row, rollbackVersions] = await Promise.all([
+    const [row, rollbackVersions, testRuns] = await Promise.all([
       db.getCallTemplateReleaseEvidence(scriptId, Number(script.version)),
       getCallScriptRollbackOptions(scriptId, Number(script.version)),
+      db.listCallTemplateTestRuns(scriptId, Number(script.version), 20),
     ]);
     res.set("Cache-Control", "no-store");
     return res.json({
@@ -27308,6 +27650,16 @@ app.get("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
       current_script_version: Number(script.version) || 1,
       expected_agent_version: expectedAgentVersion,
       rollback_versions: rollbackVersions,
+      test_runs: testRuns.map((run) => ({
+        run_id: run.run_id,
+        status: run.status,
+        validation_type: run.validation_type,
+        template_version: Number(run.template_version),
+        speko_agent_version: run.speko_agent_version == null ? null : Number(run.speko_agent_version),
+        required_variable_count: Number(run.required_variable_count) || 0,
+        missing_variable_count: Number(run.missing_variable_count) || 0,
+        created_at: run.created_at || null,
+      })),
       initial_release_without_rollback_allowed: Number(script.version) === 1,
     });
   } catch (error) {
@@ -27329,8 +27681,7 @@ app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
   const body = isPlainObject(req.body) ? req.body : {};
   const allowedFields = new Set([
     "expected_script_version",
-    "test_reference",
-    "tested_agent_version",
+    "test_run_id",
     "rollback_script_version",
     "rollback_agent_version",
     "initial_release_no_rollback",
@@ -27342,13 +27693,11 @@ app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
   if (
     !Number.isSafeInteger(body.expected_script_version)
     || body.expected_script_version < 1
-    || typeof body.test_reference !== "string"
-    || !/^[A-Za-z0-9._:/-]{1,160}$/.test(body.test_reference)
+    || typeof body.test_run_id !== "string"
+    || !/^[a-f0-9-]{36}$/i.test(body.test_run_id)
     || !isPlainObject(body.checks)
     || Object.keys(body.checks).some((key) => !CALL_SCRIPT_RELEASE_CHECKS.includes(key))
     || !CALL_SCRIPT_RELEASE_CHECKS.every((key) => body.checks[key] === true)
-    || (body.tested_agent_version !== null
-      && (!Number.isSafeInteger(body.tested_agent_version) || body.tested_agent_version < 1))
     || (body.rollback_agent_version !== null
       && (!Number.isSafeInteger(body.rollback_agent_version) || body.rollback_agent_version < 1))
     || (body.rollback_script_version !== null
@@ -27372,11 +27721,20 @@ app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
     }
 
     const expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
-    if (body.tested_agent_version !== expectedAgentVersion) {
+    const testRun = await db.getCallTemplateTestRun(body.test_run_id);
+    if (
+      !testRun
+      || Number(testRun.template_id) !== scriptId
+      || Number(testRun.template_version) !== currentScriptVersion
+      || testRun.status !== "passed"
+      || testRun.validation_type !== "template_render"
+      || Number(testRun.missing_variable_count) !== 0
+      || String(testRun.speko_agent_id || "") !== String(script.speko_agent_id || "")
+      || (testRun.speko_agent_version == null ? null : Number(testRun.speko_agent_version)) !== expectedAgentVersion
+    ) {
       return res.status(409).json({
         success: false,
-        error: "call_script_release_agent_version_conflict",
-        expected_agent_version: expectedAgentVersion,
+        error: "call_script_verified_test_run_required",
       });
     }
 
@@ -27401,21 +27759,9 @@ app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
         return res.status(409).json({ success: false, error: "call_script_rollback_target_unavailable" });
       }
       const snapshotAgentId = String(rollbackSnapshot.speko_agent_id || "").trim();
-      rollbackAgentVersion = Number.isSafeInteger(Number(rollbackSnapshot.speko_agent_version))
-        && Number(rollbackSnapshot.speko_agent_version) > 0
-        ? Number(rollbackSnapshot.speko_agent_version)
-        : null;
-      if (snapshotAgentId) {
-        const agentVersions = await getSpekoVoiceAdapter().listAgentVersions(snapshotAgentId);
-        const records = Array.isArray(agentVersions)
-          ? agentVersions
-          : Array.isArray(agentVersions?.versions)
-            ? agentVersions.versions
-            : [];
-        if (rollbackAgentVersion !== null
-          && !records.some((record) => Number(record?.version_number) === rollbackAgentVersion)) {
-          return res.status(409).json({ success: false, error: "call_script_rollback_agent_version_unavailable" });
-        }
+      rollbackAgentVersion = await getCallScriptExpectedAgentVersion(rollbackSnapshot);
+      if (snapshotAgentId && rollbackAgentVersion === null) {
+        return res.status(409).json({ success: false, error: "call_script_rollback_agent_version_unavailable" });
       }
       if (body.rollback_agent_version !== rollbackAgentVersion) {
         return res.status(409).json({
@@ -27442,13 +27788,14 @@ app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
     ]));
     const evidence = {
       tested_script_version: currentScriptVersion,
-      test_reference: body.test_reference,
-      tested_agent_version: expectedAgentVersion,
+      test_run_id: testRun.run_id,
+      test_run_status: testRun.status,
+      tested_agent_version: testRun.speko_agent_version == null ? null : Number(testRun.speko_agent_version),
       rollback_script_version: rollbackScriptVersion,
       rollback_agent_version: rollbackAgentVersion,
       initial_release_no_rollback: initialRelease,
       checks,
-      source: "operator_attested",
+      source: "api_verified_template_simulation",
     };
     await db.saveCallTemplateReleaseEvidence(scriptId, currentScriptVersion, evidence, {
       actor_id: actor.actorId,
@@ -27475,6 +27822,261 @@ app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
   }
 });
 
+app.get("/api/call-scripts/:id/release-readiness", requireAdminToken, async (req, res) => {
+  const scriptId = Number(req.params.id);
+  if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
+    return res.status(400).json({ success: false, error: "Invalid script id" });
+  }
+  try {
+    const script = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
+    if (!script) return res.status(404).json({ success: false, error: "Script not found" });
+    const version = Number(script.version) || 1;
+    const lifecycleState = normalizeCallScriptLifecycleState(script.lifecycle_state);
+    const blockers = [];
+    if (!String(script.prompt || "").trim()) blockers.push("script_prompt_missing");
+    if (!String(script.first_message || "").trim()) blockers.push("script_greeting_missing");
+
+    let expectedAgentVersion = null;
+    let agentVersionError = null;
+    let catalogValidationError = null;
+    let agentCompatibility = { status: "not_linked", checks: [] };
+    try {
+      expectedAgentVersion = await getCallScriptExpectedAgentVersion(script);
+    } catch (error) {
+      agentVersionError = error?.code || "linked_agent_version_unavailable";
+    }
+    if (String(script.speko_agent_id || "").trim()) {
+      try {
+        agentCompatibility = await getSpekoVoiceAdapter().validateAgentModelCatalog(
+          String(script.speko_agent_id).trim(),
+          { phoneCall: true },
+        );
+        if (agentCompatibility?.status === "invalid") {
+          blockers.push("linked_agent_catalog_incompatible");
+        } else if (agentCompatibility?.status !== "valid") {
+          blockers.push("linked_agent_catalog_validation_unavailable");
+        }
+      } catch (error) {
+        catalogValidationError = error?.code || "linked_agent_catalog_validation_unavailable";
+      }
+    }
+
+    const [testRuns, evidenceRow] = await Promise.all([
+      db.listCallTemplateTestRuns(scriptId, version, 20),
+      db.getCallTemplateReleaseEvidence(scriptId, version),
+    ]);
+    let rollbackVersions = [];
+    try {
+      rollbackVersions = await getCallScriptRollbackOptions(scriptId, version);
+    } catch (error) {
+      blockers.push(error?.code || "rollback_agent_version_unavailable");
+    }
+    const matchingTestRun = testRuns.find((run) => (
+      run.status === "passed"
+      && run.validation_type === "template_render"
+      && Number(run.missing_variable_count) === 0
+      && String(run.speko_agent_id || "") === String(script.speko_agent_id || "")
+      && (run.speko_agent_version == null ? null : Number(run.speko_agent_version)) === expectedAgentVersion
+    )) || null;
+    if (agentVersionError) blockers.push("linked_agent_version_unavailable");
+    if (catalogValidationError) blockers.push("linked_agent_catalog_validation_unavailable");
+    if (!matchingTestRun) blockers.push("verified_simulation_run_missing");
+    if (version > 1 && rollbackVersions.length === 0) blockers.push("rollback_target_missing");
+
+    const storedEvidence = parseCallScriptReleaseEvidence(evidenceRow);
+    let evidenceValid = false;
+    try {
+      evidenceValid = Boolean(await getValidCallScriptReleaseEvidence(script));
+    } catch (error) {
+      if (!agentVersionError) blockers.push(error?.code || "release_evidence_validation_unavailable");
+    }
+    if (!evidenceValid) blockers.push("release_attestations_incomplete_or_stale");
+
+    let nextAction = "none";
+    if (lifecycleState === "draft") {
+      if (agentCompatibility?.status === "invalid") nextAction = "resolve_agent_compatibility";
+      else if (agentCompatibility?.status !== "valid" && agentCompatibility?.status !== "not_linked") {
+        nextAction = "check_agent_compatibility";
+      } else if (!matchingTestRun) nextAction = "run_simulation";
+      else if (!evidenceValid) nextAction = "complete_release_checklist";
+      else nextAction = "submit_for_review";
+    } else if (lifecycleState === "review") {
+      nextAction = "review";
+    } else if (lifecycleState === "approved") {
+      nextAction = evidenceValid
+        && (agentCompatibility?.status === "valid" || agentCompatibility?.status === "not_linked")
+        ? "promote_live"
+        : "refresh_release_evidence";
+    }
+    const compatibilityValid = agentCompatibility?.status === "valid"
+      || agentCompatibility?.status === "not_linked";
+    const readinessStatus = lifecycleState === "live"
+      ? "live"
+      : (lifecycleState === "draft" && evidenceValid && matchingTestRun && compatibilityValid)
+        ? "ready_for_review"
+        : (lifecycleState === "approved" && evidenceValid && matchingTestRun && compatibilityValid)
+          ? "ready_for_promotion"
+          : "blocked";
+
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      script_id: scriptId,
+      script_version: version,
+      lifecycle_state: lifecycleState,
+      readiness_status: readinessStatus,
+      next_action: nextAction,
+      expected_agent_version: expectedAgentVersion,
+      agent_compatibility: {
+        status: agentCompatibility?.status || "unknown",
+        checks: Array.isArray(agentCompatibility?.checks)
+          ? agentCompatibility.checks.map((check) => ({
+            layer: String(check?.layer || "unknown"),
+            status: String(check?.status || "unknown"),
+          }))
+          : [],
+      },
+      verified_simulation: matchingTestRun ? {
+        run_id: matchingTestRun.run_id,
+        status: matchingTestRun.status,
+        created_at: matchingTestRun.created_at || null,
+      } : null,
+      rollback_target_count: rollbackVersions.length,
+      release_evidence_valid: evidenceValid,
+      release_evidence: storedEvidence ? {
+        test_run_id: storedEvidence.test_run_id || null,
+        rollback_script_version: storedEvidence.rollback_script_version ?? null,
+        rollback_agent_version: storedEvidence.rollback_agent_version ?? null,
+        checks: Object.fromEntries(CALL_SCRIPT_RELEASE_CHECKS.map((key) => [
+          key,
+          storedEvidence.checks?.[key]?.confirmed === true,
+        ])),
+      } : null,
+      blockers: Array.from(new Set(blockers)),
+      notes: [
+        "Verified simulation confirms deterministic template rendering and required variables only; it is not a conversational or production call evaluation.",
+        "Agent compatibility and version availability are checked against current provider data; historical provider configuration snapshots may be unavailable.",
+      ],
+    });
+  } catch (error) {
+    console.error("Failed to load call-script release readiness:", {
+      code: error?.code || "call_script_release_readiness_failed",
+    });
+    return res.status(error?.status || 500).json({
+      success: false,
+      error: error?.code || "call_script_release_readiness_failed",
+    });
+  }
+});
+
+app.get("/api/call-scripts/:id/governance-events", requireAdminToken, async (req, res) => {
+  const scriptId = Number(req.params.id);
+  const limit = req.query?.limit === undefined ? 50 : Number(req.query.limit);
+  if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
+    return res.status(400).json({ success: false, error: "Invalid script id" });
+  }
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    return res.status(400).json({ success: false, error: "limit must be between 1 and 100" });
+  }
+  try {
+    const script = await db.getCallTemplateById(scriptId);
+    if (!script) return res.status(404).json({ success: false, error: "Script not found" });
+    const rows = await db.listCallTemplateGovernanceEvents(scriptId, limit);
+    const events = rows.map((row) => {
+      let rawDetails = {};
+      try {
+        const parsed = JSON.parse(row.details || "{}");
+        if (isPlainObject(parsed)) rawDetails = parsed;
+      } catch (_error) {
+        rawDetails = {};
+      }
+      const eventType = String(row.event_type || "");
+      let details = {};
+      if (eventType === "release_evidence_saved" && isPlainObject(rawDetails.evidence_snapshot)) {
+        const evidence = rawDetails.evidence_snapshot;
+        const checks = {};
+        for (const key of CALL_SCRIPT_RELEASE_CHECKS) {
+          const check = evidence.checks?.[key];
+          if (!isPlainObject(check)) continue;
+          checks[key] = {
+            confirmed: check.confirmed === true,
+            actor_source: ["named_admin_token", "shared_admin_token"].includes(check.actor_source)
+              ? check.actor_source
+              : null,
+            confirmed_at: typeof check.confirmed_at === "string" ? check.confirmed_at : null,
+          };
+        }
+        details = {
+          evidence_snapshot: {
+            test_run_id: typeof evidence.test_run_id === "string" ? evidence.test_run_id : null,
+            test_run_status: evidence.test_run_status === "passed" ? "passed" : null,
+            tested_script_version: evidence.tested_script_version != null
+              && Number.isSafeInteger(Number(evidence.tested_script_version))
+              ? Number(evidence.tested_script_version)
+              : null,
+            tested_agent_version: evidence.tested_agent_version != null
+              && Number.isSafeInteger(Number(evidence.tested_agent_version))
+              ? Number(evidence.tested_agent_version)
+              : null,
+            rollback_script_version: evidence.rollback_script_version != null
+              && Number.isSafeInteger(Number(evidence.rollback_script_version))
+              ? Number(evidence.rollback_script_version)
+              : null,
+            rollback_agent_version: evidence.rollback_agent_version != null
+              && Number.isSafeInteger(Number(evidence.rollback_agent_version))
+              ? Number(evidence.rollback_agent_version)
+              : null,
+            initial_release_no_rollback: evidence.initial_release_no_rollback === true,
+            source: evidence.source === "api_verified_template_simulation"
+              ? evidence.source
+              : null,
+            checks,
+          },
+        };
+      } else if (eventType === "script_updated" || eventType === "script_updated_reset_to_draft") {
+        details = {
+          changed_fields: Array.isArray(rawDetails.changed_fields)
+            ? rawDetails.changed_fields
+              .filter((field) => typeof field === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(field))
+              .slice(0, 40)
+            : [],
+          ...(CALL_SCRIPT_GOVERNANCE_STATES.includes(rawDetails.previous_state)
+            ? { previous_state: rawDetails.previous_state }
+            : {}),
+        };
+      } else if (eventType === "submitted_for_review") {
+        details = {
+          test_run_id: typeof rawDetails.test_run_id === "string" ? rawDetails.test_run_id : null,
+        };
+      } else if (eventType === "approved" || eventType === "rejected") {
+        details = { decision: eventType === "approved" ? "approve" : "reject" };
+      } else if (eventType === "version_restored") {
+        details = {
+          restored_from_version: Number.isSafeInteger(Number(rawDetails.restored_from_version))
+            ? Number(rawDetails.restored_from_version)
+            : null,
+        };
+      }
+      return {
+        id: Number(row.id),
+        script_version: Number(row.template_version),
+        event_type: eventType,
+        actor_id: row.actor_id || null,
+        actor_source: row.actor_source || null,
+        details,
+        created_at: row.created_at || null,
+      };
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, script_id: scriptId, events });
+  } catch (error) {
+    console.error("Failed to load call-script governance events:", {
+      code: error?.code || "call_script_governance_events_failed",
+    });
+    return res.status(500).json({ success: false, error: "Failed to load script governance history" });
+  }
+});
+
 app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) => {
   const scriptId = Number(req.params.id);
   if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
@@ -27487,7 +28089,7 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
   try {
     const script = await db.getCallTemplateById(scriptId);
     if (!script) return res.status(404).json({ success: false, error: "Script not found" });
-    const rows = await db.getCallTemplateOutcomeAnalytics(scriptId, { hours, limit: 100 });
+    const rows = await db.getCallTemplateOutcomeAnalytics(scriptId, { hours });
     const versions = new Map();
     for (const row of rows) {
       const version = Number(row.script_version);
@@ -27502,6 +28104,8 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
         duration_weighted_seconds: 0,
         duration_count: 0,
         calls_missing_agent_version: 0,
+        dispositions: new Map(),
+        days: new Map(),
       };
       const calls = Math.max(0, Number(row.calls_total) || 0);
       const averageDuration = Number(row.average_duration_seconds);
@@ -27515,8 +28119,24 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
         aggregate.duration_weighted_seconds += averageDuration * durationCount;
         aggregate.duration_count += durationCount;
       }
-      if (!row.speko_agent_id || !row.speko_agent_version) {
-        aggregate.calls_missing_agent_version += calls;
+      aggregate.calls_missing_agent_version += Math.max(
+        0,
+        Number(row.calls_missing_agent_version) || 0,
+      );
+      const disposition = String(row.disposition || "unclassified");
+      if (/^[a-z][a-z0-9_]{0,63}$/.test(disposition)) {
+        aggregate.dispositions.set(
+          disposition,
+          (aggregate.dispositions.get(disposition) || 0) + calls,
+        );
+      }
+      const day = String(row.day || "");
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        const daily = aggregate.days.get(day) || { calls_total: 0, completed: 0, unsuccessful: 0 };
+        daily.calls_total += calls;
+        daily.completed += Math.max(0, Number(row.completed) || 0);
+        daily.unsuccessful += Math.max(0, Number(row.unsuccessful) || 0);
+        aggregate.days.set(day, daily);
       }
       versions.set(version, aggregate);
     }
@@ -27528,17 +28148,78 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
         suppressedVersionCount += 1;
         continue;
       }
+      const dispositionCounts = Array.from(aggregate.dispositions.entries())
+        .filter(([, count]) => count > 0);
+      const dispositionSuppressed = dispositionCounts.some(([, count]) => count < 5)
+        || (aggregate.calls_with_disposition > 0
+          && aggregate.calls_total - aggregate.calls_with_disposition > 0
+          && aggregate.calls_total - aggregate.calls_with_disposition < 5);
+      const visibleDispositions = dispositionSuppressed
+        ? []
+        : dispositionCounts.map(([disposition, count]) => ({ disposition, calls: count }));
+      visibleDispositions.sort((left, right) => right.calls - left.calls || left.disposition.localeCompare(right.disposition));
+      const trendSuppressed = Array.from(aggregate.days.values())
+        .some((counts) => counts.calls_total < 5);
+      const trends = trendSuppressed
+        ? []
+        : Array.from(aggregate.days.entries()).map(([day, counts]) => ({
+          day,
+          calls_total: counts.calls_total,
+          completed: counts.completed,
+          unsuccessful: counts.unsuccessful,
+          completion_rate_pct: Math.round((counts.completed / counts.calls_total) * 100),
+        }));
+      trends.sort((left, right) => left.day.localeCompare(right.day));
+      const callsWithAgentMetadata = aggregate.calls_total - aggregate.calls_missing_agent_version;
+      const statusSuppressed = [aggregate.completed, aggregate.unsuccessful, aggregate.other_status]
+        .some((count) => count > 0 && count < 5);
+      const dailyStatusSuppressed = Array.from(aggregate.days.values()).some((counts) => (
+        counts.calls_total < 5
+        || [counts.completed, counts.unsuccessful, counts.calls_total - counts.completed - counts.unsuccessful]
+          .some((count) => count > 0 && count < 5)
+      ));
+      const agentMetadataSuppressed = aggregate.calls_missing_agent_version > 0
+        && callsWithAgentMetadata > 0
+        && (aggregate.calls_missing_agent_version < 5 || callsWithAgentMetadata < 5);
+      const metadataStatus = aggregate.calls_missing_agent_version === 0
+        ? "complete"
+        : agentMetadataSuppressed || callsWithAgentMetadata === 0
+          ? "insufficient_cohort"
+          : "partial";
+      const dispositionCoverageVisible = !dispositionSuppressed
+        && (aggregate.calls_with_disposition === 0
+          || aggregate.calls_with_disposition >= 5);
+      const durationVisible = aggregate.duration_count === 0 || aggregate.duration_count >= 5;
       visibleVersions.push({
         script_version: aggregate.script_version,
         calls_total: aggregate.calls_total,
-        completed: aggregate.completed,
-        unsuccessful: aggregate.unsuccessful,
-        other_status: aggregate.other_status,
-        calls_with_disposition: aggregate.calls_with_disposition,
-        average_duration_seconds: aggregate.duration_count
+        completed: statusSuppressed ? null : aggregate.completed,
+        unsuccessful: statusSuppressed ? null : aggregate.unsuccessful,
+        other_status: statusSuppressed ? null : aggregate.other_status,
+        completion_rate_pct: statusSuppressed
+          ? null
+          : Math.round((aggregate.completed / aggregate.calls_total) * 100),
+        outcome_summary_suppressed: statusSuppressed,
+        calls_with_disposition: dispositionCoverageVisible ? aggregate.calls_with_disposition : null,
+        disposition_coverage_rate_pct: dispositionCoverageVisible
+          ? Math.round((aggregate.calls_with_disposition / aggregate.calls_total) * 100)
+          : null,
+        dispositions: visibleDispositions,
+        disposition_summary_suppressed: dispositionSuppressed,
+        trend_suppressed: trendSuppressed || dailyStatusSuppressed,
+        trends: (trendSuppressed || dailyStatusSuppressed) ? [] : trends,
+        average_duration_seconds: durationVisible && aggregate.duration_count
           ? Math.round(aggregate.duration_weighted_seconds / aggregate.duration_count)
           : null,
-        calls_missing_agent_version: aggregate.calls_missing_agent_version,
+        calls_missing_agent_version: agentMetadataSuppressed || callsWithAgentMetadata === 0
+          ? null
+          : aggregate.calls_missing_agent_version,
+        agent_version_metadata_coverage_pct: metadataStatus === "complete"
+          ? 100
+          : agentMetadataSuppressed || callsWithAgentMetadata === 0
+            ? null
+            : Math.round((callsWithAgentMetadata / aggregate.calls_total) * 100),
+        agent_version_metadata_status: metadataStatus,
       });
     }
     visibleVersions.sort((left, right) => right.script_version - left.script_version);
@@ -27549,7 +28230,7 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
       minimum_sample_size: 5,
       suppressed_version_cohorts: suppressedVersionCount,
       versions: visibleVersions,
-      note: "Aggregates only; small cohorts are suppressed. Historical calls without agent-version metadata are reported as missing, not inferred.",
+      note: "Aggregates only; version cohorts below five calls and outcome, disposition, daily, or duration subcohorts below five are suppressed. Rates use calls_total as the denominator. Historical calls without agent-version metadata are reported as missing, not inferred.",
     });
   } catch (error) {
     console.error("Failed to load call-script analytics:", {
@@ -27562,14 +28243,26 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
 app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
-    if (!Number.isFinite(scriptId)) {
+    const expectedVersion = req.body?.expected_version;
+    if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
       return res.status(400).json({ success: false, error: "Invalid script id" });
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return res.status(400).json({ success: false, error: "expected_version must be a positive integer" });
     }
     const script = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
     if (!script) {
       return res.status(404).json({ success: false, error: "Script not found" });
+    }
+    if (Number(script.version) !== expectedVersion) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_version_conflict",
+        expected_version: expectedVersion,
+        current_version: Number(script.version) || 1,
+      });
     }
     if (!script.prompt || !script.first_message) {
       return res.status(400).json({
@@ -27601,13 +28294,36 @@ app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, r
         current_script_version: Number(script.version) || 1,
       });
     }
-    await db.setCallTemplateLifecycle(scriptId, {
-      lifecycle_state: "review",
-      submitted_for_review_at: new Date().toISOString(),
-      reviewed_at: null,
-      reviewed_by: null,
-      review_note: null,
+    const actor = req.adminIdentity || {};
+    const changed = await db.transitionCallTemplateLifecycle(scriptId, {
+      expectedVersion,
+      expectedState: "draft",
+      updates: {
+        lifecycle_state: "review",
+        submitted_for_review_at: new Date().toISOString(),
+        reviewed_at: null,
+        reviewed_by: null,
+        review_note: null,
+      },
+      event: {
+        type: "submitted_for_review",
+        actor_id: actor.actorId,
+        actor_source: actor.source,
+        details: { test_run_id: releaseEvidence.test_run_id },
+      },
     });
+    if (!changed) {
+      const current = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
+      return res.status(current ? 409 : 404).json({
+        success: false,
+        error: current ? "call_script_lifecycle_conflict" : "Script not found",
+        ...(current ? {
+          expected_version: expectedVersion,
+          current_version: Number(current.version) || 1,
+          current_state: normalizeCallScriptLifecycleState(current.lifecycle_state),
+        } : {}),
+      });
+    }
     const updated = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
@@ -27626,10 +28342,14 @@ app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, r
 app.post("/api/call-scripts/:id/review", requireAdminToken, async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
+    const expectedVersion = req.body?.expected_version;
     const decision = String(req.body?.decision || "").trim().toLowerCase();
     const note = req.body?.note ?? null;
-    if (!Number.isFinite(scriptId)) {
+    if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
       return res.status(400).json({ success: false, error: "Invalid script id" });
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return res.status(400).json({ success: false, error: "expected_version must be a positive integer" });
     }
     if (!["approve", "reject"].includes(decision)) {
       return res.status(400).json({
@@ -27637,11 +28357,22 @@ app.post("/api/call-scripts/:id/review", requireAdminToken, async (req, res) => 
         error: "decision must be approve or reject",
       });
     }
+    if (note !== null && typeof note !== "string") {
+      return res.status(400).json({ success: false, error: "note must be a string or null" });
+    }
     const script = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
     if (!script) {
       return res.status(404).json({ success: false, error: "Script not found" });
+    }
+    if (Number(script.version) !== expectedVersion) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_version_conflict",
+        expected_version: expectedVersion,
+        current_version: Number(script.version) || 1,
+      });
     }
     const lifecycleState = normalizeCallScriptLifecycleState(
       script.lifecycle_state,
@@ -27653,23 +28384,51 @@ app.post("/api/call-scripts/:id/review", requireAdminToken, async (req, res) => 
         error: `Script must be in review before ${decision} (current state: ${lifecycleState})`,
       });
     }
-    const actor = req.headers?.["x-admin-user"] || null;
-    if (decision === "approve") {
-      await db.setCallTemplateLifecycle(scriptId, {
+    if (decision === "approve" && !(await getValidCallScriptReleaseEvidence(script))) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_release_evidence_required",
+        current_script_version: Number(script.version) || 1,
+      });
+    }
+    const actor = req.adminIdentity || {};
+    const updates = decision === "approve"
+      ? {
         lifecycle_state: "approved",
         reviewed_at: new Date().toISOString(),
-        reviewed_by: actor,
-        review_note: note,
-      });
-    } else {
-      await db.setCallTemplateLifecycle(scriptId, {
+        reviewed_by: actor.actorId || null,
+        review_note: note === null ? null : note.slice(0, 500),
+      }
+      : {
         lifecycle_state: "draft",
         reviewed_at: new Date().toISOString(),
-        reviewed_by: actor,
+        reviewed_by: actor.actorId || null,
         review_note:
           note === null || note === undefined || String(note).trim() === ""
             ? "Returned to draft during review."
-            : note,
+            : note.slice(0, 500),
+      };
+    const changed = await db.transitionCallTemplateLifecycle(scriptId, {
+      expectedVersion,
+      expectedState: "review",
+      updates,
+      event: {
+        type: decision === "approve" ? "approved" : "rejected",
+        actor_id: actor.actorId,
+        actor_source: actor.source,
+        details: { decision },
+      },
+    });
+    if (!changed) {
+      const current = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
+      return res.status(current ? 409 : 404).json({
+        success: false,
+        error: current ? "call_script_lifecycle_conflict" : "Script not found",
+        ...(current ? {
+          expected_version: expectedVersion,
+          current_version: Number(current.version) || 1,
+          current_state: normalizeCallScriptLifecycleState(current.lifecycle_state),
+        } : {}),
       });
     }
     const updated = normalizeScriptTemplateRecord(
@@ -27691,14 +28450,26 @@ app.post("/api/call-scripts/:id/review", requireAdminToken, async (req, res) => 
 app.post("/api/call-scripts/:id/promote-live", requireAdminToken, async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
-    if (!Number.isFinite(scriptId)) {
+    const expectedVersion = req.body?.expected_version;
+    if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
       return res.status(400).json({ success: false, error: "Invalid script id" });
+    }
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      return res.status(400).json({ success: false, error: "expected_version must be a positive integer" });
     }
     const script = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
     if (!script) {
       return res.status(404).json({ success: false, error: "Script not found" });
+    }
+    if (Number(script.version) !== expectedVersion) {
+      return res.status(409).json({
+        success: false,
+        error: "call_script_version_conflict",
+        expected_version: expectedVersion,
+        current_version: Number(script.version) || 1,
+      });
     }
     const lifecycleState = normalizeCallScriptLifecycleState(
       script.lifecycle_state,
@@ -27724,8 +28495,20 @@ app.post("/api/call-scripts/:id/promote-live", requireAdminToken, async (req, re
         current_script_version: Number(script.version) || 1,
       });
     }
-    const actor = req.headers?.["x-admin-user"] || null;
-    await db.promoteCallTemplateLive(scriptId, actor);
+    const actor = req.adminIdentity || {};
+    const promoted = await db.promoteCallTemplateLiveIfVersion(scriptId, actor, expectedVersion);
+    if (!promoted) {
+      const current = normalizeScriptTemplateRecord(await db.getCallTemplateById(scriptId));
+      return res.status(current ? 409 : 404).json({
+        success: false,
+        error: current ? "call_script_lifecycle_conflict" : "Script not found",
+        ...(current ? {
+          expected_version: expectedVersion,
+          current_version: Number(current.version) || 1,
+          current_state: normalizeCallScriptLifecycleState(current.lifecycle_state),
+        } : {}),
+      });
+    }
     const updated = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
@@ -27812,9 +28595,32 @@ app.post("/api/call-scripts/:id/simulate", requireAdminToken, async (req, res) =
       script.first_message || "",
       variables,
     );
+    const spekoAgentId = String(script.speko_agent_id || "").trim() || null;
+    const spekoAgentVersion = await getCallScriptExpectedAgentVersion(script);
+    const validationStatus = missingVariables.length === 0
+      && Boolean(String(script.prompt || "").trim())
+      && Boolean(String(script.first_message || "").trim())
+      ? "passed"
+      : "failed";
+    const testRunId = crypto.randomUUID();
+    await db.createCallTemplateTestRun({
+      run_id: testRunId,
+      template_id: scriptId,
+      template_version: simulatedVersion,
+      speko_agent_id: spekoAgentId,
+      speko_agent_version: spekoAgentVersion,
+      validation_type: "template_render",
+      status: validationStatus,
+      required_variable_count: requiredVariables.length,
+      missing_variable_count: missingVariables.length,
+    });
     return res.json({
       success: true,
       simulation: {
+        test_run_id: testRunId,
+        validation_type: "template_render",
+        validation_status: validationStatus,
+        validation_note: "Deterministic template rendering only; not a conversational or production call evaluation.",
         script_id: script.id,
         script_version: simulatedVersion,
         script_name: script.name,

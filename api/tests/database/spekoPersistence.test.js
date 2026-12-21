@@ -51,6 +51,159 @@ describe("Speko persistent lifecycle ordering", () => {
     assert.equal(updated.speko_agent_version, 7);
   });
 
+  it("persists bounded test artifacts and append-only governance events with atomic lifecycle guards", async () => {
+    const templateId = await db.createCallTemplate({
+      name: "Governance test script",
+      prompt: "Hello {first_name}",
+      first_message: "Welcome {first_name}",
+    });
+    const runId = "e9c60f9f-45d7-4b6c-a446-d71d78274636";
+    await db.createCallTemplateTestRun({
+      run_id: runId,
+      template_id: templateId,
+      template_version: 1,
+      validation_type: "template_render",
+      status: "passed",
+      required_variable_count: 1,
+      missing_variable_count: 0,
+    });
+    const testRun = await db.getCallTemplateTestRun(runId);
+    assert.equal(testRun.status, "passed");
+    assert.equal(testRun.template_version, 1);
+    assert.equal((await db.listCallTemplateTestRuns(templateId, 1)).length, 1);
+    assert.equal("rendered_prompt" in testRun, false);
+
+    const evidence = {
+      test_run_id: runId,
+      source: "api_verified_template_simulation",
+      rollback_script_version: null,
+      rollback_agent_version: null,
+      initial_release_no_rollback: true,
+      checks: { draft_diff_reviewed: { confirmed: true } },
+    };
+    await db.saveCallTemplateReleaseEvidence(templateId, 1, evidence, {
+      actor_id: "admin-1",
+      actor_source: "named_admin_token",
+    });
+    await db.saveCallTemplateReleaseEvidence(templateId, 1, evidence, {
+      actor_id: "admin-2",
+      actor_source: "named_admin_token",
+    });
+    let events = await db.listCallTemplateGovernanceEvents(templateId);
+    assert.equal(events.length, 2);
+    assert.equal(events[0].actor_id, "admin-2");
+    assert.equal(JSON.parse(events[0].details).evidence_snapshot.test_run_id, runId);
+
+    const changed = await db.transitionCallTemplateLifecycle(templateId, {
+      expectedVersion: 1,
+      expectedState: "draft",
+      updates: { lifecycle_state: "review", submitted_for_review_at: new Date().toISOString() },
+      event: {
+        type: "submitted_for_review",
+        actor_id: "reviewer-1",
+        actor_source: "named_admin_token",
+        details: { test_run_id: runId },
+      },
+    });
+    assert.equal(changed, 1);
+    const staleTransition = await db.transitionCallTemplateLifecycle(templateId, {
+      expectedVersion: 1,
+      expectedState: "draft",
+      updates: { lifecycle_state: "review" },
+      event: { type: "duplicate_submit" },
+    });
+    assert.equal(staleTransition, 0);
+
+    const updated = await db.updateCallTemplate(
+      templateId,
+      { prompt: "Updated {first_name}" },
+      1,
+      "review",
+      {
+        type: "script_updated_reset_to_draft",
+        actor_id: "admin-3",
+        actor_source: "named_admin_token",
+        details: { changed_fields: ["prompt"], previous_state: "review" },
+      },
+    );
+    assert.equal(updated, 1);
+    const script = await db.getCallTemplateById(templateId);
+    assert.equal(script.version, 2);
+    assert.equal(script.lifecycle_state, "draft");
+    events = await db.listCallTemplateGovernanceEvents(templateId);
+    assert.equal(events.length, 4);
+    assert.equal(events[0].event_type, "script_updated_reset_to_draft");
+    assert.deepEqual(JSON.parse(events[0].details).changed_fields, ["prompt"]);
+
+    assert.equal(await db.transitionCallTemplateLifecycle(templateId, {
+      expectedVersion: 2,
+      expectedState: "draft",
+      updates: { lifecycle_state: "approved" },
+      event: { type: "approved", actor_id: "reviewer-2", actor_source: "named_admin_token" },
+    }), 1);
+    assert.equal(await db.promoteCallTemplateLiveIfVersion(
+      templateId,
+      { actor_id: "operator-1", actor_source: "named_admin_token" },
+      2,
+    ), 1);
+    assert.equal(await db.promoteCallTemplateLiveIfVersion(
+      templateId,
+      { actor_id: "operator-2", actor_source: "named_admin_token" },
+      1,
+    ), 0);
+    assert.equal((await db.getCallTemplateById(templateId)).lifecycle_state, "live");
+    events = await db.listCallTemplateGovernanceEvents(templateId);
+    assert.equal(events[0].event_type, "promoted_live");
+  });
+
+  it("aggregates script analytics by version, day, and disposition without exposing agent identifiers", async () => {
+    const templateId = await db.createCallTemplate({
+      name: "Analytics script",
+      prompt: "Respond safely.",
+      first_message: "Hello.",
+    });
+    const insertCall = async (index) => {
+      const callSid = `analytics-call-${index}`;
+      const createdData = JSON.stringify({
+        script_id: templateId,
+        script_version: 1,
+        speko_agent_id: "agent-private",
+        speko_agent_version: 8,
+      });
+      await new Promise((resolve, reject) => {
+        db.db.run(
+          "INSERT INTO calls (call_sid, phone_number, status, duration) VALUES (?, ?, 'completed', 45)",
+          [callSid, `+1555000000${index}`],
+          (error) => error ? reject(error) : resolve(),
+        );
+      });
+      await new Promise((resolve, reject) => {
+        db.db.run(
+          "INSERT INTO call_states (call_sid, state, data) VALUES (?, 'call_created', ?)",
+          [callSid, createdData],
+          (error) => error ? reject(error) : resolve(),
+        );
+      });
+      await new Promise((resolve, reject) => {
+        db.db.run(
+          "INSERT INTO call_outcomes (call_sid, disposition) VALUES (?, 'tax_refund_status_answered')",
+          [callSid],
+          (error) => error ? reject(error) : resolve(),
+        );
+      });
+    };
+    for (let index = 1; index <= 6; index += 1) await insertCall(index);
+
+    const rows = await db.getCallTemplateOutcomeAnalytics(templateId, { hours: 24 * 30 });
+    assert.equal(rows.length, 1);
+    assert.equal(Number(rows[0].calls_total), 6);
+    assert.equal(rows[0].disposition, "tax_refund_status_answered");
+    assert.match(rows[0].day, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(Number(rows[0].calls_missing_agent_version), 0);
+    assert.equal("speko_agent_id" in rows[0], false);
+    assert.equal("speko_agent_version" in rows[0], false);
+  });
+
   it("atomically advances sequence numbers and ignores duplicate or stale events", async () => {
     const callSid = "speko_internal_test";
     assert.deepEqual(

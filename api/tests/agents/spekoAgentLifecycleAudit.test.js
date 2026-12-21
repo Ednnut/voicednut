@@ -60,7 +60,10 @@ describe("Speko agent lifecycle audit", () => {
                   { script_id: "script_1", version: null, lifecycle_state: "live" },
                   { script_id: "bad id", version: 1, lifecycle_state: "live" },
                 ],
+                script_bindings_total: 2,
+                script_bindings_truncated: true,
                 finding_keys: ["b".repeat(64), "not-a-hash"],
+                snapshot_fingerprint: "c".repeat(64),
                 systemPrompt: "must not be exposed",
               }),
             },
@@ -109,11 +112,12 @@ describe("Speko agent lifecycle audit", () => {
           simulated_test_reviewed: true,
           failure_paths_reviewed: true,
           rollback_ready: true,
-          script_bindings: [
-            { script_id: "script_1", version: null, lifecycle_state: "live" },
-            { script_id: "script_2", version: 3, lifecycle_state: "review" },
-            { script_id: "bad id", version: 3, lifecycle_state: "review" },
-          ],
+          script_bindings_total: 60,
+          script_bindings: Array.from({ length: 60 }, (_unused, index) => ({
+            script_id: `script_${index + 1}`,
+            version: index % 2 ? 3 : null,
+            lifecycle_state: index % 2 ? "review" : "live",
+          })),
         },
       });
 
@@ -133,10 +137,9 @@ describe("Speko agent lifecycle audit", () => {
       failure_paths_reviewed: true,
       rollback_ready: true,
     });
-    assert.deepEqual(events[0].details.script_bindings, [
-      { script_id: "script_1", version: null, lifecycle_state: "live" },
-      { script_id: "script_2", version: 3, lifecycle_state: "review" },
-    ]);
+    assert.equal(events[0].details.script_bindings.length, 60);
+    assert.equal(events[0].details.script_bindings_total, 60);
+    assert.notEqual(events[0].details.script_bindings_truncated, true);
   });
 
   it("persists hashed readiness acknowledgements behind admin auth and rejects raw findings", async () => {
@@ -148,7 +151,7 @@ describe("Speko agent lifecycle audit", () => {
     const invalid = await request(app)
       .post("/admin/speko/agents/agent_1/readiness-acknowledgements")
       .set("x-admin-token", adminToken)
-      .send({ finding_keys: ["private provider finding text"] });
+      .send({ finding_keys: ["private provider finding text"], snapshot_fingerprint: "c".repeat(64) });
     assert.equal(invalid.status, 400);
     assert.equal(events.length, 0);
 
@@ -156,13 +159,40 @@ describe("Speko agent lifecycle audit", () => {
     const saved = await request(app)
       .post("/admin/speko/agents/agent_1/readiness-acknowledgements")
       .set("x-admin-token", adminToken)
-      .send({ finding_keys: [key, key], live_version: 4 });
+      .send({ finding_keys: [key, key], snapshot_fingerprint: "c".repeat(64), live_version: 4 });
     assert.equal(saved.status, 201);
     assert.equal(saved.body.acknowledged_count, 1);
     assert.equal(events[0].status, "acknowledged");
     assert.equal(events[0].details.operation, "readiness_review");
     assert.deepEqual(events[0].details.finding_keys, [key]);
+    assert.equal(events[0].details.snapshot_fingerprint, "c".repeat(64));
     assert.equal(events[0].details.reviewed_version, 4);
+  });
+
+  it("records explicit lifecycle reconciliation outcomes without repeating provider operations", async () => {
+    const invalid = await request(app)
+      .post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+      .set("x-admin-token", adminToken)
+      .send({ related_request_id: "req-4", outcome: "deploy again" });
+    assert.equal(invalid.status, 400);
+    assert.equal(events.length, 0);
+
+    const saved = await request(app)
+      .post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+      .set("x-admin-token", adminToken)
+      .send({
+        related_request_id: "req-4",
+        outcome: "confirmed_succeeded",
+        observed_live_version: 5,
+        observed_draft_version: 4,
+      });
+    assert.equal(saved.status, 201);
+    assert.equal(events[0].status, "reconciled");
+    assert.equal(events[0].details.operation, "reconcile");
+    assert.equal(events[0].details.related_request_id, "req-4");
+    assert.equal(events[0].details.reconciliation_outcome, "confirmed_succeeded");
+    assert.equal(events[0].details.observed_live_version, 5);
+    assert.equal(events[0].details.observed_draft_version, 4);
   });
 
   it("records ambiguous rollback outcomes without storing provider error text", async () => {
@@ -197,7 +227,10 @@ describe("Speko agent lifecycle audit", () => {
         evaluation_report_id: "eval-4",
         release_checks: { draft_diff_reviewed: true },
         script_bindings: [{ script_id: "script_1", version: null, lifecycle_state: "live" }],
+        script_bindings_total: 2,
+        script_bindings_truncated: true,
         finding_keys: ["b".repeat(64)],
+        snapshot_fingerprint: "c".repeat(64),
       },
     });
   });

@@ -175,11 +175,16 @@ describe("Speko agent management routes", () => {
       version: 1,
     });
     const oldSnapshot = __testables.buildCallTemplateVersionSnapshot(oldVersion);
+    const persistedRuns = [];
     __testables.setDbForTests({
       getCallTemplateById: async () => currentScript,
       getCallTemplateVersion: async (_id, version) => version === 1
         ? { version: 1, snapshot: JSON.stringify(oldSnapshot) }
         : null,
+      createCallTemplateTestRun: async (run) => {
+        persistedRuns.push(run);
+        return run.run_id;
+      },
     });
 
     try {
@@ -204,6 +209,8 @@ describe("Speko agent management routes", () => {
         .send({ variables: { customer: "Ari" } });
       assert.equal(historical.status, 200);
       assert.equal(historical.body.simulation.script_version, 1);
+      assert.equal(historical.body.simulation.validation_status, "passed");
+      assert.match(historical.body.simulation.test_run_id, /^[a-f0-9-]{36}$/i);
       assert.equal(
         historical.body.simulation.rendered_prompt,
         "Saved v1 prompt for Ari.",
@@ -219,10 +226,19 @@ describe("Speko agent management routes", () => {
         .send({ variables: { customer: "Ari" } });
       assert.equal(latest.status, 200);
       assert.equal(latest.body.simulation.script_version, 2);
+      assert.equal(latest.body.simulation.validation_status, "passed");
       assert.equal(
         latest.body.simulation.rendered_prompt,
         "Current prompt for Ari.",
       );
+
+      const missingVariables = await request(app)
+        .post(`/api/call-scripts/${scriptId}/simulate`)
+        .set("x-admin-token", adminToken)
+        .send({ variables: {} });
+      assert.equal(missingVariables.status, 200);
+      assert.equal(missingVariables.body.simulation.validation_status, "failed");
+      assert.equal(missingVariables.body.simulation.missing_variables.length, 1);
 
       const missing = await request(app)
         .post(`/api/call-scripts/${scriptId}/simulate?version=3`)
@@ -236,6 +252,14 @@ describe("Speko agent management routes", () => {
         .set("x-admin-token", adminToken)
         .send({ variables: {} });
       assert.equal(invalid.status, 400);
+      assert.equal(persistedRuns.length, 3);
+      assert.equal(persistedRuns[0].status, "passed");
+      assert.equal(persistedRuns[0].template_version, 1);
+      assert.equal(persistedRuns[0].missing_variable_count, 0);
+      assert.equal("variables" in persistedRuns[0], false);
+      assert.equal("rendered_prompt" in persistedRuns[0], false);
+      assert.equal(persistedRuns[2].status, "failed");
+      assert.equal(persistedRuns[2].missing_variable_count, 1);
     } finally {
       __testables.setDbForTests(null);
     }
@@ -1683,6 +1707,37 @@ describe("Speko agent management routes", () => {
       assert.equal(listed.body.reports[0].report_id, created.body.report.report_id);
       assert.equal(listed.body.reports[0].verified_by_speko, false);
       assert.equal(listed.body.reports[0].actor_id, undefined);
+
+      for (const suffix of ["two", "three"]) {
+        rows.unshift({
+          service_name: "speko_agent_evaluation",
+          status: suffix === "two" ? "failed" : "passed",
+          details: JSON.stringify({
+            agent_id: "agent_1",
+            report_id: `eval-${suffix}`,
+            target: "draft",
+            version_number: 4,
+            source: "operator_reported",
+          }),
+          timestamp: `2026-12-20T12:00:0${suffix === "two" ? "2" : "3"}.000Z`,
+        });
+      }
+      const firstPage = await request(app)
+        .get("/admin/speko/agents/agent_1/evaluation-reports?version_number=4&limit=1")
+        .set("x-admin-token", adminToken);
+      assert.equal(firstPage.status, 200);
+      assert.equal(firstPage.body.reports.length, 1);
+      assert.equal(firstPage.body.next_cursor, "1");
+      const secondPage = await request(app)
+        .get("/admin/speko/agents/agent_1/evaluation-reports?version_number=4&limit=1&cursor=1")
+        .set("x-admin-token", adminToken);
+      assert.equal(secondPage.status, 200);
+      assert.equal(secondPage.body.reports.length, 1);
+      assert.equal(secondPage.body.next_cursor, "2");
+      const invalidCursor = await request(app)
+        .get("/admin/speko/agents/agent_1/evaluation-reports?cursor=-1")
+        .set("x-admin-token", adminToken);
+      assert.equal(invalidCursor.status, 400);
     } finally {
       __testables.setDbForTests(null);
     }
@@ -1800,9 +1855,22 @@ describe("Speko agent management routes", () => {
     };
     let evidenceRow = null;
     let savedEvidence;
+    let allowTransition = false;
+    const testRun = {
+      run_id: "17f4b65b-60dd-4f69-a713-96efc4a1342a",
+      template_id: script.id,
+      template_version: 1,
+      speko_agent_id: null,
+      speko_agent_version: null,
+      validation_type: "template_render",
+      status: "passed",
+      required_variable_count: 0,
+      missing_variable_count: 0,
+    };
     __testables.setDbForTests({
       getCallTemplateById: async () => ({ ...script }),
       getCallTemplateReleaseEvidence: async () => evidenceRow,
+      getCallTemplateTestRun: async (runId) => runId === testRun.run_id ? testRun : null,
       saveCallTemplateReleaseEvidence: async (_id, _version, evidence, actor) => {
         savedEvidence = { evidence, actor };
         evidenceRow = {
@@ -1812,8 +1880,12 @@ describe("Speko agent management routes", () => {
           updated_at: new Date().toISOString(),
         };
       },
-      setCallTemplateLifecycle: async (_id, updates) => {
-        Object.assign(script, updates);
+      listCallTemplateTestRuns: async () => [testRun],
+      listCallTemplateVersions: async () => [],
+      transitionCallTemplateLifecycle: async (_id, options) => {
+        if (!allowTransition) return 0;
+        Object.assign(script, options.updates);
+        return 1;
       },
       getCallTemplateVersion: async () => null,
       listCallTemplateVersions: async () => [],
@@ -1823,17 +1895,35 @@ describe("Speko agent management routes", () => {
       const missing = await request(app)
         .post(`/api/call-scripts/${script.id}/submit-review`)
         .set("x-admin-token", adminToken)
-        .send({});
+        .send({ expected_version: 1 });
       assert.equal(missing.status, 409);
       assert.equal(missing.body.error, "call_script_release_evidence_required");
+
+      const fabricatedRun = await request(app)
+        .put(`/api/call-scripts/${script.id}/release-evidence`)
+        .set("x-admin-token", adminToken)
+        .send({
+          expected_script_version: 1,
+          test_run_id: "00000000-0000-4000-8000-000000000000",
+          rollback_script_version: null,
+          rollback_agent_version: null,
+          initial_release_no_rollback: true,
+          checks: {
+            draft_diff_reviewed: true,
+            simulation_reviewed: true,
+            failure_paths_reviewed: true,
+            rollback_ready: true,
+          },
+        });
+      assert.equal(fabricatedRun.status, 409);
+      assert.equal(fabricatedRun.body.error, "call_script_verified_test_run_required");
 
       const evidence = await request(app)
         .put(`/api/call-scripts/${script.id}/release-evidence`)
         .set("x-admin-token", adminToken)
         .send({
           expected_script_version: 1,
-          test_reference: "simulation:run-17",
-          tested_agent_version: null,
+          test_run_id: testRun.run_id,
           rollback_script_version: null,
           rollback_agent_version: null,
           initial_release_no_rollback: true,
@@ -1848,10 +1938,26 @@ describe("Speko agent management routes", () => {
       assert.equal(evidence.body.evidence.tested_script_version, 1);
       assert.equal(savedEvidence.actor.actor_source, "shared_admin_token");
 
+      const readiness = await request(app)
+        .get(`/api/call-scripts/${script.id}/release-readiness`)
+        .set("x-admin-token", adminToken);
+      assert.equal(readiness.status, 200);
+      assert.equal(readiness.body.readiness_status, "ready_for_review");
+      assert.equal(readiness.body.next_action, "submit_for_review");
+      assert.equal(readiness.body.verified_simulation.run_id, testRun.run_id);
+
+      const conflicted = await request(app)
+        .post(`/api/call-scripts/${script.id}/submit-review`)
+        .set("x-admin-token", adminToken)
+        .send({ expected_version: 1 });
+      assert.equal(conflicted.status, 409);
+      assert.equal(conflicted.body.error, "call_script_lifecycle_conflict");
+
+      allowTransition = true;
       const submitted = await request(app)
         .post(`/api/call-scripts/${script.id}/submit-review`)
         .set("x-admin-token", adminToken)
-        .send({});
+        .send({ expected_version: 1 });
       assert.equal(submitted.status, 200);
       assert.equal(submitted.body.script.lifecycle_state, "review");
     } finally {
@@ -1903,8 +2009,9 @@ describe("Speko agent management routes", () => {
           calls_with_disposition: 2,
           average_duration_seconds: 30,
           duration_count: 4,
-          speko_agent_id: "private-agent-id",
-          speko_agent_version: "7",
+          calls_missing_agent_version: 1,
+          day: "2026-12-15",
+          disposition: "collections_payment_link_sent",
         },
         {
           script_version: 3,
@@ -1912,12 +2019,12 @@ describe("Speko agent management routes", () => {
           completed: 4,
           unsuccessful: 1,
           other_status: 1,
-          calls_with_disposition: 2,
+          calls_with_disposition: 6,
           average_duration_seconds: 25,
           duration_count: 4,
           calls_missing_agent_version: 6,
-          speko_agent_id: null,
-          speko_agent_version: null,
+          day: "2026-12-14",
+          disposition: "tax_refund_status_answered",
         },
       ],
     });
@@ -1932,14 +2039,58 @@ describe("Speko agent management routes", () => {
       assert.deepEqual(response.body.versions, [{
         script_version: 3,
         calls_total: 6,
-        completed: 4,
-        unsuccessful: 1,
-        other_status: 1,
-        calls_with_disposition: 2,
-        average_duration_seconds: 25,
-        calls_missing_agent_version: 6,
+        completed: null,
+        unsuccessful: null,
+        other_status: null,
+        completion_rate_pct: null,
+        outcome_summary_suppressed: true,
+        calls_with_disposition: 6,
+        disposition_coverage_rate_pct: 100,
+        dispositions: [{ disposition: "tax_refund_status_answered", calls: 6 }],
+        disposition_summary_suppressed: false,
+        trends: [],
+        trend_suppressed: true,
+        average_duration_seconds: null,
+        calls_missing_agent_version: null,
+        agent_version_metadata_coverage_pct: null,
+        agent_version_metadata_status: "insufficient_cohort",
       }]);
-      assert.doesNotMatch(JSON.stringify(response.body), /private-agent-id/);
+      assert.doesNotMatch(JSON.stringify(response.body), /agent[_ -]?id/i);
+    } finally {
+      __testables.setDbForTests(null);
+    }
+  });
+
+  it("returns bounded governance history without exposing arbitrary stored event details", async () => {
+    __testables.setDbForTests({
+      getCallTemplateById: async () => ({ id: 31 }),
+      listCallTemplateGovernanceEvents: async (_id, limit) => {
+        assert.equal(limit, 5);
+        return [{
+          id: 7,
+          template_version: 3,
+          event_type: "script_updated",
+          actor_id: "admin-3",
+          actor_source: "named_admin_token",
+          details: JSON.stringify({
+            changed_fields: ["prompt", "first_message"],
+            prompt: "private prompt content",
+            secret: "private value",
+          }),
+          created_at: "2026-12-21T00:00:00.000Z",
+        }];
+      },
+    });
+
+    try {
+      const response = await request(app)
+        .get("/api/call-scripts/31/governance-events?limit=5")
+        .set("x-admin-token", adminToken);
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.body.events[0].details, {
+        changed_fields: ["prompt", "first_message"],
+      });
+      assert.doesNotMatch(JSON.stringify(response.body), /private prompt content|private value/);
     } finally {
       __testables.setDbForTests(null);
     }

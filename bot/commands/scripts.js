@@ -1584,6 +1584,23 @@ async function fetchSpekoAgentEvaluationReports(agentId, versionNumber) {
   return data.reports;
 }
 
+async function fetchSpekoAgentEvaluationReportPage(agentId, versionNumber, cursor = null) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/evaluation-reports`,
+    params: {
+      version_number: versionNumber,
+      limit: 50,
+      ...(cursor !== null ? { cursor } : {}),
+    },
+  });
+  if (!Array.isArray(data?.reports)
+    || (data.next_cursor !== null && typeof data.next_cursor !== 'string')) {
+    throw new Error('Speko returned an invalid evaluation report page.');
+  }
+  return { reports: data.reports, nextCursor: data.next_cursor };
+}
+
 async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -1602,14 +1619,25 @@ async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
   return data.events;
 }
 
-async function recordSpekoAgentReadinessAcknowledgements(agentId, findingKeys, liveVersion) {
+async function recordSpekoAgentReadinessAcknowledgements(agentId, findingKeys, snapshotFingerprint, liveVersion) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/readiness-acknowledgements`,
     data: {
       finding_keys: findingKeys,
+      snapshot_fingerprint: snapshotFingerprint,
       ...(Number.isSafeInteger(liveVersion) && liveVersion > 0 ? { live_version: liveVersion } : {}),
     },
+    retry: { retries: 0 },
+  });
+  return data;
+}
+
+async function recordSpekoAgentLifecycleReconciliation(agentId, payload) {
+  const data = await scriptsApiRequest({
+    method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/lifecycle-reconciliation`,
+    data: payload,
     retry: { retries: 0 },
   });
   return data;
@@ -1714,29 +1742,29 @@ async function cloneCallScript(id, payload) {
   return data.script;
 }
 
-async function submitCallScriptForReview(id) {
+async function submitCallScriptForReview(id, expectedVersion) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/submit-review`,
-    data: {},
+    data: { expected_version: expectedVersion },
   });
   return data.script;
 }
 
-async function reviewCallScript(id, decision, note = null) {
+async function reviewCallScript(id, decision, note = null, expectedVersion) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/review`,
-    data: { decision, note },
+    data: { expected_version: expectedVersion, decision, note },
   });
   return data.script;
 }
 
-async function promoteCallScriptLive(id) {
+async function promoteCallScriptLive(id, expectedVersion) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/promote-live`,
-    data: {},
+    data: { expected_version: expectedVersion },
   });
   return data.script;
 }
@@ -1747,6 +1775,23 @@ async function fetchCallScriptReleaseEvidence(id) {
     url: `/api/call-scripts/${id}/release-evidence`,
   });
   return data;
+}
+
+async function fetchCallScriptReleaseReadiness(id) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/api/call-scripts/${id}/release-readiness`,
+  });
+  return data;
+}
+
+async function fetchCallScriptGovernanceEvents(id) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/api/call-scripts/${id}/governance-events`,
+    params: { limit: 50 },
+  });
+  return data.events || [];
 }
 
 async function saveCallScriptReleaseEvidence(id, payload) {
@@ -1796,11 +1841,11 @@ async function diffCallScriptApiVersions(id, fromVersion, toVersion) {
   return data;
 }
 
-async function rollbackCallScriptApiVersion(id, version) {
+async function rollbackCallScriptApiVersion(id, version, expectedVersion) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/rollback`,
-    data: { version },
+    data: { version, expected_version: expectedVersion },
   });
   return data.script;
 }
@@ -2655,22 +2700,34 @@ async function collectCallScriptReleaseEvidence(conversation, ctx, script, ensur
     throw new Error('Script version changed. Refresh the script before preparing release evidence.');
   }
 
-  const testReference = await promptText(
-    conversation,
-    ctx,
-    'Enter the completed test or simulation reference for this exact script version. This reference is operator-attested, not independently verified.',
-    {
-      allowEmpty: false,
-      allowSkip: false,
-      parse: (value) => value.trim(),
-      ensureActive: safeEnsureActive,
-    },
-  );
-  if (testReference === null || testReference === undefined) return false;
-  if (!/^[A-Za-z0-9._:/-]{1,160}$/.test(testReference)) {
-    await ctx.reply('❌ Use 1–160 letters, numbers, dots, underscores, colons, slashes, or hyphens for the test reference.');
+  const eligibleRuns = (Array.isArray(release.test_runs) ? release.test_runs : [])
+    .filter((run) => (
+      run.status === 'passed'
+      && run.validation_type === 'template_render'
+      && Number(run.template_version) === version
+      && Number(run.missing_variable_count) === 0
+      && (run.speko_agent_version == null ? null : Number(run.speko_agent_version))
+        === (release.expected_agent_version == null ? null : Number(release.expected_agent_version))
+    ));
+  if (!eligibleRuns.length) {
+    await ctx.reply('❌ Run a successful simulation for this exact script and linked-agent version first. Simulations validate template rendering only; they do not evaluate conversation quality.');
     return false;
   }
+  const selectedRun = await askOptionWithButtons(
+    conversation,
+    ctx,
+    'Select a completed, passing simulation run for this exact version.',
+    [
+      ...eligibleRuns.slice(0, 10).map((run) => ({
+        id: run.run_id,
+        label: `✅ ${run.run_id.slice(0, 8)} · ${new Date(run.created_at).toLocaleString()}`,
+      })),
+      { id: 'back', label: '⬅️ Cancel' },
+    ],
+    { prefix: 'call-script-release-test-run', columns: 1, ensureActive: safeEnsureActive },
+  );
+  if (!selectedRun?.id || selectedRun.id === 'back'
+    || !eligibleRuns.some((run) => run.run_id === selectedRun.id)) return false;
 
   const checks = [
     ['draft_diff_reviewed', 'I reviewed the current script diff.'],
@@ -2737,8 +2794,7 @@ async function collectCallScriptReleaseEvidence(conversation, ctx, script, ensur
 
   await saveCallScriptReleaseEvidence(script.id, {
     expected_script_version: version,
-    test_reference: testReference,
-    tested_agent_version: release.expected_agent_version ?? null,
+    test_run_id: selectedRun.id,
     rollback_script_version: rollbackScriptVersion,
     rollback_agent_version: rollbackAgentVersion,
     initial_release_no_rollback: initialRelease,
@@ -2847,13 +2903,103 @@ async function showCallScriptAnalytics(ctx, script) {
       return;
     }
     const lines = analytics.versions.map((row) => (
-      `• v${row.script_version}: ${row.calls_total} calls · ${row.completed} completed · ${row.unsuccessful} unsuccessful · avg ${row.average_duration_seconds ?? 'n/a'}s · agent version missing ${row.calls_missing_agent_version}`
+      row.outcome_summary_suppressed
+        ? `• v${row.script_version}: ${row.calls_total} calls · outcome breakdown suppressed (small subcohort) · disposition coverage ${row.disposition_coverage_rate_pct == null ? 'suppressed' : `${row.disposition_coverage_rate_pct}%`} · avg ${row.average_duration_seconds ?? 'n/a'}s · agent-version metadata ${row.agent_version_metadata_status || 'unknown'}`
+        : `• v${row.script_version}: ${row.calls_total} calls · ${row.completed} completed (${row.completion_rate_pct}% of all calls) · ${row.unsuccessful} unsuccessful · disposition coverage ${row.disposition_coverage_rate_pct == null ? 'suppressed' : `${row.disposition_coverage_rate_pct}%`} · avg ${row.average_duration_seconds ?? 'n/a'}s · agent-version metadata ${row.agent_version_metadata_status || 'unknown'}`
     ));
+    analytics.versions.forEach((row) => {
+      const dispositions = Array.isArray(row.dispositions) ? row.dispositions : [];
+      if (dispositions.length) {
+        lines.push(`  v${row.script_version} dispositions: ${dispositions.map((entry) => `${entry.disposition} (${entry.calls})`).join(', ')}`);
+      } else if (row.disposition_summary_suppressed) {
+        lines.push(`  v${row.script_version} disposition breakdown suppressed (small subcohort)`);
+      }
+      const trends = Array.isArray(row.trends) ? row.trends.slice(-5) : [];
+      if (trends.length) {
+        lines.push(`  v${row.script_version} recent daily trend: ${trends.map((day) => `${day.day} ${day.calls_total} calls/${day.completion_rate_pct}% complete`).join(' · ')}`);
+      } else if (row.trend_suppressed) {
+        lines.push(`  v${row.script_version} daily trends suppressed (small subcohort)`);
+      }
+    });
     await ctx.reply(
       `📊 Privacy-safe call insights (${analytics.window_hours}h)\n${lines.join('\n')}\n${analytics.note || ''}`,
     );
   } catch (error) {
     await ctx.reply(formatScriptsApiError(error, 'Failed to load call insights'));
+  }
+}
+
+async function showCallScriptReleaseReadiness(ctx, script, ensureActive) {
+  const safeEnsureActive = typeof ensureActive === 'function'
+    ? ensureActive
+    : () => ensureOperationActive(ctx, getCurrentOpId(ctx));
+  try {
+    const readiness = await fetchCallScriptReleaseReadiness(script.id);
+    safeEnsureActive();
+    const labels = {
+      script_prompt_missing: 'Add a system prompt.',
+      script_greeting_missing: 'Add a first message/greeting.',
+      linked_agent_version_unavailable: 'The linked agent version could not be verified.',
+      verified_simulation_run_missing: 'Run a passing simulation for this exact script and agent version.',
+      rollback_target_missing: 'No prior script version is available as a rollback target.',
+      release_attestations_incomplete_or_stale: 'Complete or refresh the release checklist.',
+      release_evidence_validation_unavailable: 'Release evidence could not be validated.',
+      linked_agent_catalog_incompatible: 'The linked agent does not currently pass phone-call catalog validation.',
+      linked_agent_catalog_validation_unavailable: 'The linked agent catalog check could not be completed.',
+    };
+    const blockers = Array.isArray(readiness.blockers) ? readiness.blockers : [];
+    const lines = [
+      `🚦 Release readiness · ${script.name}`,
+      `Script v${readiness.script_version} · ${readiness.lifecycle_state}`,
+      `Status: ${readiness.readiness_status}`,
+      `Next action: ${String(readiness.next_action || 'none').replaceAll('_', ' ')}`,
+      `Phone-call compatibility: ${readiness.agent_compatibility?.status || 'unknown'}${Array.isArray(readiness.agent_compatibility?.checks) && readiness.agent_compatibility.checks.length
+        ? ` · ${readiness.agent_compatibility.checks.map((check) => `${check.layer}: ${check.status}`).join(', ')}`
+        : ''}`,
+      `Simulation: ${readiness.verified_simulation
+        ? `✅ ${readiness.verified_simulation.run_id} (${readiness.verified_simulation.created_at || 'completed'})`
+        : '❌ No matching passing run'}`,
+      `Rollback targets: ${readiness.rollback_target_count}`,
+      `Evidence: ${readiness.release_evidence_valid ? '✅ current' : '❌ missing/stale'}`,
+      readiness.release_evidence
+        ? `Checklist: ${Object.entries(readiness.release_evidence.checks || {}).map(([key, confirmed]) => `${key.replaceAll('_', ' ')} ${confirmed ? '✅' : '❌'}`).join(' · ')} · rollback ${readiness.release_evidence.rollback_script_version ?? 'not applicable'}`
+        : 'Checklist: not recorded',
+      blockers.length
+        ? `Blockers:\n${blockers.map((code) => `• ${labels[code] || code}`).join('\n')}`
+        : 'No release blockers detected.',
+      ...(Array.isArray(readiness.notes) ? readiness.notes : []),
+    ];
+    await ctx.reply(lines.join('\n'));
+  } catch (error) {
+    await ctx.reply(formatScriptsApiError(error, 'Failed to load release readiness'));
+  }
+}
+
+async function showCallScriptGovernanceHistory(ctx, script, ensureActive) {
+  const safeEnsureActive = typeof ensureActive === 'function'
+    ? ensureActive
+    : () => ensureOperationActive(ctx, getCurrentOpId(ctx));
+  try {
+    const events = await fetchCallScriptGovernanceEvents(script.id);
+    safeEnsureActive();
+    if (!events.length) {
+      await ctx.reply('ℹ️ No governance events have been recorded yet.');
+      return;
+    }
+    const lines = events.map((event) => {
+      const actor = event.actor_id
+        ? `${event.actor_id} (${event.actor_source || 'admin'})`
+        : `unattributed (${event.actor_source || 'shared token'})`;
+      const testRunId = event.details?.test_run_id
+        || event.details?.evidence_snapshot?.test_run_id;
+      const runId = testRunId
+        ? ` · test ${String(testRunId).slice(0, 8)}`
+        : '';
+      return `• v${event.script_version} · ${event.event_type} · ${actor} · ${event.created_at || 'time unavailable'}${runId}`;
+    });
+    await ctx.reply(`🧾 Governance history · ${script.name}\n${lines.join('\n')}`);
+  } catch (error) {
+    await ctx.reply(formatScriptsApiError(error, 'Failed to load governance history'));
   }
 }
 
@@ -2930,7 +3076,11 @@ async function rollbackCallScriptVersionFlow(conversation, ctx, script, ensureAc
       await ctx.reply('Rollback cancelled.');
       return script;
     }
-    const updated = await rollbackCallScriptApiVersion(script.id, versionNumber);
+    const updated = await rollbackCallScriptApiVersion(
+      script.id,
+      versionNumber,
+      Number(script.version) || 1,
+    );
     await ctx.reply(
       `✅ Rolled back to v${versionNumber} (${escapeMarkdown(updated.name)}).`,
       { parse_mode: 'Markdown' }
@@ -3058,6 +3208,8 @@ async function simulateCallScriptFlow(conversation, ctx, script, ensureActive) {
     await ctx.reply(
       `🧪 Simulation result\n` +
       `Version: v${escapeMarkdown(simulation.script_version || simulation.version || simulationVersion || script.version || 'latest')}\n` +
+      `Validation: ${escapeMarkdown(simulation.validation_status || 'unknown')} · run ${escapeMarkdown(simulation.test_run_id || 'not persisted')}\n` +
+      `${escapeMarkdown(simulation.validation_note || 'Simulation result')}\n` +
       `Lifecycle: ${escapeMarkdown(getCallScriptLifecycleBadge(simulationScript))}\n` +
       `Missing variables: ${escapeMarkdown(missing.length ? missing.join(', ') : 'none')}\n` +
       `\n📜 Prompt:\n${escapeMarkdown(renderedPrompt)}${String(simulation.rendered_prompt || '').length > 300 ? '…' : ''}\n` +
@@ -3086,6 +3238,8 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
         { id: 'simulate', label: '🧪 Simulate' },
         { id: 'compatibility', label: '🔎 Compatibility' },
         { id: 'analytics', label: '📊 Insights' },
+        { id: 'readiness', label: '🚦 Release readiness' },
+        { id: 'governance', label: '🧾 Governance history' },
         { id: 'edit', label: '✏️ Edit' },
         { id: 'clone', label: '🧬 Clone' },
         { id: 'versions', label: '🗂️ Versions' },
@@ -3134,6 +3288,12 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
         case 'analytics':
           await showCallScriptAnalytics(ctx, script);
           break;
+        case 'readiness':
+          await showCallScriptReleaseReadiness(ctx, script, safeEnsureActive);
+          break;
+        case 'governance':
+          await showCallScriptGovernanceHistory(ctx, script, safeEnsureActive);
+          break;
         case 'edit':
           await editCallScriptFlow(conversation, ctx, script, safeEnsureActive);
           try {
@@ -3165,7 +3325,7 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
               safeEnsureActive,
             );
             if (!evidenceSaved) break;
-            script = await submitCallScriptForReview(script.id);
+            script = await submitCallScriptForReview(script.id, Number(script.version) || 1);
             await ctx.reply('✅ Script submitted for review.');
           } catch (error) {
             await ctx.reply(formatScriptsApiError(error, 'Failed to submit review'));
@@ -3186,7 +3346,8 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
             script = await reviewCallScript(
               script.id,
               'approve',
-              note === undefined ? null : note
+              note === undefined ? null : note,
+              Number(script.version) || 1,
             );
             await ctx.reply('✅ Script approved.');
           } catch (error) {
@@ -3209,7 +3370,8 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
             script = await reviewCallScript(
               script.id,
               'reject',
-              note === undefined ? null : note
+              note === undefined ? null : note,
+              Number(script.version) || 1,
             );
             await ctx.reply('↩️ Script returned to draft.');
           } catch (error) {
@@ -3229,7 +3391,7 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
             break;
           }
           try {
-            script = await promoteCallScriptLive(script.id);
+            script = await promoteCallScriptLive(script.id, Number(script.version) || 1);
             await ctx.reply('🚀 Script promoted to live.');
           } catch (error) {
             await ctx.reply(formatScriptsApiError(error, 'Failed to promote script'));
@@ -4425,8 +4587,10 @@ const agentFlowsMenu = createAgentFlowsMenu({
   fetchAgentTools: (agentId) => fetchSpekoAgentTools(agentId, false),
   fetchAvailableAgentTools: (agentId) => fetchSpekoAgentTools(agentId, true),
   fetchEvaluationReports: fetchSpekoAgentEvaluationReports,
+  fetchEvaluationReportPage: fetchSpekoAgentEvaluationReportPage,
   fetchLifecycleEvents: fetchSpekoAgentLifecycleEvents,
   recordReadinessAcknowledgements: recordSpekoAgentReadinessAcknowledgements,
+  recordLifecycleReconciliation: recordSpekoAgentLifecycleReconciliation,
   recordEvaluationReport: recordSpekoAgentEvaluationReport,
   fetchAgentWorkflowGraph: fetchSpekoAgentWorkflowGraph,
   fetchKnowledgeBases: fetchSpekoAgentKnowledgeBases,

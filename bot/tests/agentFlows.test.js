@@ -17,8 +17,10 @@ const REQUIRED_FUNCTIONS = [
   'fetchKnowledgeBases',
   'fetchKnowledgeBaseDetails',
   'fetchEvaluationReports',
+  'fetchEvaluationReportPage',
   'fetchLifecycleEvents',
   'recordReadinessAcknowledgements',
+  'recordLifecycleReconciliation',
   'recordEvaluationReport',
   'fetchAgentWorkflowGraph',
   'fetchCallScripts',
@@ -69,13 +71,31 @@ function createHarness(overrides = {}) {
     calls.push({ type: 'reports', version });
     return overrides.reports || [];
   };
+  dependencies.fetchEvaluationReportPage = async (_agentId, version, cursor) => {
+    calls.push({ type: 'report-page', version, cursor });
+    return overrides.reportPages?.[`${version}:${cursor ?? 'first'}`] || { reports: overrides.reports || [], nextCursor: null };
+  };
   dependencies.fetchLifecycleEvents = async () => lifecycleEvents;
-  dependencies.recordReadinessAcknowledgements = async (agentId, findingKeys, liveVersion) => {
-    calls.push({ type: 'readiness-ack', agentId, findingKeys, liveVersion });
+  dependencies.recordReadinessAcknowledgements = async (agentId, findingKeys, snapshotFingerprint, liveVersion) => {
+    calls.push({ type: 'readiness-ack', agentId, findingKeys, snapshotFingerprint, liveVersion });
     if (overrides.acknowledgementError) throw overrides.acknowledgementError;
     lifecycleEvents = [{
       status: 'acknowledged',
-      details: { agent_id: agentId, operation: 'readiness_review', finding_keys: findingKeys, reviewed_version: liveVersion },
+      details: { agent_id: agentId, operation: 'readiness_review', finding_keys: findingKeys, snapshot_fingerprint: snapshotFingerprint, reviewed_version: liveVersion },
+    }, ...lifecycleEvents];
+    return { success: true };
+  };
+  dependencies.recordLifecycleReconciliation = async (agentId, payload) => {
+    calls.push({ type: 'reconciliation-record', agentId, payload });
+    if (overrides.reconciliationError) throw overrides.reconciliationError;
+    lifecycleEvents = [{
+      status: 'reconciled',
+      details: {
+        agent_id: agentId,
+        operation: 'reconcile',
+        related_request_id: payload.related_request_id,
+        reconciliation_outcome: payload.outcome,
+      },
     }, ...lifecycleEvents];
     return { success: true };
   };
@@ -323,6 +343,35 @@ async function runTest(name, test) {
     assert.equal(harness.replies.some((reply) => reply.includes('systemPrompt')), false);
   });
 
+  await runTest('linked script review pages evaluation history for an older pinned version', async () => {
+    const harness = createHarness({
+      actions: [
+        { id: 'browse' }, { id: 'version-health' }, { id: 'browse' },
+        { id: 'evaluations' }, { id: 'next' }, { id: 'back' }, { id: 'back' }, { id: 'back' },
+      ],
+      selectionResults: [
+        { item: { id: 'agent-1', label: 'Support agent' } },
+        { item: { scriptId: 'script_1', name: 'Welcome', binding: 'pinned', version: 1, lifecycle: 'Live', versionStatus: 'historical', evaluation: 'none recorded' } },
+      ],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      scripts: [{ id: 'script_1', name: 'Welcome', speko_agent_id: 'agent-1', speko_agent_version: 1, lifecycle_state: 'live' }],
+      versions: [6, 5, 4, 3, 2, 1].map((version) => ({ version_number: version, status: version === 6 ? 'live' : 'historical' })),
+      profile: { version_number: 6 },
+      reportPages: {
+        '1:first': { reports: [{ report_id: 'old-eval-1', version_number: 1, outcome: 'passed' }], nextCursor: 'older-page' },
+        '1:older-page': { reports: [{ report_id: 'old-eval-2', version_number: 1, outcome: 'failed' }], nextCursor: null },
+      },
+    });
+    await harness.menu({}, harness.ctx);
+    assert.deepEqual(
+      harness.calls.filter((call) => call?.type === 'report-page').map((call) => call.cursor),
+      [null, 'older-page'],
+      JSON.stringify(harness.calls.filter((call) => call?.type === 'menu').map((call) => ({ prefix: call.prefix, message: call.message, options: call.optionIds }))),
+    );
+    assert.ok(harness.calls.filter((call) => call?.type === 'report-page').every((call) => call.version === 1));
+    assert.ok(harness.calls.some((call) => call?.type === 'menu' && call.message.includes('old-eval-2')));
+  });
+
   await runTest('readiness acknowledgements persist and appear after rerunning checks', async () => {
     const harness = createHarness({
       actions: [
@@ -338,6 +387,7 @@ async function runTest(name, test) {
     assert.equal(saved.agentId, 'agent-1');
     assert.equal(saved.findingKeys.length, 1);
     assert.match(saved.findingKeys[0], /^[a-f0-9]{64}$/);
+    assert.match(saved.snapshotFingerprint, /^[a-f0-9]{64}$/);
     assert.ok(harness.replies.some((reply) => reply.includes('operator-marked addressed: 1')));
   });
 

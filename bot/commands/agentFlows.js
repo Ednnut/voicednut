@@ -105,8 +105,10 @@ function createAgentFlowsMenu({
   fetchKnowledgeBases,
   fetchKnowledgeBaseDetails,
   fetchEvaluationReports,
+  fetchEvaluationReportPage,
   fetchLifecycleEvents,
   recordReadinessAcknowledgements,
+  recordLifecycleReconciliation,
   recordEvaluationReport,
   fetchAgentWorkflowGraph,
   fetchCallScripts,
@@ -137,8 +139,10 @@ function createAgentFlowsMenu({
     fetchKnowledgeBases,
     fetchKnowledgeBaseDetails,
     fetchEvaluationReports,
+    fetchEvaluationReportPage,
     fetchLifecycleEvents,
     recordReadinessAcknowledgements,
+    recordLifecycleReconciliation,
     recordEvaluationReport,
     fetchAgentWorkflowGraph,
     fetchCallScripts,
@@ -434,17 +438,6 @@ function createAgentFlowsMenu({
     );
     const acknowledgedKeys = new Set(addressed);
     const currentLiveVersion = Number(profile?.version_number ?? profile?.versionNumber);
-    if (results[6].status === 'fulfilled' && Array.isArray(results[6].value)) {
-      for (const event of results[6].value) {
-        const reviewedVersion = Number(event?.details?.reviewed_version);
-        if (Number.isSafeInteger(currentLiveVersion) && currentLiveVersion > 0
-          && Number.isSafeInteger(reviewedVersion) && reviewedVersion > 0
-          && currentLiveVersion !== reviewedVersion) continue;
-        for (const key of Array.isArray(event?.details?.finding_keys) ? event.details.finding_keys : []) {
-          if (typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)) acknowledgedKeys.add(key);
-        }
-      }
-    }
     if (profile && typeof profile === 'object') {
       const liveVersion = profile.version_number ?? profile.versionNumber;
       const voice = profile.voice || profile.voiceId || profile.voice_id;
@@ -631,6 +624,21 @@ function createAgentFlowsMenu({
       lines.push('Knowledge bases: invalid response');
     }
 
+    const snapshotFingerprint = crypto.createHash('sha256')
+      .update(lines.filter((line) => !line.startsWith('Readiness acknowledgement history:')).join('\n'))
+      .digest('hex');
+    if (results[6].status === 'fulfilled' && Array.isArray(results[6].value)) {
+      for (const event of results[6].value) {
+        const reviewedVersion = Number(event?.details?.reviewed_version);
+        if (event?.details?.snapshot_fingerprint !== snapshotFingerprint) continue;
+        if (Number.isSafeInteger(currentLiveVersion) && currentLiveVersion > 0
+          && Number.isSafeInteger(reviewedVersion) && reviewedVersion > 0
+          && currentLiveVersion !== reviewedVersion) continue;
+        for (const key of Array.isArray(event?.details?.finding_keys) ? event.details.finding_keys : []) {
+          if (typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)) acknowledgedKeys.add(key);
+        }
+      }
+    }
     const findings = lines
       .filter((line) => /unavailable|stale|failed|invalid|error\(s\)|warning\(s\)|outside the documented|undocumented/i.test(line))
       .map((line) => ({
@@ -691,6 +699,7 @@ function createAgentFlowsMenu({
             await recordReadinessAcknowledgements(
               agentId,
               [selectedFinding.key],
+              snapshotFingerprint,
               Number(profile?.version_number ?? profile?.versionNumber),
             );
             selectedFinding.isAddressed = true;
@@ -1286,6 +1295,168 @@ function createAgentFlowsMenu({
     }
   }
 
+  async function showScriptImpactReview(conversation, ctx, ensureActive, impactRows, agentId) {
+    let bindingFilter = 'all';
+    let lifecycleFilter = 'all';
+    let evaluationFilter = 'all';
+    let offset = 0;
+    const pageSize = 10;
+    const matches = (row) => (
+      (bindingFilter === 'all' || row.binding === bindingFilter)
+      && (lifecycleFilter === 'all' || row.lifecycle.toLowerCase() === lifecycleFilter)
+      && (evaluationFilter === 'all' || row.evaluation.toLowerCase() === evaluationFilter)
+    );
+    const html = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const csvCell = (value) => `"${String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/"/g, '""').slice(0, 64)}"`;
+
+    while (true) {
+      const filteredRows = impactRows.filter(matches);
+      offset = Math.min(offset, Math.max(0, Math.ceil(filteredRows.length / pageSize) - 1) * pageSize);
+      const page = filteredRows.slice(offset, offset + pageSize);
+      const filters = `binding=${bindingFilter} · lifecycle=${lifecycleFilter} · evaluation=${evaluationFilter}`;
+      const action = await askOptionWithButtons(
+        conversation,
+        ctx,
+        `Linked script impact · ${filteredRows.length} of ${impactRows.length} scripts\nPage ${filteredRows.length ? Math.floor(offset / pageSize) + 1 : 0} · ${filters}\n${page.length
+          ? page.map((row) => `• ${escape(row.name)} · ${row.binding} v${Number.isSafeInteger(row.version) && row.version > 0 ? row.version : 'unknown'} · ${escape(row.lifecycle)} · ${escape(row.versionStatus)} · evaluation ${escape(row.evaluation)}`).join('\n')
+          : 'No scripts match the selected filters.'}`,
+        [
+          ...(offset > 0 ? [{ id: 'previous', label: '⬆️ Previous page' }] : []),
+          ...(offset + pageSize < filteredRows.length ? [{ id: 'next', label: '⬇️ Next page' }] : []),
+          ...(filteredRows.length ? [{ id: 'browse', label: '🔎 Browse script details' }] : []),
+          { id: 'filter', label: '⚙️ Filter impact rows' },
+          ...(filteredRows.length ? [{ id: 'export', label: '📤 Export filtered report' }] : []),
+          { id: 'back', label: '⬅️ Back' },
+        ],
+        { prefix: 'agent-flow-impact-page', columns: 1, ensureActive },
+      );
+      ensureActive();
+      if (!action?.id || action.id === 'back') return;
+      if (action.id === 'previous') {
+        offset = Math.max(0, offset - pageSize);
+        continue;
+      }
+      if (action.id === 'next') {
+        offset += pageSize;
+        continue;
+      }
+      if (action.id === 'filter') {
+        const field = await askOptionWithButtons(
+          conversation,
+          ctx,
+          'Choose an impact filter. Filters apply to the loaded linked-script list.',
+          [
+            { id: 'binding', label: 'Binding mode' },
+            { id: 'lifecycle', label: 'Script lifecycle' },
+            { id: 'evaluation', label: 'Evaluation outcome' },
+            { id: 'clear', label: 'Clear filters' },
+            { id: 'back', label: '⬅️ Back' },
+          ],
+          { prefix: 'agent-flow-impact-filter', columns: 1, ensureActive },
+        );
+        ensureActive();
+        if (field?.id === 'clear') {
+          bindingFilter = 'all';
+          lifecycleFilter = 'all';
+          evaluationFilter = 'all';
+          offset = 0;
+          continue;
+        }
+        if (!['binding', 'lifecycle', 'evaluation'].includes(field?.id)) continue;
+        const values = [...new Set(impactRows.map((row) => row[field.id].toLowerCase()))].sort();
+        const selectedValue = await askOptionWithButtons(
+          conversation,
+          ctx,
+          `Filter by ${field.id}.`,
+          [{ id: 'all', label: 'All values' }, ...values.map((value, index) => ({ id: `value-${index}`, label: value }))],
+          { prefix: 'agent-flow-impact-filter-value', columns: 1, ensureActive },
+        );
+        ensureActive();
+        const selected = values[Number(String(selectedValue?.id || '').replace('value-', ''))];
+        const value = selectedValue?.id === 'all' ? 'all' : selected || 'all';
+        if (field.id === 'binding') bindingFilter = value;
+        else if (field.id === 'lifecycle') lifecycleFilter = value;
+        else evaluationFilter = value;
+        offset = 0;
+        continue;
+      }
+      if (action.id === 'browse') {
+        const selected = await selectItem(conversation, ctx, {
+          prompt: 'Search the filtered linked scripts and choose one to inspect.',
+          items: filteredRows,
+          prefix: 'agent-flow-impact-script',
+          ensureActive,
+          getItemId: (row) => row.scriptId,
+          getItemLabel: (row) => `${row.name} · ${row.binding} · ${row.lifecycle} · eval ${row.evaluation}`,
+          searchLabel: 'script name or ID',
+        });
+        ensureActive();
+        const row = selected?.item;
+        if (!row) continue;
+        const actionDetail = await askOptionWithButtons(
+          conversation,
+          ctx,
+          `Script ${escape(row.name)} (${escape(row.scriptId)})\nBinding: ${row.binding}${Number.isSafeInteger(row.version) && row.version > 0 ? ` v${row.version}` : ''}\nLifecycle: ${escape(row.lifecycle)}\nAgent version status: ${escape(row.versionStatus)}\nLatest evaluation: ${escape(row.evaluation)}\nEvaluation reports are operator-reported unless explicitly marked Speko-verified.`,
+          [
+            ...(Number.isSafeInteger(row.version) && row.version > 0 ? [{ id: 'evaluations', label: '📚 Evaluation history for this version' }] : []),
+            { id: 'back', label: '⬅️ Back' },
+          ],
+          { prefix: 'agent-flow-impact-script-detail', columns: 1, ensureActive },
+        );
+        ensureActive();
+        if (actionDetail?.id === 'evaluations') {
+          let cursor = null;
+          const seen = new Set();
+          while (true) {
+            let reportPage;
+            try {
+              reportPage = await fetchEvaluationReportPage(agentId, row.version, cursor);
+            } catch (error) {
+              rethrowIfCancelled(error);
+              await ctx.reply(formatApiError(error, 'Could not load evaluation history'));
+              break;
+            }
+            ensureActive();
+            if (!reportPage || !Array.isArray(reportPage.reports)
+              || (reportPage.nextCursor !== null && typeof reportPage.nextCursor !== 'string')) {
+              await ctx.reply('Speko returned an invalid evaluation history page.');
+              break;
+            }
+            const reports = reportPage.reports.filter((report) => Number(report?.version_number) === row.version);
+            const lines = reports.map((report) => `• ${escape(String(report.outcome || 'unknown'))} · ${escape(String(report.report_id || '').slice(0, 64))} · ${escape(String(report.reported_at || 'time unavailable'))} · ${report.verified_by_speko === true ? 'Speko-verified' : 'operator-reported'}`);
+            const nextCursor = reportPage.nextCursor;
+            const pageAction = await askOptionWithButtons(
+              conversation,
+              ctx,
+              `Evaluation history for ${escape(row.name)} · agent v${row.version}\n${lines.length ? lines.join('\n') : 'No reports on this page.'}`,
+              [
+                ...(nextCursor ? [{ id: 'next', label: '⬇️ Next reports page' }] : []),
+                { id: 'back', label: '⬅️ Back' },
+              ],
+              { prefix: 'agent-flow-impact-evaluation-history', columns: 1, ensureActive },
+            );
+            ensureActive();
+            if (pageAction?.id !== 'next' || !nextCursor || seen.has(nextCursor)) break;
+            seen.add(nextCursor);
+            cursor = nextCursor;
+          }
+        }
+        continue;
+      }
+      if (action.id === 'export') {
+        const reportRows = filteredRows.slice(0, 100);
+        for (let start = 0; start < reportRows.length; start += 8) {
+          const csv = [
+            'script_id,name,binding,agent_version,agent_version_status,script_lifecycle,evaluation',
+            ...reportRows.slice(start, start + 8).map((row) => [row.scriptId, row.name, row.binding, row.version, row.versionStatus, row.lifecycle, row.evaluation].map(csvCell).join(',')),
+          ].join('\n');
+          await ctx.reply(`Metadata-only impact report · rows ${start + 1}-${Math.min(start + 8, reportRows.length)} of ${reportRows.length}${filteredRows.length > 100 ? ` (first 100 of ${filteredRows.length})` : ''}.\n<pre>${html(csv)}</pre>`, { parse_mode: 'HTML' });
+          ensureActive();
+        }
+      }
+    }
+  }
+
   async function showVersionHealth(conversation, ctx, ensureActive, agent, linkedScripts) {
     let records;
     try {
@@ -1418,30 +1589,7 @@ function createAgentFlowsMenu({
       'Tool configuration is not versioned with the agent and may affect calls pinned to older versions.',
     ].join('\n'));
     if (impactRows.length) {
-      const action = await askOptionWithButtons(
-        conversation,
-        ctx,
-        'Export the linked script impact review as redacted operational metadata?',
-        [
-          { id: 'export', label: '📤 Export impact report' },
-          { id: 'back', label: '⬅️ Back' },
-        ],
-        { prefix: 'agent-flow-impact-export', columns: 1, ensureActive },
-      );
-      ensureActive();
-      if (action?.id === 'export') {
-        const csvCell = (value) => `"${String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/"/g, '""').slice(0, 64)}"`;
-        const html = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const reportRows = impactRows.slice(0, 100);
-        for (let offset = 0; offset < reportRows.length; offset += 8) {
-          const csv = [
-            'script_id,name,binding,agent_version,agent_version_status,script_lifecycle,evaluation',
-            ...reportRows.slice(offset, offset + 8).map((row) => [row.scriptId, row.name, row.binding, row.version, row.versionStatus, row.lifecycle, row.evaluation].map(csvCell).join(',')),
-          ].join('\n');
-          await ctx.reply(`Metadata-only linked script impact report · rows ${offset + 1}-${Math.min(offset + 8, reportRows.length)} of ${reportRows.length}${impactRows.length > 100 ? ` (of ${impactRows.length}; first 100 exported)` : ''}. Prompts, phone numbers, calls, and credentials are excluded.\n<pre>${html(csv)}</pre>`, { parse_mode: 'HTML' });
-          ensureActive();
-        }
-      }
+      await showScriptImpactReview(conversation, ctx, ensureActive, impactRows, safeAgentId(agent));
     }
   }
 
@@ -1725,8 +1873,8 @@ function createAgentFlowsMenu({
       from: null,
       to: null,
     };
-    const knownOperations = new Set(['create', 'draft_update', 'deploy', 'rollback', 'readiness_review']);
-    const knownStatuses = new Set(['started', 'succeeded', 'failed', 'uncertain', 'acknowledged']);
+    const knownOperations = new Set(['create', 'draft_update', 'deploy', 'rollback', 'readiness_review', 'reconcile']);
+    const knownStatuses = new Set(['started', 'succeeded', 'failed', 'uncertain', 'acknowledged', 'reconciled']);
     const formatDate = (value) => {
       if (!value) return null;
       const timestamp = Date.parse(value);
@@ -1769,6 +1917,16 @@ function createAgentFlowsMenu({
         if (filters.to && (!Number.isFinite(eventTime) || eventTime > Date.parse(filters.to))) return false;
         return true;
       }).slice(0, 100);
+      const completedRequestIds = new Set(agentEvents
+        .filter((event) => event?.status !== 'started'
+          && event?.details?.operation !== 'reconcile'
+          && typeof event?.details?.request_id === 'string')
+        .map((event) => event.details.request_id));
+      const displayEvents = agentEvents.filter((event) => (
+        !(event?.status === 'started'
+          && typeof event?.details?.request_id === 'string'
+          && completedRequestIds.has(event.details.request_id))
+      ));
       const hasReleaseEvidence = agentEvents.some((event) => (
         event?.details?.operation === 'deploy' && Array.isArray(event?.details?.script_bindings)
       ));
@@ -1797,7 +1955,7 @@ function createAgentFlowsMenu({
           bindings,
         };
       }
-      const lines = agentEvents.slice(0, 10).map((event) => {
+      const lines = displayEvents.slice(0, 10).map((event) => {
         const operation = knownOperations.has(event?.details?.operation)
           ? event.details.operation
           : 'agent operation';
@@ -1840,19 +1998,19 @@ function createAgentFlowsMenu({
         .map(([field, value]) => `${field}=${escape(value)}`);
       const actions = [
         { id: 'filter', label: '🔎 Filter audit events' },
-        ...(agentEvents.some((event) => event?.status === 'uncertain')
+        ...(getPendingUncertainEvents(agentEvents, agentId).length
           ? [{ id: 'reconcile', label: '🧭 Reconcile uncertain operation (read-only)' }]
           : []),
         ...(agentEvents.length ? [{ id: 'export', label: '📤 Export redacted metadata' }] : []),
         ...(activeFilters.length ? [{ id: 'clear', label: '🧹 Clear filters' }] : []),
         { id: 'back', label: '⬅️ Back' },
       ];
-      const uncertain = agentEvents.some((event) => event?.status === 'uncertain');
+      const uncertain = getPendingUncertainEvents(agentEvents, agentId).length > 0;
       const action = await askOptionWithButtons(
         conversation,
         ctx,
         [
-          `Recent draft and lifecycle operations for ${escape(agent.label || agentId)} (${agentEvents.length} filtered event(s), maximum 100).`,
+          `Recent lifecycle operations for ${escape(agent.label || agentId)} (${displayEvents.length} grouped event(s), maximum 100 audit rows). Started and completed entries with the same request ID are shown once.`,
           ...(activeFilters.length ? [`Filters: ${activeFilters.join(', ')}`] : []),
           ...(lines.length ? lines : ['No audit events match these filters.']),
           ...(uncertain
@@ -1865,7 +2023,7 @@ function createAgentFlowsMenu({
       ensureActive();
       if (!action?.id || action.id === 'back') return;
       if (action.id === 'reconcile') {
-        await reconcileUncertainOperations(ctx, ensureActive, agent, agentEvents);
+        await reconcileUncertainOperations(conversation, ctx, ensureActive, agent, agentEvents);
         continue;
       }
       if (action.id === 'clear') {
@@ -1873,7 +2031,7 @@ function createAgentFlowsMenu({
         continue;
       }
       if (action.id === 'export') {
-        const exportRows = agentEvents.slice(0, 12).map((event) => {
+        const exportRows = displayEvents.slice(0, 12).map((event) => {
           const details = event?.details || {};
           const version = details.draft_version
             ?? details.resulting_version
@@ -2113,11 +2271,22 @@ function createAgentFlowsMenu({
     }
   }
 
-  async function reconcileUncertainOperations(ctx, ensureActive, agent, events) {
+  function getPendingUncertainEvents(events, agentId) {
+    const resolvedRequestIds = new Set(events
+      .filter((event) => event?.status === 'reconciled'
+        && event?.details?.reconciliation_outcome
+        && event.details.reconciliation_outcome !== 'unresolved'
+        && typeof event.details.related_request_id === 'string')
+      .map((event) => event.details.related_request_id));
+    return events.filter((event) => event?.details?.agent_id === agentId
+      && event?.status === 'uncertain'
+      && !resolvedRequestIds.has(event?.details?.request_id))
+      .slice(0, 5);
+  }
+
+  async function reconcileUncertainOperations(conversation, ctx, ensureActive, agent, events) {
     const agentId = safeAgentId(agent);
-    const uncertainEvents = events.filter((event) => (
-      event?.details?.agent_id === agentId && event?.status === 'uncertain'
-    )).slice(0, 5);
+    const uncertainEvents = getPendingUncertainEvents(events, agentId);
     if (!uncertainEvents.length) {
       await ctx.reply('No uncertain lifecycle operations were found in the latest audit page. Refresh history to check again.');
       return;
@@ -2151,6 +2320,70 @@ function createAgentFlowsMenu({
       'Compare the observed state with the request above. If provider reads are unavailable or do not explain the outcome, contact an administrator and do not retry.',
     ];
     await ctx.reply(lines.join('\n'));
+    const selected = await askOptionWithButtons(
+      conversation,
+      ctx,
+      'Select an uncertain operation to record an operator reconciliation outcome. This never retries the operation.',
+      [
+        ...uncertainEvents.map((event, index) => ({
+          id: `uncertain-${index}`,
+          label: `${event.details.operation || 'operation'} · ${event.details.request_id || 'request ID missing'} · ${event.timestamp || 'time unavailable'}`,
+        })),
+        { id: 'back', label: '⬅️ Back' },
+      ],
+      { prefix: 'agent-flow-reconcile-select', columns: 1, ensureActive },
+    );
+    ensureActive();
+    const selectedIndex = Number(String(selected?.id || '').replace('uncertain-', ''));
+    const selectedEvent = String(selected?.id || '').startsWith('uncertain-')
+      && Number.isSafeInteger(selectedIndex)
+      ? uncertainEvents[selectedIndex]
+      : null;
+    if (!selectedEvent) return;
+    const relatedRequestId = String(selectedEvent?.details?.request_id || '');
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(relatedRequestId)) {
+      await ctx.reply('This uncertain event has no valid request ID, so it cannot be reconciled safely. Contact an administrator and do not retry.');
+      return;
+    }
+    const outcome = await askOptionWithButtons(
+      conversation,
+      ctx,
+      `Choose the reconciliation result for request ${escape(relatedRequestId)} based on the refreshed provider state above. Your selection is an operator attestation.`,
+      [
+        { id: 'confirmed_succeeded', label: '✅ Confirmed operation succeeded' },
+        { id: 'confirmed_not_applied', label: '🛑 Confirmed no provider change' },
+        { id: 'unresolved', label: '❔ Still unresolved' },
+        { id: 'back', label: '⬅️ Back' },
+      ],
+      { prefix: 'agent-flow-reconcile-outcome', columns: 1, ensureActive },
+    );
+    ensureActive();
+    if (!['confirmed_succeeded', 'confirmed_not_applied', 'unresolved'].includes(outcome?.id)) return;
+    const approved = await confirm(
+      conversation,
+      ctx,
+      `Record ${outcome.id} for request ${relatedRequestId}? This adds an operator audit record only; it does not retry or change the provider.`,
+      ensureActive,
+    );
+    ensureActive();
+    if (!approved) return;
+    try {
+      await recordLifecycleReconciliation(agentId, {
+        related_request_id: relatedRequestId,
+        outcome: outcome.id,
+        ...(Number.isSafeInteger(liveVersion) && liveVersion > 0 ? { observed_live_version: liveVersion } : {}),
+        ...(draft?.has_draft === true && Number.isSafeInteger(Number(draft.draft_version_number))
+          ? { observed_draft_version: Number(draft.draft_version_number) }
+          : {}),
+      });
+      ensureActive();
+      await ctx.reply(outcome.id === 'unresolved'
+        ? 'Reconciliation outcome saved as unresolved. Do not retry the provider operation.'
+        : 'Reconciliation outcome saved. This records the operator conclusion and does not run a provider operation.');
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await ctx.reply(formatApiError(error, 'Could not save the reconciliation outcome'));
+    }
   }
 
   function getReleaseEvidenceFreshness(event, currentState) {
@@ -2158,6 +2391,10 @@ function createAgentFlowsMenu({
     if (!currentState) return ' · evidence freshness unavailable';
     const savedBindings = Array.isArray(details.script_bindings) ? details.script_bindings : null;
     if (!savedBindings || !Array.isArray(currentState.bindings)) return ' · script impact freshness unavailable';
+    if (details.script_bindings_truncated === true
+      || (Number.isSafeInteger(details.script_bindings_total) && details.script_bindings_total > savedBindings.length)) {
+      return ` · freshness incomplete (${savedBindings.length} of ${details.script_bindings_total || 'unknown'} bindings stored)`;
+    }
     const normalize = (bindings) => bindings
       .map((binding) => ({
         script_id: String(binding?.script_id || ''),
@@ -2297,6 +2534,8 @@ function createAgentFlowsMenu({
       version: binding.version,
       lifecycle_state: binding.lifecycleState,
     }));
+    releaseGate.script_bindings_total = bindingSnapshot.length;
+    releaseGate.script_bindings_truncated = bindingSnapshot.length > 500;
     const phrase = `DEPLOY ${agentId} v${version}`;
     const confirmation = await promptText(
       conversation,
@@ -2673,7 +2912,8 @@ function createAgentFlowsMenu({
       }
       const latestEvent = recentEvents.find((event) => event?.details?.agent_id === agent.id);
       const latestOperation = latestEvent?.details?.operation;
-      const resumableOperation = ['draft_update', 'deploy', 'rollback'].includes(latestOperation);
+      const pendingUncertain = getPendingUncertainEvents(recentEvents, agent.id);
+      const resumableOperation = pendingUncertain.length > 0 || ['draft_update', 'deploy', 'rollback'].includes(latestOperation);
       const activitySummary = latestEvent
         ? `\n*Last activity:* ${escape(String(latestOperation || 'agent operation'))} · ${escape(String(latestEvent.status || 'unknown'))} · ${escape(String(latestEvent.timestamp || 'time unavailable'))}${latestEvent.status === 'uncertain' ? '\n⚠️ Outcome needs read-only reconciliation before any retry.' : ''}`
         : '';
@@ -2700,7 +2940,7 @@ function createAgentFlowsMenu({
         ctx,
         `🤖 *Speko Agent Flow*\n*Agent:* ${escape(agent.label || agent.id)}\n*ID:* ${escape(agent.id)}${agent.id === defaultAgentId ? '\n*Workspace default:* Yes' : ''}${activitySummary}\n\n*Linked call scripts (${linkedScripts.length}):*\n${linkedSummary}${versionHealthNote}`,
         [
-          ...(resumableOperation ? [{ id: 'resume', label: latestEvent.status === 'uncertain' ? '🧭 Resume: reconcile last operation' : `▶️ Continue: ${latestOperation.replace('_', ' ')}` }] : []),
+          ...(resumableOperation ? [{ id: 'resume', label: pendingUncertain.length ? '🧭 Resume: reconcile uncertain operation' : `▶️ Continue: ${latestOperation.replace('_', ' ')}` }] : []),
           { id: 'readiness', label: '🩺 Profile & readiness' },
           { id: 'edit-settings', label: '✏️ Edit draft settings' },
           { id: 'templates', label: '📦 Safe settings template' },
@@ -2728,8 +2968,8 @@ function createAgentFlowsMenu({
       if (action?.id === 'readiness') {
         await showReadiness(conversation, ctx, ensureActive, agent);
       } else if (action?.id === 'resume') {
-        if (latestEvent?.status === 'uncertain') {
-          await reconcileUncertainOperations(ctx, ensureActive, agent, recentEvents);
+        if (pendingUncertain.length) {
+          await reconcileUncertainOperations(conversation, ctx, ensureActive, agent, recentEvents);
         } else if (latestOperation === 'draft_update') {
           await editDraftSettings(conversation, ctx, ensureActive, agent);
         } else {

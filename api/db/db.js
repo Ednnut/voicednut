@@ -507,6 +507,30 @@ class EnhancedDatabase {
                 PRIMARY KEY(template_id, template_version),
                 FOREIGN KEY(template_id) REFERENCES call_templates(id) ON DELETE CASCADE
             )`,
+            `CREATE TABLE IF NOT EXISTS call_template_test_runs (
+                run_id TEXT PRIMARY KEY,
+                template_id INTEGER NOT NULL,
+                template_version INTEGER NOT NULL,
+                speko_agent_id TEXT,
+                speko_agent_version INTEGER,
+                validation_type TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('passed', 'failed')),
+                required_variable_count INTEGER NOT NULL DEFAULT 0,
+                missing_variable_count INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(template_id) REFERENCES call_templates(id) ON DELETE CASCADE
+            )`,
+            `CREATE TABLE IF NOT EXISTS call_template_governance_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                template_id INTEGER NOT NULL,
+                template_version INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                actor_id TEXT,
+                actor_source TEXT,
+                details TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(template_id) REFERENCES call_templates(id) ON DELETE CASCADE
+            )`,
 
             // Enhanced webhook notifications table with delivery metrics
             `CREATE TABLE IF NOT EXISTS webhook_notifications (
@@ -1104,6 +1128,8 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_call_templates_name ON call_templates(name)',
             'CREATE INDEX IF NOT EXISTS idx_call_templates_lifecycle_state ON call_templates(lifecycle_state)',
             'CREATE INDEX IF NOT EXISTS idx_call_template_versions_template_version ON call_template_versions(template_id, version)',
+            'CREATE INDEX IF NOT EXISTS idx_call_template_test_runs_template_version ON call_template_test_runs(template_id, template_version, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_call_template_governance_events_template_created ON call_template_governance_events(template_id, created_at)',
             
             // Notification indexes
             'CREATE INDEX IF NOT EXISTS idx_notifications_status ON webhook_notifications(status)',
@@ -2158,9 +2184,6 @@ class EnhancedDatabase {
         const hours = Number.isFinite(Number(options.hours))
             ? Math.max(1, Math.min(24 * 90, Math.floor(Number(options.hours))))
             : 24 * 30;
-        const limit = Number.isFinite(Number(options.limit))
-            ? Math.max(1, Math.min(100, Math.floor(Number(options.limit))))
-            : 50;
 
         return new Promise((resolve, reject) => {
             const sql = `
@@ -2188,15 +2211,16 @@ class EnhancedDatabase {
                 SELECT
                     created.script_id,
                     created.script_version,
-                    created.speko_agent_id,
-                    created.speko_agent_version,
+                    date(created.created_at) AS day,
+                    COALESCE(o.disposition, 'unclassified') AS disposition,
                     COUNT(*) AS calls_total,
                     SUM(CASE WHEN lower(COALESCE(c.status, '')) = 'completed' THEN 1 ELSE 0 END) AS completed,
                     SUM(CASE WHEN lower(COALESCE(c.status, '')) IN ('failed', 'busy', 'no-answer', 'voicemail', 'canceled') THEN 1 ELSE 0 END) AS unsuccessful,
                     SUM(CASE WHEN lower(COALESCE(c.status, '')) NOT IN ('completed', 'failed', 'busy', 'no-answer', 'voicemail', 'canceled') THEN 1 ELSE 0 END) AS other_status,
                     SUM(CASE WHEN o.call_sid IS NOT NULL AND o.disposition IS NOT NULL THEN 1 ELSE 0 END) AS calls_with_disposition,
                     AVG(CASE WHEN c.duration >= 0 THEN c.duration ELSE NULL END) AS average_duration_seconds,
-                    SUM(CASE WHEN c.duration >= 0 THEN 1 ELSE 0 END) AS duration_count
+                    SUM(CASE WHEN c.duration >= 0 THEN 1 ELSE 0 END) AS duration_count,
+                    SUM(CASE WHEN created.speko_agent_id IS NULL OR created.speko_agent_version IS NULL THEN 1 ELSE 0 END) AS calls_missing_agent_version
                 FROM created
                 LEFT JOIN calls c ON c.call_sid = created.call_sid
                 LEFT JOIN call_outcomes o ON o.call_sid = created.call_sid
@@ -2204,12 +2228,11 @@ class EnhancedDatabase {
                 GROUP BY
                     created.script_id,
                     created.script_version,
-                    created.speko_agent_id,
-                    created.speko_agent_version
-                ORDER BY calls_total DESC, created.script_version DESC
-                LIMIT ?
+                    date(created.created_at),
+                    COALESCE(o.disposition, 'unclassified')
+                ORDER BY created.script_version DESC, day DESC, calls_total DESC
             `;
-            this.db.all(sql, [hours, String(templateId), limit], (err, rows) => {
+            this.db.all(sql, [hours, String(templateId)], (err, rows) => {
                 if (err) {
                     reject(err);
                     return;
@@ -2547,7 +2570,7 @@ class EnhancedDatabase {
         });
     }
 
-    async updateCallTemplate(id, payload, expectedVersion = null) {
+    async updateCallTemplate(id, payload, expectedVersion = null, expectedLifecycleState = null, auditEvent = null) {
         const fields = [];
         const values = [];
         const mapping = {
@@ -2667,19 +2690,98 @@ class EnhancedDatabase {
         if (!fields.length) {
             return 0;
         }
+        const lifecycleStateGuard = ['draft', 'review', 'approved', 'live']
+            .includes(String(expectedLifecycleState || '').toLowerCase())
+            ? String(expectedLifecycleState).toLowerCase()
+            : null;
+        const lifecycleReset = ['review', 'approved', 'live'].includes(lifecycleStateGuard);
+        if (lifecycleReset) {
+            fields.push(
+                "lifecycle_state = 'draft'",
+                'submitted_for_review_at = NULL',
+                'reviewed_at = NULL',
+                'reviewed_by = NULL',
+                'review_note = NULL',
+                'live_at = NULL',
+                'live_by = NULL',
+            );
+        }
         fields.push('version = COALESCE(version, 1) + 1');
         fields.push('updated_at = CURRENT_TIMESTAMP');
         values.push(id);
         const versionGuard = Number.isSafeInteger(Number(expectedVersion)) && Number(expectedVersion) > 0;
         if (versionGuard) values.push(Number(expectedVersion));
+        if (lifecycleStateGuard) values.push(lifecycleStateGuard);
+        if (auditEvent && !versionGuard) {
+            throw new Error('Audited call-template updates require expectedVersion.');
+        }
         return new Promise((resolve, reject) => {
-            const sql = `UPDATE call_templates SET ${fields.join(', ')} WHERE id = ?${versionGuard ? ' AND version = ?' : ''}`;
-            this.db.run(sql, values, function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.changes);
-                }
+            const sql = `UPDATE call_templates SET ${fields.join(', ')} WHERE id = ?${versionGuard ? ' AND COALESCE(version, 1) = ?' : ''}${lifecycleStateGuard ? " AND COALESCE(lifecycle_state, 'draft') = ?" : ''}`;
+            if (!versionGuard) {
+                this.db.run(sql, values, function(err) {
+                    if (err) reject(err);
+                    else resolve(this.changes);
+                });
+                return;
+            }
+            const connection = this.db;
+            connection.serialize(() => {
+                connection.run('BEGIN IMMEDIATE', (beginError) => {
+                    if (beginError) return reject(beginError);
+                    connection.run(sql, values, function(updateError) {
+                        if (updateError) {
+                            connection.run('ROLLBACK');
+                            return reject(updateError);
+                        }
+                        if (this.changes === 0) {
+                            connection.run('ROLLBACK');
+                            return resolve(0);
+                        }
+                        const shouldRecordEvent = Boolean(auditEvent) || lifecycleReset;
+                        if (!shouldRecordEvent) {
+                            connection.run('COMMIT', (commitError) => {
+                                if (commitError) {
+                                    connection.run('ROLLBACK');
+                                    reject(commitError);
+                                } else {
+                                    resolve(1);
+                                }
+                            });
+                            return;
+                        }
+                        const event = auditEvent || {
+                            type: 'reset_to_draft_by_edit',
+                            details: { previous_state: lifecycleStateGuard },
+                        };
+                        connection.run(
+                            `INSERT INTO call_template_governance_events
+                                (template_id, template_version, event_type, actor_id, actor_source, details)
+                             VALUES (?, ?, ?, ?, ?, ?)`,
+                            [
+                                id,
+                                Number(expectedVersion) + 1,
+                                String(event.type || 'script_updated').slice(0, 64),
+                                event.actor_id == null ? null : String(event.actor_id).slice(0, 128),
+                                event.actor_source ? String(event.actor_source).slice(0, 40) : null,
+                                JSON.stringify(event.details || {}),
+                            ],
+                            (eventError) => {
+                                if (eventError) {
+                                    connection.run('ROLLBACK');
+                                    return reject(eventError);
+                                }
+                                connection.run('COMMIT', (commitError) => {
+                                    if (commitError) {
+                                        connection.run('ROLLBACK');
+                                        reject(commitError);
+                                    } else {
+                                        resolve(1);
+                                    }
+                                });
+                            },
+                        );
+                    });
+                });
             });
         });
     }
@@ -2714,18 +2816,307 @@ class EnhancedDatabase {
         const actorId = actor.actor_id ? String(actor.actor_id).slice(0, 128) : null;
         const actorSource = actor.actor_source ? String(actor.actor_source).slice(0, 40) : null;
         return new Promise((resolve, reject) => {
+            const connection = this.db;
+            connection.serialize(() => {
+                connection.run('BEGIN IMMEDIATE', (beginError) => {
+                    if (beginError) return reject(beginError);
+                    connection.get(
+                        `SELECT version, lifecycle_state FROM call_templates WHERE id = ?`,
+                        [templateId],
+                        (selectError, script) => {
+                            if (selectError) {
+                                connection.run('ROLLBACK');
+                                return reject(selectError);
+                            }
+                            if (
+                                !script
+                                || Number(script.version) !== Number(version)
+                                || String(script.lifecycle_state || 'draft') !== 'draft'
+                            ) {
+                                connection.run('ROLLBACK');
+                                const error = new Error('Call script changed before release evidence was saved.');
+                                error.code = 'call_script_release_evidence_conflict';
+                                error.status = 409;
+                                return reject(error);
+                            }
+                            connection.run(
+                                `INSERT INTO call_template_release_evidence (
+                                    template_id, template_version, evidence, actor_id, actor_source, updated_at
+                                 ) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                                 ON CONFLICT(template_id, template_version) DO UPDATE SET
+                                    evidence = excluded.evidence,
+                                    actor_id = excluded.actor_id,
+                                    actor_source = excluded.actor_source,
+                                    updated_at = CURRENT_TIMESTAMP`,
+                                [templateId, version, serializedEvidence, actorId, actorSource],
+                                (saveError) => {
+                                    if (saveError) {
+                                        connection.run('ROLLBACK');
+                                        return reject(saveError);
+                                    }
+                                    connection.run(
+                                        `INSERT INTO call_template_governance_events
+                                            (template_id, template_version, event_type, actor_id, actor_source, details)
+                                         VALUES (?, ?, 'release_evidence_saved', ?, ?, ?)`,
+                                        [
+                                            templateId,
+                                            version,
+                                            actorId,
+                                            actorSource,
+                                            JSON.stringify({
+                                                evidence_snapshot: evidence || {},
+                                            }),
+                                        ],
+                                        (eventError) => {
+                                            if (eventError) {
+                                                connection.run('ROLLBACK');
+                                                return reject(eventError);
+                                            }
+                                            connection.run('COMMIT', (commitError) => {
+                                                if (commitError) {
+                                                    connection.run('ROLLBACK');
+                                                    reject(commitError);
+                                                } else {
+                                                    resolve();
+                                                }
+                                            });
+                                        },
+                                    );
+                                },
+                            );
+                        },
+                    );
+                });
+            });
+        });
+    }
+
+    async createCallTemplateTestRun(run = {}) {
+        const values = [
+            String(run.run_id || '').slice(0, 80),
+            Number(run.template_id),
+            Number(run.template_version),
+            run.speko_agent_id ? String(run.speko_agent_id).slice(0, 128) : null,
+            Number.isSafeInteger(Number(run.speko_agent_version))
+                ? Number(run.speko_agent_version)
+                : null,
+            String(run.validation_type || 'template_render').slice(0, 40),
+            run.status === 'passed' ? 'passed' : 'failed',
+            Math.max(0, Number(run.required_variable_count) || 0),
+            Math.max(0, Number(run.missing_variable_count) || 0),
+        ];
+        return new Promise((resolve, reject) => {
             this.db.run(
-                `INSERT INTO call_template_release_evidence (
-                    template_id, template_version, evidence, actor_id, actor_source, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                 ON CONFLICT(template_id, template_version) DO UPDATE SET
-                    evidence = excluded.evidence,
-                    actor_id = excluded.actor_id,
-                    actor_source = excluded.actor_source,
-                    updated_at = CURRENT_TIMESTAMP`,
-                [templateId, version, serializedEvidence, actorId, actorSource],
-                (err) => err ? reject(err) : resolve(),
+                `INSERT INTO call_template_test_runs (
+                    run_id, template_id, template_version, speko_agent_id, speko_agent_version,
+                    validation_type, status, required_variable_count, missing_variable_count
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                values,
+                (err) => err ? reject(err) : resolve(run.run_id),
             );
+        });
+    }
+
+    async getCallTemplateTestRun(runId) {
+        return new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT run_id, template_id, template_version, speko_agent_id, speko_agent_version,
+                        validation_type, status, required_variable_count, missing_variable_count, created_at
+                 FROM call_template_test_runs
+                 WHERE run_id = ?
+                 LIMIT 1`,
+                [String(runId || '').slice(0, 80)],
+                (err, row) => err ? reject(err) : resolve(row || null),
+            );
+        });
+    }
+
+    async listCallTemplateTestRuns(templateId, version, limit = 20) {
+        const safeLimit = Number.isSafeInteger(Number(limit))
+            ? Math.max(1, Math.min(50, Number(limit)))
+            : 20;
+        return new Promise((resolve, reject) => {
+            this.db.all(
+                `SELECT run_id, template_id, template_version, speko_agent_id, speko_agent_version,
+                        validation_type, status, required_variable_count, missing_variable_count, created_at
+                 FROM call_template_test_runs
+                 WHERE template_id = ? AND template_version = ?
+                 ORDER BY created_at DESC, run_id DESC
+                 LIMIT ?`,
+                [templateId, version, safeLimit],
+                (err, rows) => err ? reject(err) : resolve(rows || []),
+            );
+        });
+    }
+
+    async listCallTemplateGovernanceEvents(templateId, limit = 50) {
+        const safeLimit = Number.isSafeInteger(Number(limit))
+            ? Math.max(1, Math.min(100, Number(limit)))
+            : 50;
+        return new Promise((resolve, reject) => {
+            this.db.all(
+                `SELECT id, template_id, template_version, event_type, actor_id, actor_source, details, created_at
+                 FROM call_template_governance_events
+                 WHERE template_id = ?
+                 ORDER BY id DESC
+                 LIMIT ?`,
+                [templateId, safeLimit],
+                (err, rows) => err ? reject(err) : resolve(rows || []),
+            );
+        });
+    }
+
+    async transitionCallTemplateLifecycle(templateId, options = {}) {
+        const { expectedVersion, expectedState, updates = {}, event = {} } = options;
+        const mapping = {
+            lifecycle_state: 'lifecycle_state',
+            submitted_for_review_at: 'submitted_for_review_at',
+            reviewed_at: 'reviewed_at',
+            reviewed_by: 'reviewed_by',
+            review_note: 'review_note',
+            live_at: 'live_at',
+            live_by: 'live_by',
+        };
+        const assignments = [];
+        const values = [];
+        for (const [key, column] of Object.entries(mapping)) {
+            if (!Object.prototype.hasOwnProperty.call(updates, key)) continue;
+            assignments.push(`${column} = ?`);
+            values.push(key === 'review_note' && updates[key] != null
+                ? String(updates[key]).slice(0, 500)
+                : updates[key] == null ? null : String(updates[key]));
+        }
+        if (!assignments.length) return 0;
+        assignments.push('updated_at = CURRENT_TIMESTAMP');
+
+        return new Promise((resolve, reject) => {
+            const connection = this.db;
+            connection.serialize(() => {
+                connection.run('BEGIN IMMEDIATE', (beginError) => {
+                    if (beginError) return reject(beginError);
+                    connection.run(
+                        `UPDATE call_templates
+                         SET ${assignments.join(', ')}
+                         WHERE id = ? AND COALESCE(version, 1) = ?
+                           AND COALESCE(lifecycle_state, 'draft') = ?`,
+                        [...values, templateId, expectedVersion, expectedState],
+                        function(updateError) {
+                            if (updateError) {
+                                connection.run('ROLLBACK');
+                                return reject(updateError);
+                            }
+                            if (this.changes === 0) {
+                                connection.run('ROLLBACK');
+                                return resolve(0);
+                            }
+                            const nextState = updates.lifecycle_state || expectedState;
+                            const eventDetails = JSON.stringify(event.details || {});
+                            connection.run(
+                                `INSERT INTO call_template_governance_events
+                                    (template_id, template_version, event_type, actor_id, actor_source, details)
+                                 VALUES (?, ?, ?, ?, ?, ?)`,
+                                [
+                                    templateId,
+                                    expectedVersion,
+                                    String(event.type || `lifecycle_${nextState}`).slice(0, 64),
+                                    event.actor_id ? String(event.actor_id).slice(0, 128) : null,
+                                    event.actor_source ? String(event.actor_source).slice(0, 40) : null,
+                                    eventDetails,
+                                ],
+                                (eventError) => {
+                                    if (eventError) {
+                                        connection.run('ROLLBACK');
+                                        return reject(eventError);
+                                    }
+                                    connection.run('COMMIT', (commitError) => {
+                                        if (commitError) {
+                                            connection.run('ROLLBACK');
+                                            reject(commitError);
+                                        } else {
+                                            resolve(1);
+                                        }
+                                    });
+                                },
+                            );
+                        },
+                    );
+                });
+            });
+        });
+    }
+
+    async promoteCallTemplateLiveIfVersion(templateId, actor = {}, expectedVersion) {
+        return new Promise((resolve, reject) => {
+            const connection = this.db;
+            connection.serialize(() => {
+                connection.run('BEGIN IMMEDIATE', (beginError) => {
+                    if (beginError) return reject(beginError);
+                    connection.run(
+                        `UPDATE call_templates
+                         SET lifecycle_state = 'live',
+                             live_at = CURRENT_TIMESTAMP,
+                             live_by = ?,
+                             updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ? AND COALESCE(version, 1) = ?
+                           AND COALESCE(lifecycle_state, 'draft') = 'approved'`,
+                        [
+                            actor.actor_id == null ? null : String(actor.actor_id).slice(0, 128),
+                            templateId,
+                            expectedVersion,
+                        ],
+                        function(promoteError) {
+                            if (promoteError) {
+                                connection.run('ROLLBACK');
+                                return reject(promoteError);
+                            }
+                            if (this.changes === 0) {
+                                connection.run('ROLLBACK');
+                                return resolve(0);
+                            }
+                            connection.run(
+                                `UPDATE call_templates
+                                 SET lifecycle_state = 'approved',
+                                     live_at = NULL,
+                                     live_by = NULL,
+                                     updated_at = CURRENT_TIMESTAMP
+                                 WHERE lifecycle_state = 'live' AND id != ?`,
+                                [templateId],
+                                (demoteError) => {
+                                    if (demoteError) {
+                                        connection.run('ROLLBACK');
+                                        return reject(demoteError);
+                                    }
+                                    connection.run(
+                                        `INSERT INTO call_template_governance_events
+                                            (template_id, template_version, event_type, actor_id, actor_source, details)
+                                         VALUES (?, ?, 'promoted_live', ?, ?, '{}')`,
+                                        [
+                                            templateId,
+                                            expectedVersion,
+                                            actor.actor_id == null ? null : String(actor.actor_id).slice(0, 128),
+                                            actor.actor_source ? String(actor.actor_source).slice(0, 40) : null,
+                                        ],
+                                        (eventError) => {
+                                            if (eventError) {
+                                                connection.run('ROLLBACK');
+                                                return reject(eventError);
+                                            }
+                                            connection.run('COMMIT', (commitError) => {
+                                                if (commitError) {
+                                                    connection.run('ROLLBACK');
+                                                    reject(commitError);
+                                                } else {
+                                                    resolve(1);
+                                                }
+                                            });
+                                        },
+                                    );
+                                },
+                            );
+                        },
+                    );
+                });
+            });
         });
     }
 
