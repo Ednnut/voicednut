@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { createReleaseManifest } = require("../../agents/releaseManifest");
+const { createReleaseManifest, digestReleaseManifest, verifyReleaseManifest } = require("../../agents/releaseManifest");
 
 describe("release manifest", () => {
   it("canonicalizes dependencies and gives the same snapshot a stable digest", () => {
@@ -21,5 +21,8 @@ describe("release manifest", () => {
     });
     assert.equal(first.digest, second.digest);
     assert.deepEqual(first.manifest.dependencies.knowledge_bases.map((item) => item.id), ["kb-a", "kb-b"]);
+    assert.equal(digestReleaseManifest(first.manifest), first.digest);
+    assert.equal(verifyReleaseManifest(first.manifest, first.digest), true);
+    assert.equal(verifyReleaseManifest({ ...first.manifest, agent_id: "other-agent" }, first.digest), false);
   });
 });

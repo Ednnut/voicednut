@@ -114,6 +114,26 @@ describe("customer account and tenant routes", function () {
     assert.equal(foreignRelease.status, 404);
   });
 
+  it("rejects approval decisions that do not match the immutable release digest", async () => {
+    const owner = await register("release-approval@example.test", "Approval workspace");
+    const agent = await createAgent(owner.token, "Approval candidate");
+    const preview = await request(app).post(`/api/customer/agents/${agent.id}/release-preview`)
+      .set(auth(owner.token)).send({ version: 1 });
+    assert.equal(preview.status, 201);
+    const base = `/api/customer/agents/${agent.id}/releases/${preview.body.release_id}/approval`;
+    const mismatch = await request(app).post(base).set(auth(owner.token)).send({
+      decision: "approved", manifest_digest: `sha256:${"0".repeat(64)}`,
+    });
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.body.error, "customer_agent_manifest_changed");
+
+    const selfApproval = await request(app).post(base).set(auth(owner.token)).send({
+      decision: "approved", manifest_digest: preview.body.release_preview.digest,
+    });
+    assert.equal(selfApproval.status, 403);
+    assert.equal(selfApproval.body.error, "customer_release_separation_required");
+  });
+
   async function createAgent(token, name = "Staging agent", configuration = {}) {
     const response = await request(app).post("/api/customer/agents").set(auth(token)).send({
       name,
