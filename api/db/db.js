@@ -262,6 +262,7 @@ class EnhancedDatabase {
                 description TEXT,
                 system_prompt TEXT NOT NULL,
                 first_message TEXT NOT NULL,
+                template_variables_json TEXT NOT NULL DEFAULT '[]',
                 status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'active', 'archived')),
                 published_version_id TEXT,
                 published_at DATETIME,
@@ -281,6 +282,7 @@ class EnhancedDatabase {
                 description TEXT,
                 system_prompt TEXT NOT NULL,
                 first_message TEXT NOT NULL,
+                template_variables_json TEXT NOT NULL DEFAULT '[]',
                 created_by TEXT NOT NULL,
                 rollback_of_version_id TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -314,6 +316,44 @@ class EnhancedDatabase {
             `CREATE TRIGGER IF NOT EXISTS customer_agent_publications_no_delete
                 BEFORE DELETE ON customer_agent_publications
                 BEGIN SELECT RAISE(ABORT, 'customer_agent_publications_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_release_manifests (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                agent_version_id TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(organization_id, agent_id, manifest_digest),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_version_id) REFERENCES customer_agent_versions(id) ON DELETE RESTRICT,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_manifests_no_update
+                BEFORE UPDATE ON customer_agent_release_manifests
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_manifests_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_manifests_no_delete
+                BEFORE DELETE ON customer_agent_release_manifests
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_manifests_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_release_events (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                release_id TEXT NOT NULL,
+                event_type TEXT NOT NULL CHECK(event_type IN ('preview_created')),
+                actor_id TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(release_id) REFERENCES customer_agent_release_manifests(id) ON DELETE RESTRICT,
+                FOREIGN KEY(actor_id) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_events_no_update
+                BEFORE UPDATE ON customer_agent_release_events
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_events_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_events_no_delete
+                BEFORE DELETE ON customer_agent_release_events
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_events_are_immutable'); END`,
             `CREATE TABLE IF NOT EXISTS customer_call_usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 organization_id TEXT NOT NULL,
@@ -333,6 +373,85 @@ class EnhancedDatabase {
                 FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
                 FOREIGN KEY(user_id) REFERENCES customer_users(id),
                 FOREIGN KEY(customer_agent_id) REFERENCES customer_agents(id)
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_knowledge_bases (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'archived')),
+                created_by TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_version_knowledge_bases (
+                organization_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                agent_version_id TEXT NOT NULL,
+                knowledge_base_id TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(agent_version_id, knowledge_base_id),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_version_id) REFERENCES customer_agent_versions(id) ON DELETE RESTRICT,
+                FOREIGN KEY(knowledge_base_id) REFERENCES customer_knowledge_bases(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_version_knowledge_bases_no_update
+                BEFORE UPDATE ON customer_agent_version_knowledge_bases
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_version_knowledge_bases_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_version_knowledge_bases_no_delete
+                BEFORE DELETE ON customer_agent_version_knowledge_bases
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_version_knowledge_bases_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS customer_knowledge_documents (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                knowledge_base_id TEXT NOT NULL,
+                document_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                latest_version_number INTEGER NOT NULL DEFAULT 0 CHECK(latest_version_number >= 0),
+                created_by TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(organization_id, knowledge_base_id, document_key),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(knowledge_base_id) REFERENCES customer_knowledge_bases(id) ON DELETE RESTRICT,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TABLE IF NOT EXISTS customer_knowledge_document_versions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                knowledge_base_id TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                version_number INTEGER NOT NULL CHECK(version_number > 0),
+                content_sha256 TEXT NOT NULL,
+                content TEXT NOT NULL,
+                processing_status TEXT NOT NULL
+                    CHECK(processing_status IN ('indexed', 'failed')),
+                created_by TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(document_id, version_number),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(knowledge_base_id) REFERENCES customer_knowledge_bases(id) ON DELETE RESTRICT,
+                FOREIGN KEY(document_id) REFERENCES customer_knowledge_documents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(created_by) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS customer_knowledge_document_versions_no_update
+                BEFORE UPDATE ON customer_knowledge_document_versions
+                BEGIN SELECT RAISE(ABORT, 'customer_knowledge_document_versions_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_knowledge_document_versions_no_delete
+                BEFORE DELETE ON customer_knowledge_document_versions
+                BEGIN SELECT RAISE(ABORT, 'customer_knowledge_document_versions_are_immutable'); END`,
+            `CREATE VIRTUAL TABLE IF NOT EXISTS customer_knowledge_fts USING fts5(
+                version_id UNINDEXED,
+                organization_id UNINDEXED,
+                knowledge_base_id UNINDEXED,
+                document_id UNINDEXED,
+                title,
+                content,
+                tokenize='unicode61 remove_diacritics 2'
             )`,
 
             // Enhanced calls table with comprehensive tracking
@@ -1022,6 +1141,33 @@ class EnhancedDatabase {
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(call_sid) REFERENCES calls(call_sid)
             )`,
+            `CREATE TABLE IF NOT EXISTS call_quality_evaluation_runs (
+                id TEXT PRIMARY KEY,
+                call_sid TEXT NOT NULL,
+                organization_id TEXT,
+                agent_id TEXT,
+                agent_revision_id TEXT,
+                evaluation_type TEXT NOT NULL DEFAULT 'post_call_qa'
+                    CHECK(evaluation_type = 'post_call_qa'),
+                status TEXT NOT NULL
+                    CHECK(status IN ('running', 'scored', 'insufficient_transcript', 'skipped', 'failed')),
+                score INTEGER,
+                passed INTEGER NOT NULL DEFAULT 0,
+                shadow_mode INTEGER NOT NULL DEFAULT 1,
+                profile TEXT,
+                rubric_version TEXT,
+                metrics TEXT NOT NULL DEFAULT '{}',
+                findings TEXT NOT NULL DEFAULT '[]',
+                recommendations TEXT NOT NULL DEFAULT '[]',
+                error_code TEXT,
+                started_at DATETIME NOT NULL,
+                completed_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(call_sid) REFERENCES calls(call_sid),
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_id) REFERENCES customer_agents(id) ON DELETE RESTRICT,
+                FOREIGN KEY(agent_revision_id) REFERENCES customer_agent_versions(id) ON DELETE RESTRICT
+            )`,
 
         ];
 
@@ -1098,6 +1244,10 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_calls_phone_number ON calls(phone_number)',
             'CREATE INDEX IF NOT EXISTS idx_calls_organization_created ON calls(organization_id, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_customer_call_usage_org_created ON customer_call_usage(organization_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_knowledge_bases_org_status ON customer_knowledge_bases(organization_id, status, created_at DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agent_version_knowledge_bases_agent ON customer_agent_version_knowledge_bases(organization_id, agent_id, agent_version_id)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_knowledge_documents_base ON customer_knowledge_documents(organization_id, knowledge_base_id, updated_at DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_knowledge_document_versions_doc ON customer_knowledge_document_versions(organization_id, document_id, version_number DESC)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agents_organization ON customer_agents(organization_id, status, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agent_versions_org_agent ON customer_agent_versions(organization_id, agent_id, version_number DESC)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agent_publications_org_agent ON customer_agent_publications(organization_id, agent_id, published_at DESC)',
@@ -1204,6 +1354,9 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_call_quality_reports_call_sid ON call_quality_reports(call_sid)',
             'CREATE INDEX IF NOT EXISTS idx_call_quality_reports_status ON call_quality_reports(status)',
             'CREATE INDEX IF NOT EXISTS idx_call_quality_reports_updated_at ON call_quality_reports(updated_at)',
+            'CREATE INDEX IF NOT EXISTS idx_call_quality_eval_runs_call_started ON call_quality_evaluation_runs(call_sid, started_at DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_call_quality_eval_runs_org_agent_started ON call_quality_evaluation_runs(organization_id, agent_id, started_at DESC)',
+            'CREATE INDEX IF NOT EXISTS idx_call_quality_eval_runs_revision_started ON call_quality_evaluation_runs(agent_revision_id, started_at DESC)',
         ];
 
         for (const index of indexes) {
@@ -1343,16 +1496,29 @@ class EnhancedDatabase {
             });
         }
 
+        for (const [tableName, columnName] of [
+            ['customer_agents', 'template_variables_json'],
+            ['customer_agent_versions', 'template_variables_json'],
+        ]) {
+            const columns = await new Promise((resolve, reject) => {
+                this.db.all(`PRAGMA table_info(${tableName})`, (error, rows) => error ? reject(error) : resolve(rows || []));
+            });
+            if (columns.some((column) => column.name === columnName)) continue;
+            await new Promise((resolve, reject) => {
+                this.db.run(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} TEXT NOT NULL DEFAULT '[]'`, (error) => error ? reject(error) : resolve());
+            });
+        }
+
         // Existing mutable agents get a truthful baseline snapshot only. Historical edits and
         // historical calls are not reconstructed; the latter remain unversioned (NULL).
         await new Promise((resolve, reject) => {
             this.db.run(`
                 INSERT OR IGNORE INTO customer_agent_versions (
                     id, organization_id, agent_id, version_number, name, description,
-                    system_prompt, first_message, created_by, created_at
+                    system_prompt, first_message, template_variables_json, created_by, created_at
                 )
                 SELECT lower(hex(randomblob(16))), a.organization_id, a.id, 1,
-                    a.name, a.description, a.system_prompt, a.first_message, a.created_by,
+                    a.name, a.description, a.system_prompt, a.first_message, a.template_variables_json, a.created_by,
                     COALESCE(a.updated_at, a.created_at, CURRENT_TIMESTAMP)
                 FROM customer_agents a
                 WHERE NOT EXISTS (
@@ -7529,6 +7695,73 @@ class EnhancedDatabase {
         return this.upsertCallOutcome({
             call_sid: normalizedCallSid,
             [field]: true,
+        });
+    }
+
+    async startCallQualityEvaluationRun(run = {}) {
+        const id = String(run.id || '').trim() || randomUUID();
+        const callSid = String(run.call_sid || run.callSid || '').trim();
+        if (!callSid) throw new Error('call_sid is required');
+        const startedAt = run.started_at ? String(run.started_at) : new Date().toISOString();
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                INSERT INTO call_quality_evaluation_runs (
+                    id, call_sid, organization_id, agent_id, agent_revision_id,
+                    evaluation_type, status, profile, rubric_version, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'post_call_qa', 'running', ?, ?, ?)
+            `, [
+                id,
+                callSid,
+                String(run.organization_id || '').trim() || null,
+                String(run.agent_id || '').trim() || null,
+                String(run.agent_revision_id || '').trim() || null,
+                String(run.profile || '').trim() || null,
+                String(run.rubric_version || '').trim() || 'post_call_qa_v1',
+                startedAt,
+            ], function onRun(error) {
+                if (error) reject(error);
+                else resolve({ ok: true, id, changes: this.changes || 0 });
+            });
+        });
+    }
+
+    async completeCallQualityEvaluationRun(runId, report = {}) {
+        const id = String(runId || '').trim();
+        if (!id) throw new Error('evaluation id is required');
+        const allowedStatuses = new Set(['scored', 'insufficient_transcript', 'skipped', 'failed']);
+        const statusValue = String(report.status || 'failed').trim().toLowerCase();
+        const status = allowedStatuses.has(statusValue) ? statusValue : 'failed';
+        const score = report.score !== null && report.score !== undefined && report.score !== '' &&
+            Number.isFinite(Number(report.score))
+            ? Math.max(0, Math.min(100, Math.floor(Number(report.score))))
+            : null;
+        const errorCode = /^[a-z0-9_]{1,80}$/i.test(String(report.error_code || ''))
+            ? String(report.error_code).toLowerCase()
+            : null;
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                UPDATE call_quality_evaluation_runs
+                SET status = ?, score = ?, passed = ?, shadow_mode = ?, profile = ?,
+                    rubric_version = ?, metrics = ?, findings = ?, recommendations = ?,
+                    error_code = ?, completed_at = ?
+                WHERE id = ? AND status = 'running'
+            `, [
+                status,
+                score,
+                report.passed === true ? 1 : 0,
+                report.shadow_mode === true ? 1 : 0,
+                String(report.profile || '').trim() || null,
+                String(report.version || report.rubric_version || 'post_call_qa_v1').trim(),
+                JSON.stringify(report.metrics && typeof report.metrics === 'object' ? report.metrics : {}),
+                JSON.stringify(Array.isArray(report.findings) ? report.findings : []),
+                JSON.stringify(Array.isArray(report.recommendations) ? report.recommendations : []),
+                errorCode,
+                report.completed_at ? String(report.completed_at) : new Date().toISOString(),
+                id,
+            ], function onRun(error) {
+                if (error) reject(error);
+                else resolve({ ok: true, changes: this.changes || 0 });
+            });
         });
     }
 

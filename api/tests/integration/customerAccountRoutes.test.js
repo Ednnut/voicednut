@@ -61,11 +61,65 @@ describe("customer account and tenant routes", function () {
     return { Authorization: `Bearer ${token}` };
   }
 
+  it("exposes authenticated provider capabilities and rejects unsupported requirements", async () => {
+    const guest = await request(app).get("/api/customer/provider-capabilities");
+    assert.equal(guest.status, 401);
+    const owner = await register("provider-capabilities@example.test", "Provider workspace");
+    const catalog = await request(app).get("/api/customer/provider-capabilities").set(auth(owner.token));
+    assert.equal(catalog.status, 200);
+    assert.equal(catalog.body.availability_checked, false);
+    assert.equal(catalog.body.deployment_supported, false);
+    assert(catalog.body.providers.some((provider) => provider.id === "speko"));
+
+    const valid = await request(app).post("/api/customer/provider-capabilities/validate")
+      .set(auth(owner.token)).send({ provider: "speko", required_capabilities: ["outbound_voice"] });
+    assert.equal(valid.status, 200);
+    assert.equal(valid.body.supported, true);
+
+    const unsupported = await request(app).post("/api/customer/provider-capabilities/validate")
+      .set(auth(owner.token)).send({ provider: "speko", required_capabilities: ["calendar_write"] });
+    assert.equal(unsupported.status, 422);
+    assert.equal(unsupported.body.issues[0].code, "provider_capability_unsupported");
+  });
+
+  it("creates tenant-scoped release previews bound to an exact immutable revision", async () => {
+    const owner = await register("release-preview@example.test", "Release workspace");
+    const other = await register("release-preview-other@example.test", "Other release workspace");
+    const agent = await createAgent(owner.token, "Release candidate", {
+      template_variables: [{ name: "customer", type: "string", required: true }],
+    });
+    const response = await request(app).post(`/api/customer/agents/${agent.id}/release-preview`)
+      .set(auth(owner.token)).send({ version: 1 });
+    assert.equal(response.status, 201);
+    assert.equal(response.body.release_preview.manifest.draft_revision.number, 1);
+    assert.match(response.body.release_preview.digest, /^sha256:[a-f0-9]{64}$/);
+    assert.equal(response.body.deployable, false);
+    const repeated = await request(app).post(`/api/customer/agents/${agent.id}/release-preview`)
+      .set(auth(owner.token)).send({ version: 1 });
+    assert.equal(repeated.status, 200);
+    assert.equal(repeated.body.release_id, response.body.release_id);
+    const history = await request(app).get(`/api/customer/agents/${agent.id}/releases`)
+      .set(auth(owner.token));
+    assert.equal(history.status, 200);
+    assert.equal(history.body.releases.length, 1);
+    const detail = await request(app).get(`/api/customer/agents/${agent.id}/releases/${response.body.release_id}`)
+      .set(auth(owner.token));
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.release.events[0].event_type, "preview_created");
+    const foreign = await request(app).post(`/api/customer/agents/${agent.id}/release-preview`)
+      .set(auth(other.token)).send({ version: 1 });
+    assert.equal(foreign.status, 404);
+    const foreignRelease = await request(app).get(`/api/customer/agents/${agent.id}/releases/${response.body.release_id}`)
+      .set(auth(other.token));
+    assert.equal(foreignRelease.status, 404);
+  });
+
   async function createAgent(token, name = "Staging agent", configuration = {}) {
     const response = await request(app).post("/api/customer/agents").set(auth(token)).send({
       name,
       system_prompt: configuration.system_prompt || "Answer the caller's question briefly and clearly.",
       first_message: configuration.first_message || "Hello, this is a staging voice test.",
+      ...(configuration.template_variables ? { template_variables: configuration.template_variables } : {}),
     });
     assert.equal(response.status, 201);
     return response.body.agent;
@@ -406,9 +460,15 @@ describe("customer account and tenant routes", function () {
         "PRAGMA table_info(customer_agents)",
         (error, rows) => error ? reject(error) : resolve(rows.map((column) => column.name)),
       ));
-      for (const column of ["published_version_id", "published_at", "published_by"]) {
+      for (const column of ["published_version_id", "published_at", "published_by", "template_variables_json"]) {
         assert(agentColumns.includes(column), `expected additive ${column} column`);
       }
+      const baselineVariables = await new Promise((resolve, reject) => migrated.db.get(
+        "SELECT template_variables_json FROM customer_agent_versions WHERE agent_id = ? AND version_number = 1",
+        ["legacy-agent"],
+        (error, result) => error ? reject(error) : resolve(result),
+      ));
+      assert.deepEqual(baselineVariables, { template_variables_json: "[]" });
       const publicationTable = await new Promise((resolve, reject) => migrated.db.get(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customer_agent_publications'",
         (error, row) => error ? reject(error) : resolve(row),
@@ -574,6 +634,169 @@ describe("customer account and tenant routes", function () {
     const archivedClone = await request(app).post(`/api/customer/agents/${source.id}/clone`)
       .set(auth(owner.token)).send({});
     assert.equal(archivedClone.status, 404);
+  });
+
+  it("indexes versioned text knowledge and retrieves only an assigned tenant base", async () => {
+    const owner = await register("knowledge-owner@example.test", "Knowledge workspace");
+    const other = await register("knowledge-other@example.test", "Other knowledge workspace");
+    const agent = await createAgent(owner.token, "Knowledge agent");
+    const baseResponse = await request(app).post("/api/customer/knowledge-bases")
+      .set(auth(owner.token)).send({ name: "Support handbook", description: "Approved support text" });
+    assert.equal(baseResponse.status, 201);
+    const baseId = baseResponse.body.knowledge_base.id;
+
+    const firstDocument = await request(app).post(`/api/customer/knowledge-bases/${baseId}/documents`)
+      .set(auth(owner.token)).send({
+        title: "Refund guidance",
+        content: "Refund processing requires invoice validation and a five business day review.",
+      });
+    assert.equal(firstDocument.status, 201);
+    assert.equal(firstDocument.body.document.version_number, 1);
+    const secondDocument = await request(app).post(`/api/customer/knowledge-bases/${baseId}/documents`)
+      .set(auth(owner.token)).send({
+        title: "Refund guidance",
+        content: "Refund processing requires invoice validation and a three business day review.",
+      });
+    assert.equal(secondDocument.status, 201);
+    assert.equal(secondDocument.body.document.version_number, 2);
+
+    const unattached = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice" });
+    assert.equal(unattached.status, 200);
+    assert.deepEqual(unattached.body.results, []);
+    const assignment = await request(app).put(`/api/customer/agents/${agent.id}/knowledge-bases`)
+      .set(auth(owner.token)).send({ knowledge_base_ids: [baseId] });
+    assert.equal(assignment.status, 200);
+    assert.equal(assignment.body.agent.version_number, 2);
+    assert.equal(assignment.body.knowledge_bases[0].id, baseId);
+    const versions = await request(app).get(`/api/customer/agents/${agent.id}/versions`).set(auth(owner.token));
+    assert.equal(versions.status, 200);
+    assert.deepEqual(versions.body.versions[0].knowledge_bases.map((base) => base.id), [baseId]);
+    assert.deepEqual(versions.body.versions[1].knowledge_bases, []);
+    const search = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice" });
+    assert.equal(search.status, 200);
+    assert.equal(search.body.results.length, 1);
+    assert.equal(search.body.results[0].version_number, 2);
+    assert.equal(search.body.results[0].document_version_id, secondDocument.body.document.version_id);
+    assert.equal(search.body.results[0].content_trust, "untrusted_document_content");
+    assert.match(search.body.results[0].excerpt, /three business day/i);
+
+    const originalRevisionSearch = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice", version_number: 1 });
+    assert.equal(originalRevisionSearch.status, 200);
+    assert.deepEqual(originalRevisionSearch.body.results, []);
+    const updated = await request(app).patch(`/api/customer/agents/${agent.id}`)
+      .set(auth(owner.token)).set("If-Match", `"customer-agent:${encodeURIComponent(agent.id)}:v2"`)
+      .send({ description: "Preserve revision knowledge mapping" });
+    assert.equal(updated.status, 200);
+    const carriedSearch = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice" });
+    assert.equal(carriedSearch.status, 200);
+    assert.equal(carriedSearch.body.results.length, 1);
+
+    const cloned = await request(app).post(`/api/customer/agents/${agent.id}/clone`)
+      .set(auth(owner.token)).send({});
+    assert.equal(cloned.status, 201);
+    const cloneSearch = await request(app).post(`/api/customer/agents/${cloned.body.agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice" });
+    assert.equal(cloneSearch.status, 200);
+    assert.equal(cloneSearch.body.results.length, 1);
+
+    const rollbackWithoutKnowledge = await request(app).post(`/api/customer/agents/${agent.id}/rollback`)
+      .set(auth(owner.token)).send({ version: 1 });
+    assert.equal(rollbackWithoutKnowledge.status, 200);
+    const rollbackSearch = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice" });
+    assert.deepEqual(rollbackSearch.body.results, []);
+    const rollbackWithKnowledge = await request(app).post(`/api/customer/agents/${agent.id}/rollback`)
+      .set(auth(owner.token)).send({ version: 2 });
+    assert.equal(rollbackWithKnowledge.status, 200);
+    const restoredKnowledge = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
+      .set(auth(owner.token)).send({ query: "refund invoice" });
+    assert.equal(restoredKnowledge.body.results.length, 1);
+
+    const oversized = await request(app).post(`/api/customer/knowledge-bases/${baseId}/documents`)
+      .set(auth(owner.token)).send({ title: "Too large", content: "x".repeat(70000) });
+    assert.equal(oversized.status, 400);
+    const foreignBase = await request(app).get(`/api/customer/knowledge-bases/${baseId}/documents`)
+      .set(auth(other.token));
+    assert.equal(foreignBase.status, 404);
+    const foreignAssignment = await request(app).put(`/api/customer/agents/${agent.id}/knowledge-bases`)
+      .set(auth(other.token)).send({ knowledge_base_ids: [baseId] });
+    assert.equal(foreignAssignment.status, 404);
+  });
+
+  it("persists typed template declarations by revision and previews without resolving secret references", async () => {
+    const owner = await register("variables-owner@example.test", "Variables workspace");
+    const other = await register("variables-other@example.test", "Other variables workspace");
+    const agentResponse = await request(app).post("/api/customer/agents")
+      .set(auth(owner.token)).send({
+        name: "Personalized helper",
+        system_prompt: "Welcome {{customer_name}}. Your tier is {{tier}}. Secret={{api_key}}",
+        first_message: "Hello {{customer_name}}.",
+        template_variables: [
+          { name: "customer_name", type: "string", description: "Caller name", required: true, example_value: "Ari" },
+          { name: "tier", type: "enum", required: false, default_value: "standard", options: ["standard", "premium"] },
+          { name: "api_key", type: "string", required: true, source: "secret_reference", secret_reference: "workspace.provider.key" },
+        ],
+      });
+    assert.equal(agentResponse.status, 201);
+    const agentId = agentResponse.body.agent.id;
+    assert.equal(agentResponse.body.agent.template_variables.length, 3);
+    const validation = await request(app).post(`/api/customer/agents/${agentId}/validate`)
+      .set(auth(owner.token)).send({});
+    assert.equal(validation.status, 200);
+    assert.equal(validation.body.validation.valid, true);
+
+    const invalidSchema = await request(app).patch(`/api/customer/agents/${agentId}`)
+      .set(auth(owner.token)).set("If-Match", `"customer-agent:${encodeURIComponent(agentId)}:v1"`)
+      .send({ template_variables: [{ name: "Broken", type: "string", required: true }] });
+    assert.equal(invalidSchema.status, 400);
+    assert.equal(invalidSchema.body.error, "template_variables_invalid");
+
+    const preview = await request(app).post(`/api/customer/agents/${agentId}/preview`)
+      .set(auth(owner.token)).send({ values: { customer_name: "Sam" } });
+    assert.equal(preview.status, 422);
+    assert.equal(preview.body.preview.system_prompt, "Welcome Sam. Your tier is standard. Secret=[secret reference not resolved in preview]");
+    assert.deepEqual(preview.body.preview.unresolved_secret_references, ["api_key"]);
+    assert.equal(JSON.stringify(preview.body).includes("workspace.provider.key"), false);
+
+    const updated = await request(app).patch(`/api/customer/agents/${agentId}`)
+      .set(auth(owner.token)).set("If-Match", `"customer-agent:${encodeURIComponent(agentId)}:v1"`)
+      .send({ template_variables: [{ name: "customer_name", type: "string", required: true, example_value: "Ari" }] });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.agent.version_number, 2);
+    const versions = await request(app).get(`/api/customer/agents/${agentId}/versions`).set(auth(owner.token));
+    assert.equal(versions.body.versions[0].template_variables.length, 1);
+    assert.equal(versions.body.versions[1].template_variables.length, 3);
+    const invalidRevision = await request(app).post(`/api/customer/agents/${agentId}/validate`)
+      .set(auth(owner.token)).send({ version: 2 });
+    assert.equal(invalidRevision.status, 422);
+    assert.ok(invalidRevision.body.validation.issues.some((issue) => issue.code === "template_variable_reference_unknown"));
+    const blockedPublish = await request(app).post(`/api/customer/agents/${agentId}/publish`)
+      .set(auth(owner.token)).send({});
+    assert.equal(blockedPublish.status, 422);
+    const historicalPreview = await request(app).post(`/api/customer/agents/${agentId}/preview`)
+      .set(auth(owner.token)).send({ version: 1, values: { customer_name: "Jules" } });
+    assert.equal(historicalPreview.status, 422);
+    assert.match(historicalPreview.body.preview.system_prompt, /tier is standard/);
+    assert.equal(historicalPreview.body.preview.system_prompt.includes("workspace.provider.key"), false);
+    const cloned = await request(app).post(`/api/customer/agents/${agentId}/clone`)
+      .set(auth(owner.token)).send({});
+    assert.equal(cloned.status, 201);
+    assert.equal(cloned.body.agent.template_variables.length, 1);
+    const restored = await request(app).post(`/api/customer/agents/${agentId}/rollback`)
+      .set(auth(owner.token)).send({ version: 1 });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.agent.template_variables.length, 3);
+    const published = await request(app).post(`/api/customer/agents/${agentId}/publish`)
+      .set(auth(owner.token)).send({});
+    assert.equal(published.status, 200);
+    assert.equal(published.body.agent.template_variables.length, 3);
+    const foreign = await request(app).post(`/api/customer/agents/${agentId}/preview`)
+      .set(auth(other.token)).send({ values: {} });
+    assert.equal(foreign.status, 404);
   });
 
   it("refuses to publish an immutable revision that fails configuration validation", async () => {
@@ -882,10 +1105,6 @@ describe("customer account and tenant routes", function () {
       }),
       JSON.stringify(["confirm_customer_next_step"]), "2026-12-21T00:00:00.000Z",
     ]);
-
-    const firstCalls = await request(app).get("/api/customer/calls").set(auth(first.token));
-    assert.equal(firstCalls.status, 200);
-    assert.deepEqual(firstCalls.body.calls.map((call) => call.call_sid), ["call-a"]);
     const firstVersion = await new Promise((resolve, reject) => {
       database.db.get(
         "SELECT id FROM customer_agent_versions WHERE agent_id = ? AND version_number = 1",
@@ -893,6 +1112,37 @@ describe("customer account and tenant routes", function () {
         (error, row) => error ? reject(error) : resolve(row),
       );
     });
+    await database.startCallQualityEvaluationRun({
+      id: "qa-run-call-a-v1",
+      call_sid: "call-a",
+      organization_id: first.organization.id,
+      agent_id: firstAgent.id,
+      agent_revision_id: firstVersion.id,
+      profile: "support",
+      rubric_version: "post_call_qa_v1",
+      started_at: "2026-12-21T00:01:00.000Z",
+    });
+    const qaRunCompletion = await database.completeCallQualityEvaluationRun("qa-run-call-a-v1", {
+      status: "scored",
+      score: 82,
+      passed: true,
+      shadow_mode: true,
+      profile: "support",
+      version: "post_call_qa_v1",
+      completed_at: "2026-12-21T00:01:02.000Z",
+      metrics: { total_turns: 6, agent_attribution: {
+        organization_id: first.organization.id,
+        agent_id: firstAgent.id,
+        agent_revision_id: firstVersion.id,
+      } },
+      findings: ["resolution_complete"],
+      recommendations: [],
+    });
+    assert.equal(qaRunCompletion.changes, 1);
+
+    const firstCalls = await request(app).get("/api/customer/calls").set(auth(first.token));
+    assert.equal(firstCalls.status, 200);
+    assert.deepEqual(firstCalls.body.calls.map((call) => call.call_sid), ["call-a"]);
     const foreignCall = await request(app).get("/api/customer/calls/call-b").set(auth(first.token));
     assert.equal(foreignCall.status, 404);
     const firstCall = await request(app).get("/api/customer/calls/call-a").set(auth(first.token));
@@ -937,6 +1187,26 @@ describe("customer account and tenant routes", function () {
     assert(!JSON.stringify(recording.body).includes("recording_url"));
     const secondUsage = await request(app).get("/api/customer/usage").set(auth(second.token));
     assert.deepEqual(secondUsage.body.usage.by_agent_version.map((entry) => entry.agent_id), [secondAgent.id]);
+    const evaluations = await request(app).get(`/api/customer/agents/${firstAgent.id}/evaluations`)
+      .query({ limit: 10 }).set(auth(first.token));
+    assert.equal(evaluations.status, 200);
+    assert.equal(evaluations.body.evaluations.length, 1);
+    assert.equal(evaluations.body.evaluations[0].call_sid, "call-a");
+    assert.equal(evaluations.body.evaluations[0].qa.evaluation_id, "qa-run-call-a-v1");
+    assert.equal(evaluations.body.evaluations[0].qa.attribution.agent_revision_id, firstVersion.id);
+    const evaluationSummary = await request(app).get(`/api/customer/agents/${firstAgent.id}/evaluations/summary`)
+      .set(auth(first.token));
+    assert.equal(evaluationSummary.status, 200);
+    assert.equal(evaluationSummary.body.summaries[0].agent_revision_id, firstVersion.id);
+    assert.equal(evaluationSummary.body.summaries[0].scored_runs, 1);
+    assert.equal(evaluationSummary.body.summaries[0].passed_runs, 1);
+    assert.equal(evaluationSummary.body.summaries[0].average_score, 82);
+    const foreignEvaluations = await request(app).get(`/api/customer/agents/${firstAgent.id}/evaluations`)
+      .set(auth(second.token));
+    assert.equal(foreignEvaluations.status, 404);
+    const foreignSummary = await request(app).get(`/api/customer/agents/${firstAgent.id}/evaluations/summary`)
+      .set(auth(second.token));
+    assert.equal(foreignSummary.status, 404);
   });
 
   it("keeps staging calls disabled unless an owner has an explicitly enabled staging route", async () => {
@@ -990,18 +1260,38 @@ describe("customer account and tenant routes", function () {
       return baseInitiator(requestData);
     };
     const owner = await register("staging-metered@example.test");
-    const agent = await createAgent(owner.token);
+    const agent = await createAgent(owner.token, "Staging agent", {
+      system_prompt: "Answer {{customer_name}} clearly.",
+      first_message: "Hello {{customer_name}}.",
+      template_variables: [{ name: "customer_name", type: "string", required: true, validation: { min_length: 2 } }],
+    });
     const endpoint = `/api/customer/agents/${agent.id}/test-call`;
     const key = "staging-test-request-0001";
+    const missingVariables = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", "staging-missing-values-01").send({ number: "+15550001111" });
+    assert.equal(missingVariables.status, 422);
+    assert.equal(missingVariables.body.error, "customer_agent_variables_invalid");
+    assert.equal(initiationCount, 0);
     const first = await request(app).post(endpoint).set(auth(owner.token))
-      .set("Idempotency-Key", key).send({ number: "+15550001111" });
+      .set("Idempotency-Key", key).send({ number: "+15550001111", variables: { customer_name: "Ari" } });
     assert.equal(first.status, 201);
     assert.equal(first.body.call.provider, "speko");
     assert.match(first.body.call.call_sid, /^speko_[a-f0-9]{32}$/);
     assert.equal(initiationCount, 1);
-    assert.equal(lastCustomerCallPayload.prompt, agent.agent_configuration.instructions.system_prompt);
-    assert.equal(lastCustomerCallPayload.first_message, agent.agent_configuration.instructions.greeting);
+    assert.equal(lastCustomerCallPayload.prompt, "Answer Ari clearly.");
+    assert.equal(lastCustomerCallPayload.first_message, "Hello Ari.");
     assert.deepEqual(lastCustomerCallOwnership.agent_configuration_snapshot, agent.agent_configuration);
+
+    const invalidVariable = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", "staging-invalid-values-01")
+      .send({ number: "+15550001111", variables: { customer_name: "A" } });
+    assert.equal(invalidVariable.status, 422);
+    assert.equal(initiationCount, 1);
+
+    const conflictingVariables = await request(app).post(endpoint).set(auth(owner.token))
+      .set("Idempotency-Key", key).send({ number: "+15550001111", variables: { customer_name: "Bea" } });
+    assert.equal(conflictingVariables.status, 409);
+    assert.equal(conflictingVariables.body.error, "idempotency_conflict");
 
     const savedCall = await new Promise((resolve, reject) => {
       database.db.get("SELECT organization_id, customer_agent_id, customer_agent_version_id, status FROM calls WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
@@ -1025,18 +1315,19 @@ describe("customer account and tenant routes", function () {
     assert.deepEqual(completedUsage, { status: "completed", duration_seconds: 37 });
 
     const replay = await request(app).post(endpoint).set(auth(owner.token))
-      .set("Idempotency-Key", key).send({ number: "+15550001111" });
+      .set("Idempotency-Key", key).send({ number: "+15550001111", variables: { customer_name: "Ari" } });
     assert.equal(replay.status, 200);
     assert.equal(replay.body.replayed, true);
     assert.equal(initiationCount, 1);
 
     const conflictingReplay = await request(app).post(endpoint).set(auth(owner.token))
-      .set("Idempotency-Key", key).send({ number: "+15550002222" });
+      .set("Idempotency-Key", key).send({ number: "+15550002222", variables: { customer_name: "Ari" } });
     assert.equal(conflictingReplay.status, 409);
     assert.equal(conflictingReplay.body.error, "idempotency_conflict");
 
     const capped = await request(app).post(endpoint).set(auth(owner.token))
-      .set("Idempotency-Key", "staging-test-request-0002").send({ number: "+15550001111" });
+      .set("Idempotency-Key", "staging-test-request-0002")
+      .send({ number: "+15550001111", variables: { customer_name: "Ari" } });
     assert.equal(capped.status, 429);
     assert.equal(capped.body.error, "customer_staging_daily_limit_reached");
     assert.equal(initiationCount, 1);

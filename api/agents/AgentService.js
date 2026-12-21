@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const { createAgentVersionManager } = require("./AgentVersionManager");
 const { withCustomerAgentConfiguration } = require("./agentConfiguration");
+const { inspectTemplateReferences, resolveTemplatePreview, validateTemplateVariables } = require("./templateVariables");
 
 const CUSTOMER_AGENT_MUTABLE_FIELDS = Object.freeze({
   name: 80,
@@ -40,13 +41,41 @@ function validateAgentRevision(version, agentId) {
     system_prompt: version.system_prompt,
     first_message: version.first_message,
   });
+  const templateVariables = parseTemplateVariables(version.template_variables_json);
+  const variableValidation = templateVariables === null
+    ? { ok: false, code: "template_variables_invalid", message: "Stored template variable declarations are malformed" }
+    : validateTemplateVariables(templateVariables);
+  const references = variableValidation.ok
+    ? [version.system_prompt, version.first_message].map((text) => inspectTemplateReferences(text, templateVariables))
+    : [];
+  const issues = result.ok ? [] : [{ code: result.code, path: "configuration", message: result.message }];
+  if (!variableValidation.ok) issues.push({ code: variableValidation.code, path: "template_variables", message: variableValidation.message });
+  if (variableValidation.ok) {
+    for (const [index, reference] of references.entries()) {
+      const path = index === 0 ? "system_prompt" : "first_message";
+      for (const name of reference.unknown) issues.push({ code: "template_variable_reference_unknown", path, name });
+      for (const referenceText of reference.invalid) issues.push({ code: "template_variable_reference_invalid", path, reference: referenceText });
+    }
+  }
   return {
     agent_id: agentId,
     version_id: version.id,
     version_number: version.version_number,
-    valid: result.ok,
-    issues: result.ok ? [] : [{ code: result.code, message: result.message }],
+    valid: result.ok && variableValidation.ok && references.every((reference) => !reference.unknown.length && !reference.invalid.length),
+    issues,
   };
+}
+
+function parseTemplateVariables(value) {
+  if (Array.isArray(value)) return value;
+  if (value === null || value === undefined || value === "") return [];
+  if (typeof value !== "string") return null;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function validateAgentConfiguration(body, { partial = false } = {}) {
@@ -55,12 +84,12 @@ function validateAgentConfiguration(body, { partial = false } = {}) {
   }
 
   const unsupportedFields = Object.keys(body)
-    .filter((field) => !Object.hasOwn(CUSTOMER_AGENT_MUTABLE_FIELDS, field));
+    .filter((field) => !Object.hasOwn(CUSTOMER_AGENT_MUTABLE_FIELDS, field) && field !== "template_variables");
   if (unsupportedFields.length) {
     return {
       ok: false,
       code: "agent_settings_unsupported",
-      message: "Only name, description, system_prompt, and first_message can be configured. Provider, language, voice, tool, integration, secret, status, and URL settings are not supported.",
+      message: "Only name, description, system_prompt, first_message, and typed template_variables can be configured. Provider, language, voice, tool, integration, secret, status, and URL settings are not supported.",
     };
   }
   if (!Object.keys(body).length) {
@@ -85,6 +114,12 @@ function validateAgentConfiguration(body, { partial = false } = {}) {
     values[field] = rawValue.trim();
   }
 
+  if (Object.hasOwn(body, "template_variables")) {
+    const variables = validateTemplateVariables(body.template_variables);
+    if (!variables.ok) return variables;
+    values.template_variables = variables.values;
+  }
+
   if (!partial) {
     for (const field of ["name", "system_prompt", "first_message"]) {
       if (!Object.hasOwn(values, field)) {
@@ -104,7 +139,7 @@ function validateAgentConfiguration(body, { partial = false } = {}) {
   if (!partial && !Object.hasOwn(values, "description")) values.description = "";
 
   const configBytes = Object.values(values)
-    .reduce((total, value) => total + Buffer.byteLength(value, "utf8"), 0);
+    .reduce((total, value) => total + Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8"), 0);
   if (configBytes > MAX_CUSTOMER_AGENT_CONFIG_BYTES) {
     return {
       ok: false,
@@ -139,7 +174,7 @@ class AgentService {
 
   async list({ organizationId }) {
     const agents = await queryAll(this.getDb(), `
-      SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+      SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.template_variables_json, a.status,
         a.created_by, a.created_at, a.updated_at, latest.version_number,
         published.version_number AS published_version_number, a.published_at,
         CASE WHEN latest.id IS NULL OR published.id IS NULL OR latest.id != published.id THEN 1 ELSE 0 END AS has_unpublished_changes
@@ -161,7 +196,7 @@ class AgentService {
 
   async get({ organizationId, agentId }) {
     const agent = await queryOne(this.getDb(), `
-      SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+      SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.template_variables_json, a.status,
         a.created_by, a.created_at, a.updated_at, latest.version_number,
         published.version_number AS published_version_number, a.published_at,
         CASE WHEN latest.id IS NULL OR published.id IS NULL OR latest.id != published.id THEN 1 ELSE 0 END AS has_unpublished_changes
@@ -185,11 +220,11 @@ class AgentService {
       const id = crypto.randomUUID();
       await execute(transactionDb, `
         INSERT INTO customer_agents (
-          id, organization_id, name, description, system_prompt, first_message, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `, [id, organizationId, values.name, values.description || null, values.system_prompt, values.first_message, userId]);
+          id, organization_id, name, description, system_prompt, first_message, template_variables_json, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, [id, organizationId, values.name, values.description || null, values.system_prompt, values.first_message, JSON.stringify(values.template_variables || []), userId]);
       const created = await queryOne(transactionDb, `
-        SELECT id, organization_id, name, description, system_prompt, first_message,
+        SELECT id, organization_id, name, description, system_prompt, first_message, template_variables_json,
           status, created_by, created_at, updated_at
         FROM customer_agents WHERE id = ? AND organization_id = ?
       `, [id, organizationId]);
@@ -207,7 +242,7 @@ class AgentService {
   async clone({ organizationId, userId, agentId }) {
     return this.withTransaction(async (transactionDb) => {
       const source = await queryOne(transactionDb, `
-        SELECT id, organization_id, name, description, system_prompt, first_message
+        SELECT id, organization_id, name, description, system_prompt, first_message, template_variables_json
         FROM customer_agents
         WHERE id = ? AND organization_id = ? AND status != 'archived'
       `, [agentId, organizationId]);
@@ -217,15 +252,30 @@ class AgentService {
       const name = `Copy of ${source.name}`.slice(0, CUSTOMER_AGENT_MUTABLE_FIELDS.name);
       await execute(transactionDb, `
         INSERT INTO customer_agents (
-          id, organization_id, name, description, system_prompt, first_message, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `, [id, organizationId, name, source.description, source.system_prompt, source.first_message, userId]);
+          id, organization_id, name, description, system_prompt, first_message, template_variables_json, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `, [id, organizationId, name, source.description, source.system_prompt, source.first_message, source.template_variables_json || "[]", userId]);
       const cloned = await queryOne(transactionDb, `
-        SELECT id, organization_id, name, description, system_prompt, first_message,
+        SELECT id, organization_id, name, description, system_prompt, first_message, template_variables_json,
           status, created_by, created_at, updated_at
         FROM customer_agents WHERE id = ? AND organization_id = ?
       `, [id, organizationId]);
-      const revision = await this.versionManager.createSnapshot(transactionDb, cloned, userId);
+      const sourceKnowledgeBases = await queryAll(transactionDb, `
+        SELECT l.knowledge_base_id
+        FROM customer_agent_versions v
+        JOIN customer_agent_version_knowledge_bases l
+          ON l.agent_version_id = v.id AND l.agent_id = v.agent_id
+          AND l.organization_id = v.organization_id
+        WHERE v.organization_id = ? AND v.agent_id = ?
+          AND v.version_number = (
+            SELECT MAX(latest.version_number) FROM customer_agent_versions latest
+            WHERE latest.organization_id = v.organization_id AND latest.agent_id = v.agent_id
+          )
+        ORDER BY l.knowledge_base_id
+      `, [organizationId, source.id]);
+      const revision = await this.versionManager.createSnapshot(transactionDb, cloned, userId, null, {
+        knowledgeBaseIds: sourceKnowledgeBases.map((row) => row.knowledge_base_id),
+      });
       return withCustomerAgentConfiguration({
         ...cloned,
         version_number: revision.version_number,
@@ -240,8 +290,10 @@ class AgentService {
     const updates = [];
     const updateValues = [];
     for (const [column, value] of Object.entries(values)) {
-      updates.push(`${column} = ?`);
-      updateValues.push(column === "description" ? value || null : value);
+      const storedValue = column === "template_variables" ? JSON.stringify(value) : value;
+      const targetColumn = column === "template_variables" ? "template_variables_json" : column;
+      updates.push(`${targetColumn} = ?`);
+      updateValues.push(column === "description" ? value || null : storedValue);
     }
     updates.push("updated_at = CURRENT_TIMESTAMP");
 
@@ -257,6 +309,12 @@ class AgentService {
         ? "length(CAST(COALESCE(description, '') AS BLOB))"
         : `length(CAST(${column} AS BLOB))`;
     });
+    if (Object.hasOwn(values, "template_variables")) {
+      sizeExpressions.push("length(CAST(? AS BLOB))");
+      sizeValues.push(JSON.stringify(values.template_variables));
+    } else {
+      sizeExpressions.push("length(CAST(template_variables_json AS BLOB))");
+    }
     updateValues.push(agentId, organizationId);
 
     return this.withTransaction(async (transactionDb) => {
@@ -300,7 +358,7 @@ class AgentService {
       }
 
       const agent = await queryOne(transactionDb, `
-        SELECT a.id, a.organization_id, a.name, a.description, a.system_prompt, a.first_message,
+        SELECT a.id, a.organization_id, a.name, a.description, a.system_prompt, a.first_message, a.template_variables_json,
           a.status, a.created_by, a.created_at, a.updated_at, a.published_at,
           published.version_number AS published_version_number
         FROM customer_agents a
@@ -332,7 +390,7 @@ class AgentService {
     if (!agent) return null;
 
     const versions = await queryAll(this.getDb(), `
-      SELECT id, version_number, name, description, system_prompt, first_message
+      SELECT id, version_number, name, description, system_prompt, first_message, template_variables_json
       FROM customer_agent_versions
       WHERE agent_id = ? AND organization_id = ? AND version_number IN (?, ?)
     `, [agentId, organizationId, fromVersion, toVersion]);
@@ -342,10 +400,17 @@ class AgentService {
     if (!from || !to) return null;
 
     const changes = {};
-    for (const field of ["name", "description", "system_prompt", "first_message"]) {
-      const before = from[field] ?? "";
-      const after = to[field] ?? "";
-      if (before !== after) changes[field] = { from: before, to: after };
+    for (const field of ["name", "description", "system_prompt", "first_message", "template_variables"]) {
+      const before = field === "template_variables"
+        ? parseTemplateVariables(from.template_variables_json)
+        : from[field] ?? "";
+      const after = field === "template_variables"
+        ? parseTemplateVariables(to.template_variables_json)
+        : to[field] ?? "";
+      const equal = field === "template_variables"
+        ? JSON.stringify(before) === JSON.stringify(after)
+        : before === after;
+      if (!equal) changes[field] = { from: before, to: after };
     }
     return {
       agent_id: agentId,
@@ -365,19 +430,64 @@ class AgentService {
 
     const version = versionNumber === null
       ? await queryOne(this.getDb(), `
-        SELECT id, version_number, name, description, system_prompt, first_message
+        SELECT id, version_number, name, description, system_prompt, first_message, template_variables_json
         FROM customer_agent_versions
         WHERE agent_id = ? AND organization_id = ?
         ORDER BY version_number DESC LIMIT 1
       `, [agentId, organizationId])
       : await queryOne(this.getDb(), `
-        SELECT id, version_number, name, description, system_prompt, first_message
+        SELECT id, version_number, name, description, system_prompt, first_message, template_variables_json
         FROM customer_agent_versions
         WHERE agent_id = ? AND organization_id = ? AND version_number = ?
       `, [agentId, organizationId, versionNumber]);
     if (!version) return null;
 
     return validateAgentRevision(version, agentId);
+  }
+
+  async previewRevision({ organizationId, agentId, versionNumber = null, values = {} }) {
+    const agent = await queryOne(this.getDb(), `
+      SELECT id FROM customer_agents
+      WHERE id = ? AND organization_id = ? AND status != 'archived'
+    `, [agentId, organizationId]);
+    if (!agent) return null;
+    const version = versionNumber === null
+      ? await queryOne(this.getDb(), `
+        SELECT id, version_number, system_prompt, first_message, template_variables_json
+        FROM customer_agent_versions
+        WHERE agent_id = ? AND organization_id = ?
+        ORDER BY version_number DESC LIMIT 1
+      `, [agentId, organizationId])
+      : await queryOne(this.getDb(), `
+        SELECT id, version_number, system_prompt, first_message, template_variables_json
+        FROM customer_agent_versions
+        WHERE agent_id = ? AND organization_id = ? AND version_number = ?
+      `, [agentId, organizationId, versionNumber]);
+    if (!version) return null;
+    const declarations = parseTemplateVariables(version.template_variables_json);
+    if (declarations === null) return { error: "template_variables_invalid" };
+    const systemPrompt = resolveTemplatePreview({ text: version.system_prompt, declarations, values });
+    const greeting = resolveTemplatePreview({ text: version.first_message, declarations, values });
+    return {
+      agent_id: agentId,
+      version_id: version.id,
+      version_number: Number(version.version_number),
+      valid: systemPrompt.ok && greeting.ok,
+      system_prompt: systemPrompt.rendered,
+      first_message: greeting.rendered,
+      issues: [
+        ...systemPrompt.issues.map((issue) => ({ ...issue, path: "system_prompt" })),
+        ...greeting.issues.map((issue) => ({ ...issue, path: "first_message" })),
+      ],
+      resolved_variable_names: [...new Set([
+        ...systemPrompt.resolved_variable_names,
+        ...greeting.resolved_variable_names,
+      ])],
+      unresolved_secret_references: [...new Set([
+        ...systemPrompt.unresolved_secret_references,
+        ...greeting.unresolved_secret_references,
+      ])],
+    };
   }
 
   async publish({ organizationId, userId, agentId }) {
@@ -403,7 +513,7 @@ class AgentService {
 
   async getLatestVersionForCall({ organizationId, agentId }) {
     const agent = await queryOne(this.getDb(), `
-      SELECT a.id, a.name, a.system_prompt, a.first_message, a.updated_at,
+      SELECT a.id, a.name, a.system_prompt, a.first_message, v.template_variables_json, a.updated_at,
         v.id AS customer_agent_version_id, v.version_number
       FROM customer_agents a
       JOIN customer_agent_versions v

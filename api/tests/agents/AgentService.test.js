@@ -20,6 +20,7 @@ async function createFixture() {
     description TEXT,
     system_prompt TEXT NOT NULL,
     first_message TEXT NOT NULL,
+    template_variables_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'draft',
     published_version_id TEXT,
     published_at TEXT,
@@ -37,6 +38,7 @@ async function createFixture() {
     description TEXT,
     system_prompt TEXT NOT NULL,
     first_message TEXT NOT NULL,
+    template_variables_json TEXT NOT NULL DEFAULT '[]',
     created_by TEXT NOT NULL,
     rollback_of_version_id TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -50,6 +52,19 @@ async function createFixture() {
     published_by TEXT NOT NULL,
     published_at TEXT DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(agent_id, version_id)
+  )`);
+  await run(db, `CREATE TABLE customer_knowledge_bases (
+    id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL,
+    name TEXT NOT NULL
+  )`);
+  await run(db, `CREATE TABLE customer_agent_version_knowledge_bases (
+    organization_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    agent_version_id TEXT NOT NULL,
+    knowledge_base_id TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(agent_version_id, knowledge_base_id)
   )`);
 
   const service = createAgentService({

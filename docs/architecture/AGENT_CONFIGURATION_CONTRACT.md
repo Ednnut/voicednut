@@ -2,7 +2,7 @@
 
 **Status:** schema version 1 read-only projection shared by existing customer-agent revisions and new operator call-template version snapshots. It is not yet a complete customer-editable Agent API contract or a provider deployment contract.
 
-This contract establishes a loss-aware boundary before operator templates and customer agents are consolidated. For operator templates, it is stored inside new `call_template_versions.snapshot` rows under `agent_configuration`. Customer agent and revision responses derive the same object from the existing customer columns; no database columns are added. Existing flat snapshot fields remain present for rollback and operator clients. No records are moved, ownership is not inferred, and old snapshots remain readable.
+This contract establishes a loss-aware boundary before operator templates and customer agents are consolidated. For operator templates, it is stored inside new `call_template_versions.snapshot` rows under `agent_configuration`. Customer agent and revision responses derive the same object from the basic customer columns; no database columns are added for this projection. Existing flat snapshot fields remain present for rollback and operator clients. No records are moved, ownership is not inferred, and old snapshots remain readable.
 
 ## Version 1 shape
 
@@ -58,6 +58,8 @@ This contract establishes a loss-aware boundary before operator templates and cu
 | `version`, `lifecycle_state`, review/promotion timestamps and actors | Not in `agent_configuration` | Voicednut template version and operator governance state remain separate from configuration. |
 
 The `agent_configuration` value is a derived projection, not a new write surface. Legacy flat fields remain the authoritative stored source and remain available for rollback; runtime paths consume normalized projected values for current call behavior. New `call_created` state records the projection for operator-template outbound calls, configured inbound routes with a resolved template/prompt, and gated customer staging calls, alongside their existing Voicednut script or customer-agent version identifiers where available. Historical operator calls load the requested immutable template snapshot when available; if it is absent, the legacy payload fallback remains and no current-template projection is falsely attributed to that old version. The call state uses the existing JSON state table, so no schema migration is needed; legacy calls are not backfilled. Customer output exposes only the existing customer-supported fields in that shape; provider, tool, payment, and workflow writes remain rejected. Operator diff responses continue reporting legacy fields and omit this derived duplicate. Provider bindings, lifecycle, idempotency, review states, and historical IDs are unchanged.
+
+Customer revisions may additionally carry a separate `template_variables` array backed by `template_variables_json` columns. This is intentionally not folded into projection schema v1 so existing operator/customer projection consumers retain their exact-key contract. The customer API validates declarations and `{{name}}` references and offers a bounded non-executing preview; customer call dispatch does not resolve these declarations yet.
 
 ## Next migration requirements
 

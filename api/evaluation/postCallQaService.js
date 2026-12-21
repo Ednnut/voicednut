@@ -565,6 +565,8 @@ async function runPostCallQaEvaluation({
   force = false,
 }) {
   const effectiveConfig = config?.postCallQa || config || {};
+  const evaluationId = crypto.randomUUID();
+  const startedAt = new Date().toISOString();
   const decision = force
     ? {
         eligible: true,
@@ -577,47 +579,117 @@ async function runPostCallQaEvaluation({
         config: effectiveConfig,
       });
 
+  let runStarted = false;
+  if (db && typeof db.startCallQualityEvaluationRun === "function") {
+    try {
+      const started = await db.startCallQualityEvaluationRun({
+        id: evaluationId,
+        call_sid: callSid,
+        organization_id: normalizeAttributionId(call.organization_id),
+        agent_id: normalizeAttributionId(call.customer_agent_id),
+        agent_revision_id: normalizeAttributionId(call.customer_agent_version_id),
+        profile: resolveCallProfile(call),
+        rubric_version: decision.config.version,
+        started_at: startedAt,
+      });
+      runStarted = started?.ok === true && Number(started.changes) === 1;
+    } catch (error) {
+      logger?.error?.("post_call_qa_run_start_failed", {
+        call_sid: callSid,
+        code: error?.code || "evaluation_run_start_failed",
+      });
+    }
+  }
+
+  const completeRun = async (report) => {
+    if (!runStarted || typeof db?.completeCallQualityEvaluationRun !== "function") return false;
+    try {
+      const completed = await db.completeCallQualityEvaluationRun(evaluationId, report);
+      return completed?.ok === true && Number(completed.changes) === 1;
+    } catch (error) {
+      logger?.error?.("post_call_qa_run_complete_failed", {
+        call_sid: callSid,
+        code: error?.code || "evaluation_run_complete_failed",
+      });
+      return false;
+    }
+  };
+
   if (!decision.eligible) {
-    return {
+    const skipped = {
       call_sid: callSid,
+      evaluation_id: evaluationId,
       status: "skipped",
       reason: decision.reason,
+      version: decision.config.version,
+      profile: resolveCallProfile(call),
       shadow_mode: decision.config.shadowMode === true,
-      persisted: false,
+      metrics: { agent_attribution: buildCallAttribution(call) },
+      findings: [],
+      recommendations: [],
+    };
+    const persisted = await completeRun({ ...skipped, error_code: decision.reason });
+    return {
+      ...skipped,
+      persisted,
+      evaluation_reason: decision.reason,
     };
   }
 
-  const report = evaluatePostCallQuality({
-    callSid,
-    call,
-    transcripts,
-    durationSeconds,
-    config: decision.config,
-  });
+  let report;
+  try {
+    report = evaluatePostCallQuality({
+      callSid,
+      call,
+      transcripts,
+      durationSeconds,
+      config: decision.config,
+    });
+  } catch (error) {
+    const failed = {
+      call_sid: callSid,
+      evaluation_id: evaluationId,
+      status: "failed",
+      version: decision.config.version,
+      profile: resolveCallProfile(call),
+      metrics: { agent_attribution: buildCallAttribution(call) },
+      findings: [],
+      recommendations: [],
+      error_code: error?.code || "evaluation_failed",
+    };
+    const persisted = await completeRun(failed);
+    return { ...failed, persisted, evaluation_reason: decision.reason };
+  }
   report.metrics = {
     ...report.metrics,
     agent_attribution: buildCallAttribution(call),
   };
+  report.evaluation_id = evaluationId;
+  report.started_at = startedAt;
+  report.evaluated_at = new Date().toISOString();
 
+  let reportPersisted = false;
+  let persistError = null;
   if (db && typeof db.upsertCallQualityReport === "function") {
     try {
       await db.upsertCallQualityReport(report);
-      return { ...report, persisted: true, evaluation_reason: decision.reason };
+      reportPersisted = true;
     } catch (error) {
+      persistError = error?.code || "persist_failed";
       logger?.error?.("post_call_qa_persist_failed", {
         call_sid: callSid,
-        error: error?.message || "persist_failed",
+        code: persistError,
       });
-      return {
-        ...report,
-        persisted: false,
-        persist_error: error?.message || "persist_failed",
-        evaluation_reason: decision.reason,
-      };
     }
   }
 
-  return { ...report, persisted: false, evaluation_reason: decision.reason };
+  const runPersisted = await completeRun(report);
+  return {
+    ...report,
+    persisted: reportPersisted || runPersisted,
+    ...(persistError ? { persist_error: persistError } : {}),
+    evaluation_reason: decision.reason,
+  };
 }
 
 module.exports = {

@@ -79,6 +79,8 @@ describe("postCallQaService", () => {
 
   it("persists tenant and exact customer-agent revision attribution with QA results", async () => {
     let savedReport = null;
+    let startedRun = null;
+    let completedRun = null;
     const result = await runPostCallQaEvaluation({
       callSid: "call_qa_customer_revision",
       call: {
@@ -90,6 +92,14 @@ describe("postCallQaService", () => {
       durationSeconds: 48,
       force: true,
       db: {
+        async startCallQualityEvaluationRun(run) {
+          startedRun = run;
+          return { ok: true, changes: 1 };
+        },
+        async completeCallQualityEvaluationRun(id, report) {
+          completedRun = { id, report };
+          return { ok: true, changes: 1 };
+        },
         async upsertCallQualityReport(report) {
           savedReport = report;
           return { ok: true };
@@ -98,10 +108,36 @@ describe("postCallQaService", () => {
     });
 
     assert.equal(result.persisted, true);
+    assert.equal(result.evaluation_id, startedRun.id);
+    assert.equal(startedRun.organization_id, "workspace-a");
+    assert.equal(startedRun.agent_revision_id, "revision-a2");
+    assert.equal(completedRun.id, startedRun.id);
+    assert.equal(completedRun.report.status, "scored");
     assert.deepEqual(savedReport.metrics.agent_attribution, {
       organization_id: "workspace-a",
       agent_id: "agent-a",
       agent_revision_id: "revision-a2",
     });
+  });
+
+  it("records an explicit skipped lifecycle result when the QA kill switch blocks evaluation", async () => {
+    let completed = null;
+    const result = await runPostCallQaEvaluation({
+      callSid: "call_qa_kill_switch",
+      call: { organization_id: "workspace-a", customer_agent_id: "agent-a" },
+      config: { enabled: true, killSwitch: true },
+      db: {
+        async startCallQualityEvaluationRun() { return { ok: true, changes: 1 }; },
+        async completeCallQualityEvaluationRun(_id, report) {
+          completed = report;
+          return { ok: true, changes: 1 };
+        },
+      },
+    });
+
+    assert.equal(result.status, "skipped");
+    assert.equal(result.persisted, true);
+    assert.equal(completed.status, "skipped");
+    assert.equal(completed.error_code, "kill_switch");
   });
 });

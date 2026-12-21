@@ -156,8 +156,15 @@ function buildCustomerAgentConfiguration(agent = {}) {
 
 function withCustomerAgentConfiguration(agent) {
   if (!agent || typeof agent !== "object") return agent;
+  const { template_variables_json: _templateVariablesJson, ...result } = agent;
+  let templateVariables = agent.template_variables ?? agent.template_variables_json;
+  if (typeof templateVariables === "string") {
+    try { templateVariables = JSON.parse(templateVariables); } catch (_) { templateVariables = []; }
+  }
+  if (!Array.isArray(templateVariables)) templateVariables = [];
   return {
-    ...agent,
+    ...result,
+    template_variables: templateVariables,
     agent_configuration: buildCustomerAgentConfiguration(agent),
   };
 }

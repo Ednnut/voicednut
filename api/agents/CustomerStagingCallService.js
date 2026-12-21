@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("crypto");
+const { resolveTemplatePreview } = require("./templateVariables");
 
 function queryOne(db, sql, values = []) {
   return new Promise((resolve, reject) => {
@@ -43,6 +44,7 @@ class CustomerStagingCallService {
     agentId,
     number,
     idempotencyKey,
+    variables = {},
     dailyLimit,
     requestId,
   }) {
@@ -64,8 +66,31 @@ class CustomerStagingCallService {
     }
 
     const instructions = agent.agent_configuration?.instructions || {};
-    const systemPrompt = instructions.system_prompt || agent.system_prompt;
-    const greeting = instructions.greeting || agent.first_message;
+    const rawSystemPrompt = instructions.system_prompt || agent.system_prompt;
+    const rawGreeting = instructions.greeting || agent.first_message;
+    const systemPreview = resolveTemplatePreview({
+      text: rawSystemPrompt,
+      declarations: agent.template_variables || [],
+      values: variables,
+      useExamples: false,
+    });
+    const greetingPreview = resolveTemplatePreview({
+      text: rawGreeting,
+      declarations: agent.template_variables || [],
+      values: variables,
+      useExamples: false,
+    });
+    if (!systemPreview.ok || !greetingPreview.ok || systemPreview.unresolved_secret_references.length ||
+        greetingPreview.unresolved_secret_references.length) {
+      return errorResult(
+        422,
+        "customer_agent_variables_invalid",
+        "Provide valid values for the required agent template variables; unresolved secret references are unavailable",
+        requestId,
+      );
+    }
+    const systemPrompt = systemPreview.rendered;
+    const greeting = greetingPreview.rendered;
 
     try {
       // Customer calls remain deny-all for tools. Fail closed if the configured provider agent
@@ -106,10 +131,11 @@ class CustomerStagingCallService {
       .update(JSON.stringify([
         organizationId,
         agentId,
+        agent.customer_agent_version_id,
         number,
         systemPrompt,
         greeting,
-        agent.updated_at || null,
+        Object.entries(variables).sort(([left], [right]) => left.localeCompare(right)),
       ]))
       .digest("hex");
 

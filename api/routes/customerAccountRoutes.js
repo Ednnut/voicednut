@@ -7,6 +7,9 @@ const sqlite3 = require("sqlite3").verbose();
 const { createMiniAppSessionToken, verifyMiniAppSessionToken } = require("../middleware/miniappAuth");
 const { createAgentService } = require("../agents/AgentService");
 const { createCustomerStagingCallService } = require("../agents/CustomerStagingCallService");
+const { createCustomerKnowledgeService } = require("../agents/CustomerKnowledgeService");
+const { createReleaseManifest } = require("../agents/releaseManifest");
+const { PROVIDER_CHANNELS, listSupportedProviders, listProviderCapabilities, getProviderToolCallingMode } = require("../providers/providerFlowPolicy");
 
 const scryptAsync = promisify(crypto.scrypt);
 const PASSWORD_KEY_BYTES = 64;
@@ -134,13 +137,22 @@ function sanitizeCustomerCallQualityReport(report, call, organizationId) {
     : Number(report.score);
   const status = String(report.status || "unknown").trim().toLowerCase();
   return {
-    status: ["scored", "insufficient_transcript"].includes(status) ? status : "unknown",
+    evaluation_id: /^[A-Za-z0-9:_-]{1,128}$/.test(String(report.evaluation_id || ""))
+      ? String(report.evaluation_id)
+      : null,
+    status: ["running", "scored", "insufficient_transcript", "skipped", "failed"].includes(status)
+      ? status
+      : "unknown",
     score: Number.isFinite(rawScore) && rawScore >= 0 && rawScore <= 100 ? rawScore : null,
     passed: Number(report.passed) === 1 || report.passed === true,
     shadow_mode: Number(report.shadow_mode) === 1 || report.shadow_mode === true,
     profile: /^[a-z0-9_-]{1,64}$/i.test(String(report.profile || "")) ? String(report.profile) : "general",
     model_version: String(report.model_version || "").trim().slice(0, 64) || null,
+    started_at: String(report.started_at || "").trim().slice(0, 64) || null,
     evaluated_at: String(report.evaluated_at || "").trim().slice(0, 64) || null,
+    error_code: /^[a-z0-9_]{1,80}$/i.test(String(report.error_code || ""))
+      ? String(report.error_code).toLowerCase()
+      : null,
     findings: normalizeCodes(rawFindings),
     recommendations: normalizeCodes(rawRecommendations),
     metrics: {
@@ -241,6 +253,7 @@ function serializeOrganization(row) {
 }
 
 function createCustomerAccountRouter(options = {}) {
+  const { getCustomerSpekoVoiceCatalog, getCustomerSpekoModelCatalog } = options;
   const router = express.Router();
   const getDatabase = typeof options.getDb === "function" ? options.getDb : () => options.db;
   const sessionSecret = String(options.sessionSecret || "").trim();
@@ -281,6 +294,15 @@ function createCustomerAccountRouter(options = {}) {
       validateCustomerProviderToolset,
       initiateCustomerCall,
     });
+  const customerKnowledgeService = options.customerKnowledgeService || createCustomerKnowledgeService({
+    getDatabase,
+    versionManager: agentService.versionManager,
+    withTransaction: (callback) => withRegistrationTransaction(
+      getDatabase(),
+      rawDb(),
+      callback,
+    ),
+  });
 
   function requireSessionConfiguration(_req, res, next) {
     if (sessionSecret.length < 32) {
@@ -731,6 +753,87 @@ function createCustomerAccountRouter(options = {}) {
 
   router.use(requireCustomerSession);
 
+  // Expose only capabilities declared by the installed provider flow policy.
+  // This is a support catalogue, not an availability or deployment check.
+  router.get("/provider-capabilities", async (req, res) => {
+    const providers = listSupportedProviders(PROVIDER_CHANNELS.CALL).map((provider) => ({
+      id: provider,
+      capabilities: listProviderCapabilities(PROVIDER_CHANNELS.CALL, provider),
+      tool_calling_mode: getProviderToolCallingMode(provider),
+    }));
+    return res.json({
+      success: true,
+      channel: "call",
+      providers,
+      availability_checked: false,
+      deployment_supported: false,
+      request_id: req.requestId || null,
+    });
+  });
+
+  router.post("/provider-capabilities/validate", async (req, res) => {
+    const body = req.body;
+    if (!isPlainObject(body) || Object.keys(body).some((key) => !["provider", "required_capabilities"].includes(key)) ||
+        typeof body.provider !== "string" || !Array.isArray(body.required_capabilities) ||
+        body.required_capabilities.length > 32 || body.required_capabilities.some((item) =>
+          typeof item !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(item))) {
+      return sendError(res, 400, "validation_error", "Provide a provider ID and up to 32 capability IDs");
+    }
+    const provider = body.provider.trim().toLowerCase();
+    const supportedProviders = listSupportedProviders(PROVIDER_CHANNELS.CALL);
+    if (!supportedProviders.includes(provider)) {
+      return res.status(422).json({
+        success: false,
+        provider,
+        supported: false,
+        issues: [{ code: "provider_unsupported", path: "provider", message: "Provider is not in the supported call-provider registry" }],
+        request_id: req.requestId || null,
+      });
+    }
+    const required = [...new Set(body.required_capabilities)];
+    const supported = new Set(listProviderCapabilities(PROVIDER_CHANNELS.CALL, provider));
+    const issues = required.filter((capability) => !supported.has(capability)).map((capability) => ({
+      code: "provider_capability_unsupported",
+      path: "required_capabilities",
+      capability,
+      message: `Provider does not declare support for ${capability}`,
+    }));
+    return res.status(issues.length ? 422 : 200).json({
+      success: issues.length === 0,
+      provider,
+      supported: issues.length === 0,
+      tool_calling_mode: getProviderToolCallingMode(provider),
+      issues,
+      request_id: req.requestId || null,
+    });
+  });
+
+  router.get("/provider-catalogs/speko/voices", async (_req, res) => {
+    if (typeof getCustomerSpekoVoiceCatalog !== "function") {
+      return sendError(res, 503, "provider_catalog_unavailable", "Voice catalogue is unavailable");
+    }
+    try {
+      const voices = await getCustomerSpekoVoiceCatalog();
+      return res.json({ success: true, provider: "speko", voices, request_id: _req.requestId || null });
+    } catch (error) {
+      console.warn("customer_speko_voice_catalog_failed", { request_id: _req.requestId || null, code: error?.code || "provider_error" });
+      return sendError(res, 503, "provider_catalog_unavailable", "Voice catalogue is unavailable");
+    }
+  });
+
+  router.get("/provider-catalogs/speko/models", async (_req, res) => {
+    if (typeof getCustomerSpekoModelCatalog !== "function") {
+      return sendError(res, 503, "provider_catalog_unavailable", "Model catalogue is unavailable");
+    }
+    try {
+      const models = await getCustomerSpekoModelCatalog();
+      return res.json({ success: true, provider: "speko", models, request_id: _req.requestId || null });
+    } catch (error) {
+      console.warn("customer_speko_model_catalog_failed", { request_id: _req.requestId || null, code: error?.code || "provider_error" });
+      return sendError(res, 503, "provider_catalog_unavailable", "Model catalogue is unavailable");
+    }
+  });
+
   router.post("/logout", async (req, res) => {
     const expiresAt = Number(req.customerSession?.exp);
     const jti = normalizeText(req.customerSession?.jti, 100);
@@ -905,6 +1008,145 @@ function createCustomerAccountRouter(options = {}) {
     }
   });
 
+  router.get("/knowledge-bases", async (req, res) => {
+    try {
+      const knowledgeBases = await customerKnowledgeService.listBases({
+        organizationId: req.customer.organizationId,
+      });
+      return res.json({ success: true, knowledge_bases: knowledgeBases, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_knowledge_bases_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_knowledge_bases_load_failed", "Unable to load workspace knowledge bases");
+    }
+  });
+
+  router.post("/knowledge-bases", requireOwner, async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).some((key) => !["name", "description"].includes(key)) ||
+        typeof req.body.name !== "string" ||
+        (req.body.description !== undefined && typeof req.body.description !== "string")) {
+      return sendError(res, 400, "validation_error", "A name and optional text description are required");
+    }
+    try {
+      const knowledgeBase = await customerKnowledgeService.createBase({
+        organizationId: req.customer.organizationId,
+        userId: req.customer.userId,
+        name: req.body.name,
+        description: req.body.description,
+      });
+      if (knowledgeBase?.error) return sendError(res, 400, knowledgeBase.error, "Knowledge base fields are invalid");
+      return res.status(201).json({ success: true, knowledge_base: knowledgeBase, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_knowledge_base_create_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_knowledge_base_create_failed", "Unable to create knowledge base");
+    }
+  });
+
+  router.get("/knowledge-bases/:knowledgeBaseId/documents", async (req, res) => {
+    try {
+      const documents = await customerKnowledgeService.listDocuments({
+        organizationId: req.customer.organizationId,
+        knowledgeBaseId: req.params.knowledgeBaseId,
+      });
+      if (!documents) return sendError(res, 404, "customer_knowledge_base_not_found", "Knowledge base not found");
+      return res.json({ success: true, documents, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_knowledge_documents_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_knowledge_documents_load_failed", "Unable to load knowledge documents");
+    }
+  });
+
+  router.post("/knowledge-bases/:knowledgeBaseId/documents", requireOwner, async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).some((key) => !["title", "content"].includes(key)) ||
+        typeof req.body.title !== "string" || typeof req.body.content !== "string") {
+      return sendError(res, 400, "validation_error", "A text document title and content are required");
+    }
+    try {
+      const document = await customerKnowledgeService.addDocument({
+        organizationId: req.customer.organizationId,
+        userId: req.customer.userId,
+        knowledgeBaseId: req.params.knowledgeBaseId,
+        title: req.body.title,
+        content: req.body.content,
+      });
+      if (!document) return sendError(res, 404, "customer_knowledge_base_not_found", "Knowledge base not found");
+      if (document.error) return sendError(res, 400, document.error, "Document is empty or exceeds the supported text limits");
+      return res.status(201).json({ success: true, document, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_knowledge_document_create_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_knowledge_document_create_failed", "Unable to index knowledge document");
+    }
+  });
+
+  router.get("/agents/:agentId/knowledge-bases", async (req, res) => {
+    try {
+      const knowledgeBases = await customerKnowledgeService.listAgentBases({
+        organizationId: req.customer.organizationId,
+        agentId: req.params.agentId,
+      });
+      if (!knowledgeBases) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      return res.json({ success: true, knowledge_bases: knowledgeBases, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_knowledge_bases_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_knowledge_bases_load_failed", "Unable to load agent knowledge bases");
+    }
+  });
+
+  router.put("/agents/:agentId/knowledge-bases", requireOwner, async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).length !== 1 ||
+        !Array.isArray(req.body.knowledge_base_ids) ||
+        req.body.knowledge_base_ids.some((id) => typeof id !== "string")) {
+      return sendError(res, 400, "validation_error", "knowledge_base_ids must be an array of knowledge-base IDs");
+    }
+    try {
+      const result = await customerKnowledgeService.setAgentBases({
+        organizationId: req.customer.organizationId,
+        userId: req.customer.userId,
+        agentId: req.params.agentId,
+        knowledgeBaseIds: req.body.knowledge_base_ids,
+      });
+      if (!result) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      if (result.error) return sendError(res, 400, result.error, "One or more knowledge bases are invalid or unavailable");
+      return res.json({
+        success: true,
+        agent: result.agent || null,
+        knowledge_bases: result.knowledge_bases || result,
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_knowledge_bases_update_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_knowledge_bases_update_failed", "Unable to update agent knowledge bases");
+    }
+  });
+
+  router.post("/agents/:agentId/knowledge-search", async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).some((key) => !["query", "limit", "version_number"].includes(key)) ||
+        typeof req.body.query !== "string" ||
+        (req.body.limit !== undefined && (!Number.isSafeInteger(req.body.limit) || req.body.limit < 1 || req.body.limit > 10)) ||
+        (req.body.version_number !== undefined && (!Number.isSafeInteger(req.body.version_number) || req.body.version_number < 1))) {
+      return sendError(res, 400, "validation_error", "A text query, optional limit from 1 through 10, and optional positive version_number are required");
+    }
+    try {
+      const results = await customerKnowledgeService.searchAgentKnowledge({
+        organizationId: req.customer.organizationId,
+        agentId: req.params.agentId,
+        query: req.body.query,
+        limit: req.body.limit,
+        versionNumber: req.body.version_number ?? null,
+      });
+      if (!results) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      if (results.error) return sendError(res, 400, results.error, "Search query is invalid");
+      return res.json({
+        success: true,
+        results,
+        content_trust: "untrusted_document_content",
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_knowledge_search_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_knowledge_search_failed", "Unable to search assigned knowledge bases");
+    }
+  });
+
   router.get("/agents", async (req, res) => {
     try {
       const agents = await agentService.list({
@@ -1032,6 +1274,136 @@ function createCustomerAccountRouter(options = {}) {
     }
   });
 
+  router.post("/agents/:agentId/release-preview", async (req, res) => {
+    const body = req.body === undefined ? {} : req.body;
+    if (!isPlainObject(body) || Object.keys(body).some((key) => key !== "version") ||
+        (Object.hasOwn(body, "version") && (!Number.isSafeInteger(body.version) || body.version < 1))) {
+      return sendError(res, 400, "validation_error", "Provide no fields or one positive immutable version number");
+    }
+    try {
+      const versions = await agentService.listVersions({
+        organizationId: req.customer.organizationId,
+        agentId: req.params.agentId,
+      });
+      if (!versions) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      const requestedVersion = body.version ?? Number(versions[0]?.version_number);
+      const revision = versions.find((item) => Number(item.version_number) === requestedVersion);
+      if (!revision) return sendError(res, 404, "customer_agent_version_not_found", "Agent version not found");
+      const knowledgeBases = await queryAll(rawDb(), `
+        SELECT b.id, b.name
+        FROM customer_agent_version_knowledge_bases l
+        JOIN customer_knowledge_bases b
+          ON b.id = l.knowledge_base_id AND b.organization_id = l.organization_id
+        WHERE l.organization_id = ? AND l.agent_id = ? AND l.agent_version_id = ?
+          AND b.status = 'active'
+        ORDER BY b.id
+      `, [req.customer.organizationId, req.params.agentId, revision.id]);
+      const release = createReleaseManifest({
+        organizationId: req.customer.organizationId,
+        agentId: req.params.agentId,
+        revision: {
+          ...revision,
+          template_variables: parseJsonValue(revision.template_variables_json, []),
+        },
+        knowledgeBases,
+        creatorId: req.customer.userId,
+      });
+      const releaseId = crypto.randomUUID();
+      const inserted = await execute(rawDb(), `
+        INSERT OR IGNORE INTO customer_agent_release_manifests (
+          id, organization_id, agent_id, agent_version_id, manifest_digest, manifest_json, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `, [
+        releaseId,
+        req.customer.organizationId,
+        req.params.agentId,
+        revision.id,
+        release.digest,
+        JSON.stringify(release.manifest),
+        req.customer.userId,
+      ]);
+      const stored = await queryOne(rawDb(), `
+        SELECT id, manifest_digest, manifest_json, created_at
+        FROM customer_agent_release_manifests
+        WHERE organization_id = ? AND agent_id = ? AND manifest_digest = ?
+      `, [req.customer.organizationId, req.params.agentId, release.digest]);
+      if (!stored) throw new Error("release_manifest_persist_failed");
+      if (inserted.changes) {
+        await execute(rawDb(), `
+          INSERT INTO customer_agent_release_events (
+            id, organization_id, release_id, event_type, actor_id
+          ) VALUES (?, ?, ?, 'preview_created', ?)
+        `, [crypto.randomUUID(), req.customer.organizationId, stored.id, req.customer.userId]);
+      }
+      return res.status(inserted.changes ? 201 : 200).json({
+        success: true,
+        release_id: stored.id,
+        release_preview: { digest: stored.manifest_digest, manifest: parseJsonValue(stored.manifest_json, {}) },
+        status: "previewed",
+        deployable: false,
+        limitations: ["Customer agents have no provider deployment binding", "Evaluation evidence is not bound to a release manifest"],
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_release_preview_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_release_preview_failed", "Unable to build release preview");
+    }
+  });
+
+  router.get("/agents/:agentId/releases", async (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+    const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query.offset, 10) || 0));
+    try {
+      const agent = await queryOne(rawDb(), `
+        SELECT id FROM customer_agents
+        WHERE id = ? AND organization_id = ? AND status != 'archived'
+      `, [req.params.agentId, req.customer.organizationId]);
+      if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      const releases = await queryAll(rawDb(), `
+        SELECT r.id, r.agent_version_id, v.version_number, r.manifest_digest,
+          r.created_by, r.created_at, 'previewed' AS status
+        FROM customer_agent_release_manifests r
+        JOIN customer_agent_versions v
+          ON v.id = r.agent_version_id AND v.organization_id = r.organization_id
+        WHERE r.organization_id = ? AND r.agent_id = ?
+        ORDER BY r.created_at DESC, r.id DESC
+        LIMIT ? OFFSET ?
+      `, [req.customer.organizationId, req.params.agentId, limit, offset]);
+      return res.json({ success: true, releases, pagination: { limit, offset }, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_releases_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_releases_load_failed", "Unable to load release history");
+    }
+  });
+
+  router.get("/agents/:agentId/releases/:releaseId", async (req, res) => {
+    try {
+      const release = await queryOne(rawDb(), `
+        SELECT r.id, r.manifest_digest, r.manifest_json, r.created_by, r.created_at,
+          v.version_number
+        FROM customer_agent_release_manifests r
+        JOIN customer_agent_versions v
+          ON v.id = r.agent_version_id AND v.organization_id = r.organization_id
+        WHERE r.organization_id = ? AND r.agent_id = ? AND r.id = ?
+      `, [req.customer.organizationId, req.params.agentId, req.params.releaseId]);
+      if (!release) return sendError(res, 404, "customer_agent_release_not_found", "Release not found");
+      const events = await queryAll(rawDb(), `
+        SELECT event_type, actor_id, created_at
+        FROM customer_agent_release_events
+        WHERE organization_id = ? AND release_id = ?
+        ORDER BY created_at, id
+      `, [req.customer.organizationId, release.id]);
+      return res.json({
+        success: true,
+        release: { ...release, status: "previewed", manifest: parseJsonValue(release.manifest_json, {}), events },
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_release_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_release_load_failed", "Unable to load release");
+    }
+  });
+
   router.post("/agents/:agentId/versions/compare", async (req, res) => {
     if (!isPlainObject(req.body) || Object.keys(req.body).length !== 2 ||
         !Number.isSafeInteger(req.body.from_version) || req.body.from_version < 1 ||
@@ -1050,6 +1422,133 @@ function createCustomerAccountRouter(options = {}) {
     } catch (error) {
       console.error("customer_agent_revision_compare_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
       return sendError(res, 500, "customer_agent_revision_compare_failed", "Unable to compare agent revisions");
+    }
+  });
+
+  router.get("/agents/:agentId/evaluations", async (req, res) => {
+    const requestedLimit = Number(req.query.limit);
+    const requestedOffset = Number(req.query.offset);
+    const limit = Number.isFinite(requestedLimit)
+      ? Math.max(1, Math.min(100, Math.floor(requestedLimit)))
+      : 50;
+    const offset = Number.isFinite(requestedOffset)
+      ? Math.max(0, Math.min(1000000, Math.floor(requestedOffset)))
+      : 0;
+    try {
+      const agent = await queryOne(rawDb(), `
+        SELECT id FROM customer_agents
+        WHERE id = ? AND organization_id = ? AND status != 'archived'
+      `, [req.params.agentId, req.customer.organizationId]);
+      if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+
+      const rows = await queryAll(rawDb(), `
+        SELECT c.call_sid, c.customer_agent_id, c.customer_agent_version_id,
+          r.id AS evaluation_id, r.status, r.score, r.passed, r.shadow_mode,
+          r.profile, r.rubric_version AS model_version, r.started_at,
+          r.completed_at AS evaluated_at, r.error_code, r.findings,
+          r.metrics, r.recommendations
+        FROM calls c
+        JOIN call_quality_evaluation_runs r ON r.call_sid = c.call_sid
+        WHERE c.organization_id = ? AND c.customer_agent_id = ?
+        UNION ALL
+        SELECT c.call_sid, c.customer_agent_id, c.customer_agent_version_id,
+          'legacy:' || q.call_sid AS evaluation_id, q.status, q.score, q.passed,
+          q.shadow_mode, q.profile, q.model_version,
+          q.evaluated_at AS started_at, q.evaluated_at, NULL AS error_code,
+          q.findings, q.metrics, q.recommendations
+        FROM calls c
+        JOIN call_quality_reports q ON q.call_sid = c.call_sid
+        WHERE c.organization_id = ? AND c.customer_agent_id = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM call_quality_evaluation_runs r
+            WHERE r.call_sid = c.call_sid AND r.status IN ('scored', 'insufficient_transcript')
+          )
+        ORDER BY evaluated_at DESC, evaluation_id DESC
+        LIMIT ? OFFSET ?
+      `, [req.customer.organizationId, agent.id, req.customer.organizationId, agent.id, limit + 1, offset]);
+      const hasMore = rows.length > limit;
+      const evaluations = rows.slice(0, limit).map((row) => ({
+        call_sid: row.call_sid,
+        qa: sanitizeCustomerCallQualityReport(row, row, req.customer.organizationId),
+      }));
+      return res.json({
+        success: true,
+        evaluations,
+        pagination: { limit, offset, has_more: hasMore },
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_evaluations_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_evaluations_load_failed", "Unable to load agent evaluations");
+    }
+  });
+
+  router.get("/agents/:agentId/evaluations/summary", async (req, res) => {
+    try {
+      const agent = await queryOne(rawDb(), `
+        SELECT id FROM customer_agents
+        WHERE id = ? AND organization_id = ? AND status != 'archived'
+      `, [req.params.agentId, req.customer.organizationId]);
+      if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+
+      const summaries = await queryAll(rawDb(), `
+        SELECT activity.agent_revision_id, v.version_number,
+          COUNT(*) AS total_runs,
+          SUM(CASE WHEN activity.status = 'running' THEN 1 ELSE 0 END) AS running_runs,
+          SUM(CASE WHEN activity.status = 'scored' THEN 1 ELSE 0 END) AS scored_runs,
+          SUM(CASE WHEN activity.status = 'insufficient_transcript' THEN 1 ELSE 0 END) AS insufficient_transcript_runs,
+          SUM(CASE WHEN activity.status = 'skipped' THEN 1 ELSE 0 END) AS skipped_runs,
+          SUM(CASE WHEN activity.status = 'failed' THEN 1 ELSE 0 END) AS failed_runs,
+          SUM(CASE WHEN activity.status = 'scored' AND activity.passed = 1 THEN 1 ELSE 0 END) AS passed_runs,
+          AVG(CASE WHEN activity.status = 'scored' THEN activity.score ELSE NULL END) AS average_score,
+          MAX(activity.completed_at) AS latest_completed_at
+        FROM (
+          SELECT r.agent_revision_id, r.status, r.score, r.passed, r.completed_at
+          FROM call_quality_evaluation_runs r
+          JOIN calls c ON c.call_sid = r.call_sid
+          WHERE r.organization_id = ? AND r.agent_id = ?
+            AND c.organization_id = ? AND c.customer_agent_id = ?
+          UNION ALL
+          SELECT c.customer_agent_version_id, q.status, q.score, q.passed, q.evaluated_at
+          FROM calls c
+          JOIN call_quality_reports q ON q.call_sid = c.call_sid
+          WHERE c.organization_id = ? AND c.customer_agent_id = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM call_quality_evaluation_runs r WHERE r.call_sid = c.call_sid
+            )
+        ) activity
+        LEFT JOIN customer_agent_versions v
+          ON v.id = activity.agent_revision_id AND v.agent_id = ? AND v.organization_id = ?
+        GROUP BY activity.agent_revision_id, v.version_number
+        ORDER BY v.version_number DESC, activity.agent_revision_id
+      `, [
+        req.customer.organizationId, agent.id, req.customer.organizationId, agent.id,
+        req.customer.organizationId, agent.id, agent.id, req.customer.organizationId,
+      ]);
+      return res.json({
+        success: true,
+        summaries: summaries.map((row) => ({
+          agent_revision_id: row.agent_revision_id || null,
+          version_number: row.version_number === null || row.version_number === undefined
+            ? null
+            : Number(row.version_number),
+          total_runs: Number(row.total_runs || 0),
+          running_runs: Number(row.running_runs || 0),
+          scored_runs: Number(row.scored_runs || 0),
+          insufficient_transcript_runs: Number(row.insufficient_transcript_runs || 0),
+          skipped_runs: Number(row.skipped_runs || 0),
+          failed_runs: Number(row.failed_runs || 0),
+          passed_runs: Number(row.passed_runs || 0),
+          average_score: row.average_score === null || row.average_score === undefined
+            ? null
+            : Number(Number(row.average_score).toFixed(2)),
+          latest_completed_at: row.latest_completed_at || null,
+        })),
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_evaluation_summary_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_evaluation_summary_failed", "Unable to summarize agent evaluations");
     }
   });
 
@@ -1074,6 +1573,32 @@ function createCustomerAccountRouter(options = {}) {
     } catch (error) {
       console.error("customer_agent_validation_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
       return sendError(res, 500, "customer_agent_validation_failed", "Unable to validate agent revision");
+    }
+  });
+
+  router.post("/agents/:agentId/preview", async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).some((key) => !["version", "values"].includes(key)) ||
+        (Object.hasOwn(req.body, "version") && (!Number.isSafeInteger(req.body.version) || req.body.version < 1)) ||
+        (Object.hasOwn(req.body, "values") && !isPlainObject(req.body.values))) {
+      return sendError(res, 400, "validation_error", "Provide an optional positive version and an object of runtime variable values");
+    }
+    try {
+      const preview = await agentService.previewRevision({
+        agentId: req.params.agentId,
+        organizationId: req.customer.organizationId,
+        versionNumber: req.body.version ?? null,
+        values: req.body.values || {},
+      });
+      if (!preview) return sendError(res, 404, "customer_agent_version_not_found", "Agent or version not found");
+      if (preview.error) return sendError(res, 422, preview.error, "Stored template-variable declarations are invalid");
+      return res.status(preview.valid ? 200 : 422).json({
+        success: preview.valid,
+        preview,
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_preview_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_preview_failed", "Unable to preview agent template variables");
     }
   });
 
@@ -1149,9 +1674,12 @@ function createCustomerAccountRouter(options = {}) {
     if (!isPlainObject(req.body)) {
       return sendError(res, 400, "validation_error", "A JSON request body is required");
     }
-    const unsupportedFields = Object.keys(req.body).filter((field) => field !== "number");
+    const unsupportedFields = Object.keys(req.body).filter((field) => !["number", "variables"].includes(field));
     if (unsupportedFields.length) {
-      return sendError(res, 400, "validation_error", "Only the approved staging destination may be provided");
+      return sendError(res, 400, "validation_error", "Only the approved staging destination and declared template variable values may be provided");
+    }
+    if (Object.hasOwn(req.body, "variables") && !isPlainObject(req.body.variables)) {
+      return sendError(res, 400, "validation_error", "variables must be an object of declared literal values");
     }
     const number = typeof req.body.number === "string" ? req.body.number.trim() : "";
     const allowedNumbers = Array.isArray(stagingCalls.allowedNumbers)
@@ -1176,6 +1704,7 @@ function createCustomerAccountRouter(options = {}) {
         userId: req.customer.userId,
         agentId: req.params.agentId,
         number,
+        variables: req.body.variables || {},
         idempotencyKey,
         dailyLimit,
         requestId: req.requestId || null,

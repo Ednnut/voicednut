@@ -9799,6 +9799,8 @@ const customerStagingCallLimiter = createDatabaseRateLimiter({
 });
 app.use("/api/customer", createCustomerAccountRouter({
   getDb: () => db,
+  getCustomerSpekoVoiceCatalog: () => getSpekoVoiceAdapter().listTtsVoiceCatalog({}),
+  getCustomerSpekoModelCatalog: () => getSpekoVoiceAdapter().listRouterModels({}),
   sessionSecret: config.customerAccounts?.sessionSecret,
   publicUrl: config.customerAccounts?.publicUrl,
   sendCustomerEmail: async (payload, options) => {

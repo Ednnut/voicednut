@@ -38,7 +38,7 @@ class AgentVersionManager {
     return database?.db || database || null;
   }
 
-  async createSnapshot(db, agent, createdBy, rollbackOfVersionId = null) {
+  async createSnapshot(db, agent, createdBy, rollbackOfVersionId = null, options = {}) {
     const sequence = await queryOne(db, `
       SELECT COALESCE(MAX(version_number), 0) + 1 AS next_version
       FROM customer_agent_versions
@@ -49,8 +49,8 @@ class AgentVersionManager {
     await execute(db, `
       INSERT INTO customer_agent_versions (
         id, organization_id, agent_id, version_number, name, description,
-        system_prompt, first_message, created_by, rollback_of_version_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        system_prompt, first_message, template_variables_json, created_by, rollback_of_version_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       id,
       agent.organization_id,
@@ -60,9 +60,32 @@ class AgentVersionManager {
       agent.description || null,
       agent.system_prompt,
       agent.first_message,
+      agent.template_variables_json || "[]",
       createdBy,
       rollbackOfVersionId,
     ]);
+    let knowledgeBaseIds = options.knowledgeBaseIds;
+    if (!Array.isArray(knowledgeBaseIds)) {
+      const previousVersion = await queryOne(db, `
+        SELECT id FROM customer_agent_versions
+        WHERE organization_id = ? AND agent_id = ? AND id != ?
+        ORDER BY version_number DESC LIMIT 1
+      `, [agent.organization_id, agent.id, id]);
+      knowledgeBaseIds = previousVersion
+        ? (await queryAll(db, `
+          SELECT knowledge_base_id FROM customer_agent_version_knowledge_bases
+          WHERE organization_id = ? AND agent_id = ? AND agent_version_id = ?
+          ORDER BY knowledge_base_id
+        `, [agent.organization_id, agent.id, previousVersion.id])).map((row) => row.knowledge_base_id)
+        : [];
+    }
+    for (const knowledgeBaseId of knowledgeBaseIds) {
+      await execute(db, `
+        INSERT INTO customer_agent_version_knowledge_bases (
+          organization_id, agent_id, agent_version_id, knowledge_base_id
+        ) VALUES (?, ?, ?, ?)
+      `, [agent.organization_id, agent.id, id, knowledgeBaseId]);
+    }
     return { id, version_number: version };
   }
 
@@ -74,7 +97,7 @@ class AgentVersionManager {
     if (!agent) return null;
     const versions = await queryAll(this.getDb(), `
       SELECT v.id, v.version_number, v.name, v.description, v.system_prompt,
-        v.first_message, v.created_by, v.created_at,
+        v.first_message, v.template_variables_json, v.created_by, v.created_at,
         source.version_number AS rollback_of_version,
         p.published_at,
         CASE WHEN a.published_version_id = v.id THEN 1 ELSE 0 END AS is_published
@@ -90,7 +113,27 @@ class AgentVersionManager {
       WHERE v.agent_id = ? AND v.organization_id = ?
       ORDER BY v.version_number DESC
     `, [agentId, organizationId]);
-    return versions.map(withCustomerAgentConfiguration);
+    const links = await queryAll(this.getDb(), `
+      SELECT l.agent_version_id, l.knowledge_base_id, b.name AS knowledge_base_name
+      FROM customer_agent_version_knowledge_bases l
+      JOIN customer_agent_versions v
+        ON v.id = l.agent_version_id AND v.agent_id = l.agent_id
+        AND v.organization_id = l.organization_id
+      JOIN customer_knowledge_bases b
+        ON b.id = l.knowledge_base_id AND b.organization_id = l.organization_id
+      WHERE l.organization_id = ? AND l.agent_id = ?
+      ORDER BY b.name COLLATE NOCASE, b.id
+    `, [organizationId, agentId]);
+    const byVersion = new Map();
+    for (const link of links) {
+      const assigned = byVersion.get(link.agent_version_id) || [];
+      assigned.push({ id: link.knowledge_base_id, name: link.knowledge_base_name });
+      byVersion.set(link.agent_version_id, assigned);
+    }
+    return versions.map((version) => withCustomerAgentConfiguration({
+      ...version,
+      knowledge_bases: byVersion.get(version.id) || [],
+    }));
   }
 
   async publish({ organizationId, userId, agentId, validateVersion = null }) {
@@ -102,7 +145,7 @@ class AgentVersionManager {
       `, [agentId, organizationId]);
       if (!agent) return { error: "customer_agent_not_found" };
       const latest = await queryOne(transactionDb, `
-        SELECT id, version_number, name, description, system_prompt, first_message
+        SELECT id, version_number, name, description, system_prompt, first_message, template_variables_json
         FROM customer_agent_versions
         WHERE agent_id = ? AND organization_id = ?
         ORDER BY version_number DESC LIMIT 1
@@ -128,7 +171,8 @@ class AgentVersionManager {
         `, [latest.id, userId, agent.id, organizationId]);
       }
       const published = await queryOne(transactionDb, `
-        SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+        SELECT a.id, a.name, a.description, a.system_prompt, a.first_message,
+          latest.template_variables_json AS template_variables_json, a.status,
           a.created_by, a.created_at, a.updated_at, latest.version_number,
           current.version_number AS published_version_number, a.published_at,
           CASE WHEN latest.id IS NULL OR current.id IS NULL OR latest.id != current.id THEN 1 ELSE 0 END AS has_unpublished_changes
@@ -159,23 +203,30 @@ class AgentVersionManager {
       `, [agentId, organizationId]);
       if (!agent) return { error: "customer_agent_not_found" };
       const source = await queryOne(transactionDb, `
-        SELECT id, name, description, system_prompt, first_message
+        SELECT id, name, description, system_prompt, first_message, template_variables_json
         FROM customer_agent_versions
         WHERE agent_id = ? AND organization_id = ? AND version_number = ?
       `, [agentId, organizationId, versionNumber]);
       if (!source) return { error: "customer_agent_version_not_found" };
+      const sourceKnowledgeBases = await queryAll(transactionDb, `
+        SELECT knowledge_base_id FROM customer_agent_version_knowledge_bases
+        WHERE organization_id = ? AND agent_id = ? AND agent_version_id = ?
+        ORDER BY knowledge_base_id
+      `, [organizationId, agentId, source.id]);
       const revision = await this.createSnapshot(transactionDb, {
         ...source,
         organization_id: organizationId,
         id: agent.id,
-      }, userId, source.id);
+      }, userId, source.id, {
+        knowledgeBaseIds: sourceKnowledgeBases.map((row) => row.knowledge_base_id),
+      });
       await execute(transactionDb, `
         UPDATE customer_agents
-        SET name = ?, description = ?, system_prompt = ?, first_message = ?, updated_at = CURRENT_TIMESTAMP
+        SET name = ?, description = ?, system_prompt = ?, first_message = ?, template_variables_json = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ? AND organization_id = ? AND status != 'archived'
-      `, [source.name, source.description, source.system_prompt, source.first_message, agent.id, organizationId]);
+      `, [source.name, source.description, source.system_prompt, source.first_message, source.template_variables_json || "[]", agent.id, organizationId]);
       const restoredAgent = await queryOne(transactionDb, `
-        SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.status,
+        SELECT a.id, a.name, a.description, a.system_prompt, a.first_message, a.template_variables_json, a.status,
           a.created_by, a.created_at, a.updated_at, a.published_at,
           published.version_number AS published_version_number
         FROM customer_agents a
