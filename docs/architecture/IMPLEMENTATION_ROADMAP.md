@@ -2,6 +2,16 @@
 
 **Snapshot: 2026-12-10 (status refresh; older per-workstream checks retain their dates).** This status file supplements [`../master.md`](../master.md); release labels are sequencing guidance, not launch approval. Continue in small independently testable increments. Do not activate customer calls, billing, or tools until their listed gates pass.
 
+## Progress refresh — 2026-12-21
+
+- Added workspace-scoped customer-agent cloning through the existing `AgentService`: cloning an active agent copies its latest saved customer-editable fields into a new draft, creates a fresh immutable revision 1, and leaves it unpublished. Provider credentials, provider deployment state, and operator call templates are not copied or modified. The route returns 404 for foreign or archived source agents and rejects caller-supplied configuration.
+- Owner publication now validates the latest immutable revision inside the same SQLite transaction that writes the publication marker. Invalid legacy snapshots fail with a structured 422 response rather than becoming published; this is configuration validation only, not simulation or provider compatibility evidence.
+- Added a tenant-scoped compare endpoint for two exact customer-agent revisions. It reports changed fields and before/after values only for the supported customer configuration; it does not mutate or merge revisions.
+- Extended the existing customer usage response with tenant-scoped call counts and duration grouped by customer agent and exact immutable revision. Call rows and reservations without a call row are unioned without double counting; unassigned historical calls remain excluded. This is operational usage, not cost attribution or plan enforcement.
+- Existing deterministic post-call QA now persists workspace, customer-agent, and exact agent-revision attribution from the trusted call row. Customer call detail can expose the latest bounded QA result without transcript excerpts or arbitrary metrics. This is not a simulation, provider compatibility check, or pre-deployment gate.
+- No schema migration or provider operation was needed. Focused AgentService, post-call QA, customer-account, and call-route tests passed (**54 tests**); the full API suite passed (**542 tests**). Tests use local SQLite fixtures and no provider or PSTN calls.
+- This is a small customer-agent lifecycle addition only. Unified operator/customer agent persistence, optional workflow migration, provider-neutral deployments, simulation/evaluation, and customer cost/plan enforcement remain incomplete as documented below.
+
 ## Progress refresh — 2026-12-15
 
 - The shared `agent_configuration` v1 guard now validates the complete nested shape, primitive types, and exact keys before historical template snapshots are consumed by runtime call configuration. Invalid, stale-schema, or unknown-field projections are rejected by the guard and the existing runtime rebuilds the projection from the selected legacy snapshot fields. Focused agent/configuration/provider-route tests passed (**46 tests**) and the full API suite passed (**513 tests**); the integration suite verifies malformed snapshot projections fall back to legacy fields. No schema change or provider request was made. This is a validation foundation, not a unified AgentService, expanded customer write contract, or deployment lifecycle.

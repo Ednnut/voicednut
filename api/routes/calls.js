@@ -617,6 +617,19 @@ function sanitizeCallQualityReport(report) {
   if (typeof sourceMetrics.closing_present === "boolean") {
     metrics.closing_present = sourceMetrics.closing_present;
   }
+  const sourceAttribution = sourceMetrics.agent_attribution;
+  if (sourceAttribution && typeof sourceAttribution === "object" && !Array.isArray(sourceAttribution)) {
+    const attribution = {};
+    for (const [outputKey, sourceKey] of [
+      ["organization_id", "organization_id"],
+      ["agent_id", "agent_id"],
+      ["agent_revision_id", "agent_revision_id"],
+    ]) {
+      const value = String(sourceAttribution[sourceKey] || "").trim().slice(0, 128);
+      attribution[outputKey] = value || null;
+    }
+    metrics.agent_attribution = attribution;
+  }
   const sourceComponentScores = sourceMetrics.component_scores;
   if (
     sourceComponentScores &&

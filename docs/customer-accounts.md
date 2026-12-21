@@ -17,6 +17,8 @@ This is a foundation, not a complete self-service voice product. Customers can r
 - `customer_session_revocations` stores revoked session IDs until expiry. Sessions are short-lived signed tokens; account, organization, and membership status are reloaded on each request rather than trusted from token claims.
 - `customer_agents` stores customer-authored agent configuration with a required `organization_id`. Every read or mutation includes the authenticated organization in its SQL predicate.
 - `calls.organization_id` and `calls.customer_agent_id` are nullable migration fields. The staging test-call path writes both trusted IDs before provider submission. Customer call and usage reads require an exact organization match. Transcript turns join through an organization-filtered call. Recording metadata is queried only after the same call ownership check and is allowlisted; the customer API never returns a recording URL.
+- `GET /api/customer/usage` reports aggregate counts/duration plus groupings by customer agent and immutable revision where attribution exists. This is operational usage, not customer-billable cost; legacy unversioned entries retain a null version.
+- Customer call detail includes the latest stored post-call QA status, score, rubric findings/recommendations, bounded aggregate metrics, and tenant/agent/revision attribution when a report exists. It intentionally omits transcripts, excerpts, and arbitrary QA metric fields. This deterministic post-call rubric is not a pre-deployment simulation or provider compatibility evaluation.
 - `customer_call_usage` durably reserves one idempotent test-call attempt per workspace key and applies the UTC-day workspace attempt cap before provider submission. Terminal provider status and duration updates are synchronized from the existing call-status persistence method.
 
 The database migration leaves existing Telegram/operator calls with `organization_id = NULL`. It does not infer customer ownership from phone numbers, Telegram IDs, prompts, or any other legacy field. Legacy `call_templates` remain operator resources and are not exposed through the customer API. No customer integration-secret store exists yet; provider credentials and integrations continue to use the existing server/operator configuration.
@@ -46,6 +48,14 @@ Agent detail reads return an `ETag` in the form `"customer-agent:<encoded-agent-
 ## Customer agent API and supported settings
 
 `GET` and `POST /api/customer/agents`, `GET` and `PATCH /api/customer/agents/:agentId`, and `DELETE /api/customer/agents/:agentId` all require the current customer session. Every query and mutation includes the authenticated `organization_id`; a foreign or archived agent returns the same `404` response. `DELETE` marks a row archived and does not physically remove it.
+
+`POST /api/customer/agents/:agentId/clone` also requires the current customer session and accepts no configuration body. It copies the active source agent's saved configuration into a new draft owned by the same workspace, gives it a fresh ID and a `Copy of …` name, and creates its first immutable revision. The clone is not published or deployed; the route returns `404` for foreign or archived sources and never copies provider credentials or deployment state.
+
+Owner-only `POST /api/customer/agents/:agentId/publish` validates the exact latest immutable revision inside the publication transaction. Invalid legacy snapshots are rejected with `422 customer_agent_revision_invalid` and field-validation issues; no publication marker is written. This check covers only the currently supported saved customer fields. It is not a simulation, provider-compatibility check, or deployment approval.
+
+`POST /api/customer/agents/:agentId/validate` validates the latest revision when sent `{}` or an exact immutable revision when sent `{ "version": 2 }`. It is read-only, workspace-scoped, returns `200` for valid input or `422` with structured issues for an invalid snapshot, and does not contact a provider.
+
+`POST /api/customer/agents/:agentId/versions/compare` accepts `{ "from_version": 1, "to_version": 2 }` and returns exact immutable revision IDs plus a changed-field map for `name`, `description`, `system_prompt`, and `first_message`. It is tenant-scoped and does not merge or mutate either revision.
 
 The accepted configuration fields are:
 

@@ -192,6 +192,150 @@ describe("customer AgentService", () => {
     assert.equal(current.version_number, 2);
   });
 
+  it("clones the latest saved configuration into an unpublished workspace-owned revision", async () => {
+    const created = await fixture.service.create({
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      values: fixture.service.validateConfiguration({
+        name: "Reception",
+        description: "Original description",
+        system_prompt: "Original prompt.",
+        first_message: "Welcome.",
+      }).values,
+    });
+    const edited = await fixture.service.update({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      expectedVersionNumber: 1,
+      values: fixture.service.validateConfiguration({
+        name: "Updated reception",
+        system_prompt: "Updated prompt.",
+      }, { partial: true }).values,
+    });
+
+    const clone = await fixture.service.clone({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      userId: "owner-a",
+    });
+    assert.notEqual(clone.id, created.id);
+    assert.equal(clone.name, "Copy of Updated reception");
+    assert.equal(clone.description, "Original description");
+    assert.equal(clone.system_prompt, "Updated prompt.");
+    assert.equal(clone.first_message, "Welcome.");
+    assert.equal(clone.created_by, "owner-a");
+    assert.equal(clone.version_number, 1);
+    assert.equal(clone.published_version_number, null);
+    assert.equal(clone.has_unpublished_changes, 1);
+    assert.equal((await fixture.service.listVersions({
+      agentId: clone.id,
+      organizationId: "workspace-a",
+    })).length, 1);
+    assert.equal(await fixture.service.clone({
+      agentId: created.id,
+      organizationId: "workspace-b",
+      userId: "owner-b",
+    }), null);
+    assert.equal(await fixture.service.clone({
+      agentId: "missing-agent",
+      organizationId: "workspace-a",
+      userId: "owner-a",
+    }), null);
+    assert.equal(edited.agent.version_number, 2);
+  });
+
+  it("validates immutable revisions and refuses to publish an invalid legacy snapshot", async () => {
+    const created = await fixture.service.create({
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      values: fixture.service.validateConfiguration({
+        name: "Valid agent",
+        system_prompt: "Answer safely.",
+        first_message: "Hello.",
+      }).values,
+    });
+    const valid = await fixture.service.validateRevision({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      versionNumber: 1,
+    });
+    assert.equal(valid.valid, true);
+    assert.deepEqual(valid.issues, []);
+
+    await run(fixture.db, `INSERT INTO customer_agent_versions (
+      id, organization_id, agent_id, version_number, name, description,
+      system_prompt, first_message, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+      "invalid-revision", "workspace-a", created.id, 2, " ", null, "", "Hello.", "owner-a",
+    ]);
+    const invalid = await fixture.service.validateRevision({
+      agentId: created.id,
+      organizationId: "workspace-a",
+    });
+    assert.equal(invalid.valid, false);
+    assert.equal(invalid.version_id, "invalid-revision");
+    assert.equal(invalid.issues[0].code, "validation_error");
+
+    const publish = await fixture.service.publish({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      userId: "owner-a",
+    });
+    assert.equal(publish.error, "customer_agent_revision_invalid");
+    assert.equal(publish.validation.version_number, 2);
+  });
+
+  it("compares two exact immutable revisions without exposing other workspace versions", async () => {
+    const created = await fixture.service.create({
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      values: fixture.service.validateConfiguration({
+        name: "Support",
+        description: "Initial",
+        system_prompt: "Initial instructions.",
+        first_message: "Hello.",
+      }).values,
+    });
+    await fixture.service.update({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      userId: "owner-a",
+      expectedVersionNumber: 1,
+      values: fixture.service.validateConfiguration({
+        description: "Updated",
+        system_prompt: "Updated instructions.",
+      }, { partial: true }).values,
+    });
+
+    const comparison = await fixture.service.compareRevisions({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      fromVersion: 1,
+      toVersion: 2,
+    });
+    assert.deepEqual(comparison.changed_fields, ["description", "system_prompt"]);
+    assert.equal(comparison.from_version.number, 1);
+    assert.equal(comparison.to_version.number, 2);
+    assert.deepEqual(comparison.changes.description, { from: "Initial", to: "Updated" });
+    assert.deepEqual(comparison.changes.system_prompt, {
+      from: "Initial instructions.",
+      to: "Updated instructions.",
+    });
+    assert.equal(await fixture.service.compareRevisions({
+      agentId: created.id,
+      organizationId: "workspace-b",
+      fromVersion: 1,
+      toVersion: 2,
+    }), null);
+    assert.equal(await fixture.service.compareRevisions({
+      agentId: created.id,
+      organizationId: "workspace-a",
+      fromVersion: 1,
+      toVersion: 3,
+    }), null);
+  });
+
   it("publishes the latest immutable revision and rolls back by creating a new revision", async () => {
     const created = await fixture.service.create({
       organizationId: "workspace-a",

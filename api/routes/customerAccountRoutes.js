@@ -93,6 +93,75 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function parseJsonValue(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "object") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function sanitizeCustomerCallQualityReport(report, call, organizationId) {
+  if (!report) return null;
+  const rawMetrics = parseJsonValue(report.metrics, {});
+  const sourceMetrics = isPlainObject(rawMetrics) ? rawMetrics : {};
+  const normalizeMetric = (key, maximum = 14400) => {
+    if (sourceMetrics[key] === null || sourceMetrics[key] === undefined || sourceMetrics[key] === "") return null;
+    const value = Number(sourceMetrics[key]);
+    return Number.isFinite(value) && value >= 0 && value <= maximum
+      ? Number(value.toFixed(2))
+      : null;
+  };
+  const normalizeCodes = (value) => (Array.isArray(value) ? value : [])
+    .slice(0, 10)
+    .map((entry) => String(entry || "").trim().toLowerCase())
+    .filter((entry) => /^[a-z0-9_]{1,64}$/.test(entry));
+  const rawFindings = parseJsonValue(report.findings, []);
+  const rawRecommendations = parseJsonValue(report.recommendations, []);
+  const rawComponentScores = sourceMetrics.component_scores;
+  const componentScores = {};
+  if (isPlainObject(rawComponentScores)) {
+    for (const key of ["compliance", "resolution", "empathy", "clarity"]) {
+      if (rawComponentScores[key] === null || rawComponentScores[key] === undefined || rawComponentScores[key] === "") continue;
+      const value = Number(rawComponentScores[key]);
+      if (Number.isFinite(value) && value >= 0 && value <= 100) componentScores[key] = value;
+    }
+  }
+  const rawScore = report.score === null || report.score === undefined || report.score === ""
+    ? Number.NaN
+    : Number(report.score);
+  const status = String(report.status || "unknown").trim().toLowerCase();
+  return {
+    status: ["scored", "insufficient_transcript"].includes(status) ? status : "unknown",
+    score: Number.isFinite(rawScore) && rawScore >= 0 && rawScore <= 100 ? rawScore : null,
+    passed: Number(report.passed) === 1 || report.passed === true,
+    shadow_mode: Number(report.shadow_mode) === 1 || report.shadow_mode === true,
+    profile: /^[a-z0-9_-]{1,64}$/i.test(String(report.profile || "")) ? String(report.profile) : "general",
+    model_version: String(report.model_version || "").trim().slice(0, 64) || null,
+    evaluated_at: String(report.evaluated_at || "").trim().slice(0, 64) || null,
+    findings: normalizeCodes(rawFindings),
+    recommendations: normalizeCodes(rawRecommendations),
+    metrics: {
+      total_turns: normalizeMetric("total_turns"),
+      user_turns: normalizeMetric("user_turns"),
+      ai_turns: normalizeMetric("ai_turns"),
+      avg_ai_words_per_turn: normalizeMetric("avg_ai_words_per_turn", 1000),
+      unanswered_user_questions: normalizeMetric("unanswered_user_questions"),
+      courtesy_signals: normalizeMetric("courtesy_signals"),
+      duration_seconds: normalizeMetric("duration_seconds"),
+      threshold_score: normalizeMetric("threshold_score", 100),
+      component_scores: componentScores,
+    },
+    attribution: {
+      organization_id: organizationId,
+      agent_id: call.customer_agent_id || null,
+      agent_revision_id: call.customer_agent_version_id || null,
+    },
+  };
+}
+
 function customerAgentVersionEtag(agentId, versionNumber) {
   const version = Number(versionNumber);
   if (!Number.isSafeInteger(version) || version < 1) return null;
@@ -864,6 +933,26 @@ function createCustomerAccountRouter(options = {}) {
     }
   });
 
+  router.post("/agents/:agentId/clone", async (req, res) => {
+    if (req.body !== undefined && (!isPlainObject(req.body) || Object.keys(req.body).length !== 0)) {
+      return sendError(res, 400, "validation_error", "Cloning does not accept configuration fields");
+    }
+    try {
+      const agent = await agentService.clone({
+        agentId: req.params.agentId,
+        organizationId: req.customer.organizationId,
+        userId: req.customer.userId,
+      });
+      if (!agent) return sendError(res, 404, "customer_agent_not_found", "Agent not found");
+      const etag = customerAgentVersionEtag(agent.id, agent.version_number);
+      if (etag) res.set("ETag", etag);
+      return res.status(201).json({ success: true, agent, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_clone_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_clone_failed", "Unable to clone agent");
+    }
+  });
+
   router.get("/agents/:agentId", async (req, res) => {
     try {
       const agent = await agentService.get({
@@ -943,6 +1032,51 @@ function createCustomerAccountRouter(options = {}) {
     }
   });
 
+  router.post("/agents/:agentId/versions/compare", async (req, res) => {
+    if (!isPlainObject(req.body) || Object.keys(req.body).length !== 2 ||
+        !Number.isSafeInteger(req.body.from_version) || req.body.from_version < 1 ||
+        !Number.isSafeInteger(req.body.to_version) || req.body.to_version < 1) {
+      return sendError(res, 400, "validation_error", "Two positive version numbers are required");
+    }
+    try {
+      const comparison = await agentService.compareRevisions({
+        agentId: req.params.agentId,
+        organizationId: req.customer.organizationId,
+        fromVersion: req.body.from_version,
+        toVersion: req.body.to_version,
+      });
+      if (!comparison) return sendError(res, 404, "customer_agent_version_not_found", "Agent or version not found");
+      return res.json({ success: true, comparison, request_id: req.requestId || null });
+    } catch (error) {
+      console.error("customer_agent_revision_compare_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_revision_compare_failed", "Unable to compare agent revisions");
+    }
+  });
+
+  router.post("/agents/:agentId/validate", async (req, res) => {
+    const body = req.body === undefined ? {} : req.body;
+    if (!isPlainObject(body) || Object.keys(body).some((key) => key !== "version") ||
+        (Object.hasOwn(body, "version") && (!Number.isSafeInteger(body.version) || body.version < 1))) {
+      return sendError(res, 400, "validation_error", "Provide no fields or one positive immutable version number");
+    }
+    try {
+      const validation = await agentService.validateRevision({
+        agentId: req.params.agentId,
+        organizationId: req.customer.organizationId,
+        versionNumber: body.version ?? null,
+      });
+      if (!validation) return sendError(res, 404, "customer_agent_version_not_found", "Agent or version not found");
+      return res.status(validation.valid ? 200 : 422).json({
+        success: validation.valid,
+        validation,
+        request_id: req.requestId || null,
+      });
+    } catch (error) {
+      console.error("customer_agent_validation_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
+      return sendError(res, 500, "customer_agent_validation_failed", "Unable to validate agent revision");
+    }
+  });
+
   router.post("/agents/:agentId/publish", requireOwner, async (req, res) => {
     if (!isPlainObject(req.body) || Object.keys(req.body).length !== 0) {
       return sendError(res, 400, "validation_error", "Publishing does not accept configuration fields");
@@ -953,6 +1087,15 @@ function createCustomerAccountRouter(options = {}) {
         organizationId: req.customer.organizationId,
         userId: req.customer.userId,
       });
+      if (result.error === "customer_agent_revision_invalid") {
+        return res.status(422).json({
+          success: false,
+          error: result.error,
+          message: "The latest saved agent revision does not pass configuration validation",
+          validation: result.validation,
+          request_id: req.requestId || null,
+        });
+      }
       if (result.error) return sendError(res, 404, result.error, "Agent not found");
       return res.json({ success: true, ...result, request_id: req.requestId || null });
     } catch (error) {
@@ -1079,14 +1222,40 @@ function createCustomerAccountRouter(options = {}) {
       const call = await queryOne(rawDb(), `
         SELECT c.call_sid, c.phone_number, c.status, c.direction, c.created_at,
           c.started_at, c.ended_at, c.duration, c.call_summary,
-          c.customer_agent_id, c.customer_agent_version_id, a.name AS agent_name
+          c.customer_agent_id, c.customer_agent_version_id, a.name AS agent_name,
+          q.status AS qa_status, q.score AS qa_score, q.passed AS qa_passed,
+          q.shadow_mode AS qa_shadow_mode, q.profile AS qa_profile,
+          q.model_version AS qa_model_version, q.evaluated_at AS qa_evaluated_at,
+          q.findings AS qa_findings, q.metrics AS qa_metrics,
+          q.recommendations AS qa_recommendations
         FROM calls c
         LEFT JOIN customer_agents a
           ON a.id = c.customer_agent_id AND a.organization_id = c.organization_id
+        LEFT JOIN call_quality_reports q ON q.call_sid = c.call_sid
         WHERE c.call_sid = ? AND c.organization_id = ?
       `, [req.params.callSid, req.customer.organizationId]);
       if (!call) return sendError(res, 404, "customer_call_not_found", "Call not found");
-      return res.json({ success: true, call, request_id: req.requestId || null });
+      const qa = call.qa_status
+        ? sanitizeCustomerCallQualityReport({
+          status: call.qa_status,
+          score: call.qa_score,
+          passed: call.qa_passed,
+          shadow_mode: call.qa_shadow_mode,
+          profile: call.qa_profile,
+          model_version: call.qa_model_version,
+          evaluated_at: call.qa_evaluated_at,
+          findings: call.qa_findings,
+          metrics: call.qa_metrics,
+          recommendations: call.qa_recommendations,
+        }, call, req.customer.organizationId)
+        : null;
+      const callDetails = { ...call };
+      for (const field of [
+        "qa_status", "qa_score", "qa_passed", "qa_shadow_mode", "qa_profile",
+        "qa_model_version", "qa_evaluated_at", "qa_findings", "qa_metrics",
+        "qa_recommendations",
+      ]) delete callDetails[field];
+      return res.json({ success: true, call: { ...callDetails, qa }, request_id: req.requestId || null });
     } catch (error) {
       console.error("customer_call_load_failed", { request_id: req.requestId || null, code: error?.code || "database_error" });
       return sendError(res, 500, "customer_call_load_failed", "Unable to load call");
@@ -1172,12 +1341,63 @@ function createCustomerAccountRouter(options = {}) {
         req.customer.organizationId,
         req.customer.organizationId,
       ]);
+      const byAgentVersion = await queryAll(rawDb(), `
+        SELECT activity.agent_id, a.name AS agent_name,
+          activity.version_id AS agent_version_id, v.version_number,
+          SUM(activity.total_calls) AS total_calls,
+          SUM(activity.completed_calls) AS completed_calls,
+          SUM(activity.total_duration_seconds) AS total_duration_seconds
+        FROM (
+          SELECT c.customer_agent_id AS agent_id,
+            c.customer_agent_version_id AS version_id,
+            COUNT(*) AS total_calls,
+            SUM(CASE WHEN c.status = 'completed' THEN 1 ELSE 0 END) AS completed_calls,
+            COALESCE(SUM(c.duration), 0) AS total_duration_seconds
+          FROM calls c
+          WHERE c.organization_id = ? AND c.customer_agent_id IS NOT NULL
+          GROUP BY c.customer_agent_id, c.customer_agent_version_id
+          UNION ALL
+          SELECT u.customer_agent_id AS agent_id,
+            u.customer_agent_version_id AS version_id,
+            COUNT(*) AS total_calls,
+            SUM(CASE WHEN u.status = 'completed' THEN 1 ELSE 0 END) AS completed_calls,
+            COALESCE(SUM(u.duration_seconds), 0) AS total_duration_seconds
+          FROM customer_call_usage u
+          WHERE u.organization_id = ? AND NOT EXISTS (
+            SELECT 1 FROM calls c WHERE c.call_sid = u.call_sid
+          )
+          GROUP BY u.customer_agent_id, u.customer_agent_version_id
+        ) activity
+        LEFT JOIN customer_agents a
+          ON a.id = activity.agent_id AND a.organization_id = ?
+        LEFT JOIN customer_agent_versions v
+          ON v.id = activity.version_id AND v.agent_id = activity.agent_id
+          AND v.organization_id = ?
+        GROUP BY activity.agent_id, activity.version_id
+        ORDER BY a.name COLLATE NOCASE, v.version_number, activity.agent_id, activity.version_id
+      `, [
+        req.customer.organizationId,
+        req.customer.organizationId,
+        req.customer.organizationId,
+        req.customer.organizationId,
+      ]);
       return res.json({
         success: true,
         usage: {
           total_calls: Number(usage?.total_calls || 0),
           completed_calls: Number(usage?.completed_calls || 0),
           total_duration_seconds: Number(usage?.total_duration_seconds || 0),
+          by_agent_version: byAgentVersion.map((entry) => ({
+            agent_id: entry.agent_id,
+            agent_name: entry.agent_name || null,
+            agent_version_id: entry.agent_version_id || null,
+            version_number: entry.version_number === null || entry.version_number === undefined
+              ? null
+              : Number(entry.version_number),
+            total_calls: Number(entry.total_calls || 0),
+            completed_calls: Number(entry.completed_calls || 0),
+            total_duration_seconds: Number(entry.total_duration_seconds || 0),
+          })),
         },
         request_id: req.requestId || null,
       });

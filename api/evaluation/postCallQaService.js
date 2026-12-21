@@ -11,6 +11,18 @@ function normalizeText(value) {
     .trim();
 }
 
+function normalizeAttributionId(value) {
+  return String(value ?? "").trim().slice(0, 128) || null;
+}
+
+function buildCallAttribution(call = {}) {
+  return {
+    organization_id: normalizeAttributionId(call.organization_id),
+    agent_id: normalizeAttributionId(call.customer_agent_id),
+    agent_revision_id: normalizeAttributionId(call.customer_agent_version_id),
+  };
+}
+
 function normalizeList(value) {
   if (Array.isArray(value)) {
     return value
@@ -582,6 +594,10 @@ async function runPostCallQaEvaluation({
     durationSeconds,
     config: decision.config,
   });
+  report.metrics = {
+    ...report.metrics,
+    agent_attribution: buildCallAttribution(call),
+  };
 
   if (db && typeof db.upsertCallQualityReport === "function") {
     try {

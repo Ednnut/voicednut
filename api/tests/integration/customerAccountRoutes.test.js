@@ -61,11 +61,11 @@ describe("customer account and tenant routes", function () {
     return { Authorization: `Bearer ${token}` };
   }
 
-  async function createAgent(token, name = "Staging agent") {
+  async function createAgent(token, name = "Staging agent", configuration = {}) {
     const response = await request(app).post("/api/customer/agents").set(auth(token)).send({
       name,
-      system_prompt: "Answer the caller's question briefly and clearly.",
-      first_message: "Hello, this is a staging voice test.",
+      system_prompt: configuration.system_prompt || "Answer the caller's question briefly and clearly.",
+      first_message: configuration.first_message || "Hello, this is a staging voice test.",
     });
     assert.equal(response.status, 201);
     return response.body.agent;
@@ -534,6 +534,109 @@ describe("customer account and tenant routes", function () {
     assert.equal(secondAgentStillThere.status, 200);
   });
 
+  it("clones only a workspace-owned agent and creates a fresh unpublished revision", async () => {
+    const owner = await register("clone-owner@example.test", "Clone workspace");
+    const other = await register("clone-other@example.test", "Other clone workspace");
+    const source = await createAgent(owner.token, "Reception", {
+      system_prompt: "Answer from the latest saved configuration.",
+      first_message: "Welcome.",
+    });
+    const current = await request(app).get(`/api/customer/agents/${source.id}`).set(auth(owner.token));
+    const edit = await request(app).patch(`/api/customer/agents/${source.id}`)
+      .set(auth(owner.token)).set("If-Match", current.headers.etag)
+      .send({ name: "Updated reception" });
+    assert.equal(edit.status, 200);
+
+    const cloned = await request(app).post(`/api/customer/agents/${source.id}/clone`)
+      .set(auth(owner.token)).send({});
+    assert.equal(cloned.status, 201);
+    assert.notEqual(cloned.body.agent.id, source.id);
+    assert.match(cloned.body.agent.name, /^Copy of Updated reception$/);
+    assert.equal(cloned.body.agent.system_prompt, "Answer from the latest saved configuration.");
+    assert.equal(cloned.body.agent.first_message, "Welcome.");
+    assert.equal(cloned.body.agent.version_number, 1);
+    assert.equal(cloned.body.agent.published_version_number, null);
+    assert.equal(cloned.body.agent.has_unpublished_changes, 1);
+    assert.equal(cloned.headers.etag, `\"customer-agent:${encodeURIComponent(cloned.body.agent.id)}:v1\"`);
+
+    const invalidBody = await request(app).post(`/api/customer/agents/${source.id}/clone`)
+      .set(auth(owner.token)).send({ name: "Caller-controlled clone" });
+    assert.equal(invalidBody.status, 400);
+    const foreignClone = await request(app).post(`/api/customer/agents/${source.id}/clone`)
+      .set(auth(other.token)).send({});
+    assert.equal(foreignClone.status, 404);
+    const sourceAfterClone = await request(app).get(`/api/customer/agents/${source.id}`).set(auth(owner.token));
+    assert.equal(sourceAfterClone.body.agent.name, "Updated reception");
+    const list = await request(app).get("/api/customer/agents").set(auth(owner.token));
+    assert.equal(list.body.agents.length, 2);
+    const archived = await request(app).delete(`/api/customer/agents/${source.id}`).set(auth(owner.token));
+    assert.equal(archived.status, 200);
+    const archivedClone = await request(app).post(`/api/customer/agents/${source.id}/clone`)
+      .set(auth(owner.token)).send({});
+    assert.equal(archivedClone.status, 404);
+  });
+
+  it("refuses to publish an immutable revision that fails configuration validation", async () => {
+    const owner = await register("invalid-publish@example.test", "Validation workspace");
+    const agent = await createAgent(owner.token, "Valid agent");
+    const initialValidation = await request(app).post(`/api/customer/agents/${agent.id}/validate`)
+      .set(auth(owner.token)).send({});
+    assert.equal(initialValidation.status, 200);
+    assert.equal(initialValidation.body.validation.valid, true);
+    await run(`INSERT INTO customer_agent_versions (
+      id, organization_id, agent_id, version_number, name, description,
+      system_prompt, first_message, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+      "invalid-publish-revision", owner.organization.id, agent.id, 2,
+      "Invalid legacy snapshot", null, "", "Hello.", owner.user.id,
+    ]);
+
+    const invalidValidation = await request(app).post(`/api/customer/agents/${agent.id}/validate`)
+      .set(auth(owner.token)).send({ version: 2 });
+    assert.equal(invalidValidation.status, 422);
+    assert.equal(invalidValidation.body.validation.version_number, 2);
+    assert.equal(invalidValidation.body.validation.valid, false);
+    const badVersion = await request(app).post(`/api/customer/agents/${agent.id}/validate`)
+      .set(auth(owner.token)).send({ version: "2" });
+    assert.equal(badVersion.status, 400);
+
+    const response = await request(app).post(`/api/customer/agents/${agent.id}/publish`)
+      .set(auth(owner.token)).send({});
+    assert.equal(response.status, 422);
+    assert.equal(response.body.error, "customer_agent_revision_invalid");
+    assert.equal(response.body.validation.version_id, "invalid-publish-revision");
+    assert.equal(response.body.validation.valid, false);
+  });
+
+  it("compares only workspace-owned immutable customer-agent revisions", async () => {
+    const owner = await register("compare-owner@example.test", "Compare workspace");
+    const other = await register("compare-other@example.test", "Other compare workspace");
+    const agent = await createAgent(owner.token, "Compare agent", {
+      system_prompt: "Original prompt.",
+      first_message: "Original greeting.",
+    });
+    const current = await request(app).get(`/api/customer/agents/${agent.id}`).set(auth(owner.token));
+    const update = await request(app).patch(`/api/customer/agents/${agent.id}`)
+      .set(auth(owner.token)).set("If-Match", current.headers.etag)
+      .send({ system_prompt: "Revised prompt." });
+    assert.equal(update.status, 200);
+
+    const compare = await request(app).post(`/api/customer/agents/${agent.id}/versions/compare`)
+      .set(auth(owner.token)).send({ from_version: 1, to_version: 2 });
+    assert.equal(compare.status, 200);
+    assert.deepEqual(compare.body.comparison.changed_fields, ["system_prompt"]);
+    assert.deepEqual(compare.body.comparison.changes.system_prompt, {
+      from: "Original prompt.",
+      to: "Revised prompt.",
+    });
+    const invalid = await request(app).post(`/api/customer/agents/${agent.id}/versions/compare`)
+      .set(auth(owner.token)).send({ from_version: 1, to_version: "2" });
+    assert.equal(invalid.status, 400);
+    const foreign = await request(app).post(`/api/customer/agents/${agent.id}/versions/compare`)
+      .set(auth(other.token)).send({ from_version: 1, to_version: 2 });
+    assert.equal(foreign.status, 404);
+  });
+
   it("supports tenant-scoped agent edit and archive with bounded, allowlisted settings", async () => {
     const account = await register("agent-crud@example.test", "Agent CRUD");
     const agentResponse = await request(app).post("/api/customer/agents").set(auth(account.token)).send({
@@ -745,27 +848,86 @@ describe("customer account and tenant routes", function () {
   it("isolates call, transcript, recording metadata, and usage by organization", async () => {
     const first = await register("calls-first@example.test", "Call workspace A");
     const second = await register("calls-second@example.test", "Call workspace B");
-    await run(`INSERT INTO calls (call_sid, phone_number, status, organization_id, call_summary, duration)
-      VALUES (?, ?, ?, ?, ?, ?)`, ["call-a", "+15550000001", "completed", first.organization.id, "Summary A", 30]);
-    await run(`INSERT INTO calls (call_sid, phone_number, status, organization_id, call_summary, duration)
-      VALUES (?, ?, ?, ?, ?, ?)`, ["call-b", "+15550000002", "completed", second.organization.id, "Summary B", 90]);
+    const firstAgent = await createAgent(first.token, "First customer agent");
+    const secondAgent = await createAgent(second.token, "Second customer agent");
+    await run(`INSERT INTO calls (
+      call_sid, phone_number, status, organization_id, call_summary, duration,
+      customer_agent_id, customer_agent_version_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, (
+      SELECT id FROM customer_agent_versions WHERE agent_id = ? AND version_number = 1
+    ))`, ["call-a", "+15550000001", "completed", first.organization.id, "Summary A", 30, firstAgent.id, firstAgent.id]);
+    await run(`INSERT INTO calls (
+      call_sid, phone_number, status, organization_id, call_summary, duration,
+      customer_agent_id, customer_agent_version_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, (
+      SELECT id FROM customer_agent_versions WHERE agent_id = ? AND version_number = 1
+    ))`, ["call-b", "+15550000002", "completed", second.organization.id, "Summary B", 90, secondAgent.id, secondAgent.id]);
     await run(`INSERT INTO call_transcripts (call_sid, speaker, message) VALUES (?, ?, ?)`, ["call-a", "user", "A says hello"]);
     await run(`INSERT INTO call_transcripts (call_sid, speaker, message) VALUES (?, ?, ?)`, ["call-b", "user", "B says private words"]);
     await run(`INSERT INTO call_states (call_sid, state, data) VALUES (?, ?, ?)`, [
       "call-b", "speko_call_recording", JSON.stringify({ status: "ready", recording_url_available: true, duration_ms: 90000 }),
     ]);
+    await run(`INSERT INTO call_quality_reports (
+      call_sid, profile, status, score, passed, shadow_mode, model_version,
+      transcript_turns, user_turns, ai_turns, duration_seconds,
+      findings, metrics, recommendations, evaluated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+      "call-a", "support", "scored", 82, 1, 1, "post_call_qa_v1", 6, 3, 3, 30,
+      JSON.stringify(["resolution_complete"]),
+      JSON.stringify({
+        total_turns: 6,
+        duration_seconds: 30,
+        transcript_excerpt: "private transcript must not be exposed in QA metrics",
+        component_scores: { compliance: 100, resolution: 80, empathy: 70, clarity: 90 },
+      }),
+      JSON.stringify(["confirm_customer_next_step"]), "2026-12-21T00:00:00.000Z",
+    ]);
 
     const firstCalls = await request(app).get("/api/customer/calls").set(auth(first.token));
     assert.equal(firstCalls.status, 200);
     assert.deepEqual(firstCalls.body.calls.map((call) => call.call_sid), ["call-a"]);
+    const firstVersion = await new Promise((resolve, reject) => {
+      database.db.get(
+        "SELECT id FROM customer_agent_versions WHERE agent_id = ? AND version_number = 1",
+        [firstAgent.id],
+        (error, row) => error ? reject(error) : resolve(row),
+      );
+    });
     const foreignCall = await request(app).get("/api/customer/calls/call-b").set(auth(first.token));
     assert.equal(foreignCall.status, 404);
+    const firstCall = await request(app).get("/api/customer/calls/call-a").set(auth(first.token));
+    assert.equal(firstCall.status, 200);
+    assert.deepEqual(firstCall.body.call.qa.attribution, {
+      organization_id: first.organization.id,
+      agent_id: firstAgent.id,
+      agent_revision_id: firstVersion.id,
+    });
+    assert.deepEqual(firstCall.body.call.qa.metrics.component_scores, {
+      compliance: 100,
+      resolution: 80,
+      empathy: 70,
+      clarity: 90,
+    });
+    assert.doesNotMatch(JSON.stringify(firstCall.body.call.qa), /private transcript/);
     const foreignTranscript = await request(app).get("/api/customer/calls/call-b/transcript").set(auth(first.token));
     assert.equal(foreignTranscript.status, 404);
     const foreignRecording = await request(app).get("/api/customer/calls/call-b/recording").set(auth(first.token));
     assert.equal(foreignRecording.status, 404);
     const firstUsage = await request(app).get("/api/customer/usage").set(auth(first.token));
-    assert.deepEqual(firstUsage.body.usage, { total_calls: 1, completed_calls: 1, total_duration_seconds: 30 });
+    assert.deepEqual(firstUsage.body.usage, {
+      total_calls: 1,
+      completed_calls: 1,
+      total_duration_seconds: 30,
+      by_agent_version: [{
+        agent_id: firstAgent.id,
+        agent_name: "First customer agent",
+        agent_version_id: firstVersion.id,
+        version_number: 1,
+        total_calls: 1,
+        completed_calls: 1,
+        total_duration_seconds: 30,
+      }],
+    });
     const secondCall = await request(app).get("/api/customer/calls/call-b/transcript").set(auth(second.token));
     assert.equal(secondCall.status, 200);
     assert.equal(secondCall.body.transcript[0].message, "B says private words");
@@ -773,6 +935,8 @@ describe("customer account and tenant routes", function () {
     assert.equal(recording.status, 200);
     assert.equal(recording.body.recording.available, true);
     assert(!JSON.stringify(recording.body).includes("recording_url"));
+    const secondUsage = await request(app).get("/api/customer/usage").set(auth(second.token));
+    assert.deepEqual(secondUsage.body.usage.by_agent_version.map((entry) => entry.agent_id), [secondAgent.id]);
   });
 
   it("keeps staging calls disabled unless an owner has an explicitly enabled staging route", async () => {

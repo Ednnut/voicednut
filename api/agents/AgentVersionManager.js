@@ -93,7 +93,7 @@ class AgentVersionManager {
     return versions.map(withCustomerAgentConfiguration);
   }
 
-  async publish({ organizationId, userId, agentId }) {
+  async publish({ organizationId, userId, agentId, validateVersion = null }) {
     return this.withTransaction(async (transactionDb) => {
       const agent = await queryOne(transactionDb, `
         SELECT id, organization_id, published_version_id
@@ -102,11 +102,18 @@ class AgentVersionManager {
       `, [agentId, organizationId]);
       if (!agent) return { error: "customer_agent_not_found" };
       const latest = await queryOne(transactionDb, `
-        SELECT id, version_number FROM customer_agent_versions
+        SELECT id, version_number, name, description, system_prompt, first_message
+        FROM customer_agent_versions
         WHERE agent_id = ? AND organization_id = ?
         ORDER BY version_number DESC LIMIT 1
       `, [agent.id, organizationId]);
       if (!latest) return { error: "customer_agent_version_not_found" };
+      if (typeof validateVersion === "function") {
+        const validation = validateVersion(latest);
+        if (validation?.valid === false) {
+          return { error: "customer_agent_revision_invalid", validation };
+        }
+      }
       if (agent.published_version_id !== latest.id) {
         await execute(transactionDb, `
           INSERT OR IGNORE INTO customer_agent_publications (

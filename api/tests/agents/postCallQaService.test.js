@@ -4,6 +4,7 @@ const {
   evaluatePostCallQuality,
   normalizePostCallQaConfig,
   resolveCallProfile,
+  runPostCallQaEvaluation,
 } = require("../../evaluation/postCallQaService");
 
 const SCORABLE_TRANSCRIPT = [
@@ -74,5 +75,33 @@ describe("postCallQaService", () => {
     assert.equal(report.profile, "tax_resolution");
     assert.equal(report.metrics.threshold_score, 78);
     assert.equal(typeof report.score, "number");
+  });
+
+  it("persists tenant and exact customer-agent revision attribution with QA results", async () => {
+    let savedReport = null;
+    const result = await runPostCallQaEvaluation({
+      callSid: "call_qa_customer_revision",
+      call: {
+        organization_id: "workspace-a",
+        customer_agent_id: "agent-a",
+        customer_agent_version_id: "revision-a2",
+      },
+      transcripts: SCORABLE_TRANSCRIPT,
+      durationSeconds: 48,
+      force: true,
+      db: {
+        async upsertCallQualityReport(report) {
+          savedReport = report;
+          return { ok: true };
+        },
+      },
+    });
+
+    assert.equal(result.persisted, true);
+    assert.deepEqual(savedReport.metrics.agent_attribution, {
+      organization_id: "workspace-a",
+      agent_id: "agent-a",
+      agent_revision_id: "revision-a2",
+    });
   });
 });

@@ -33,6 +33,22 @@ function execute(db, sql, values = []) {
   });
 }
 
+function validateAgentRevision(version, agentId) {
+  const result = validateAgentConfiguration({
+    name: version.name,
+    description: version.description ?? "",
+    system_prompt: version.system_prompt,
+    first_message: version.first_message,
+  });
+  return {
+    agent_id: agentId,
+    version_id: version.id,
+    version_number: version.version_number,
+    valid: result.ok,
+    issues: result.ok ? [] : [{ code: result.code, message: result.message }],
+  };
+}
+
 function validateAgentConfiguration(body, { partial = false } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, code: "validation_error", message: "A JSON request body is required" };
@@ -188,6 +204,38 @@ class AgentService {
     });
   }
 
+  async clone({ organizationId, userId, agentId }) {
+    return this.withTransaction(async (transactionDb) => {
+      const source = await queryOne(transactionDb, `
+        SELECT id, organization_id, name, description, system_prompt, first_message
+        FROM customer_agents
+        WHERE id = ? AND organization_id = ? AND status != 'archived'
+      `, [agentId, organizationId]);
+      if (!source) return null;
+
+      const id = crypto.randomUUID();
+      const name = `Copy of ${source.name}`.slice(0, CUSTOMER_AGENT_MUTABLE_FIELDS.name);
+      await execute(transactionDb, `
+        INSERT INTO customer_agents (
+          id, organization_id, name, description, system_prompt, first_message, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `, [id, organizationId, name, source.description, source.system_prompt, source.first_message, userId]);
+      const cloned = await queryOne(transactionDb, `
+        SELECT id, organization_id, name, description, system_prompt, first_message,
+          status, created_by, created_at, updated_at
+        FROM customer_agents WHERE id = ? AND organization_id = ?
+      `, [id, organizationId]);
+      const revision = await this.versionManager.createSnapshot(transactionDb, cloned, userId);
+      return withCustomerAgentConfiguration({
+        ...cloned,
+        version_number: revision.version_number,
+        published_version_number: null,
+        published_at: null,
+        has_unpublished_changes: 1,
+      });
+    });
+  }
+
   async update({ organizationId, userId, agentId, values, expectedVersionNumber }) {
     const updates = [];
     const updateValues = [];
@@ -276,8 +324,69 @@ class AgentService {
     return this.versionManager.list({ organizationId, agentId });
   }
 
+  async compareRevisions({ organizationId, agentId, fromVersion, toVersion }) {
+    const agent = await queryOne(this.getDb(), `
+      SELECT id FROM customer_agents
+      WHERE id = ? AND organization_id = ? AND status != 'archived'
+    `, [agentId, organizationId]);
+    if (!agent) return null;
+
+    const versions = await queryAll(this.getDb(), `
+      SELECT id, version_number, name, description, system_prompt, first_message
+      FROM customer_agent_versions
+      WHERE agent_id = ? AND organization_id = ? AND version_number IN (?, ?)
+    `, [agentId, organizationId, fromVersion, toVersion]);
+    const byNumber = new Map(versions.map((version) => [Number(version.version_number), version]));
+    const from = byNumber.get(fromVersion);
+    const to = byNumber.get(toVersion);
+    if (!from || !to) return null;
+
+    const changes = {};
+    for (const field of ["name", "description", "system_prompt", "first_message"]) {
+      const before = from[field] ?? "";
+      const after = to[field] ?? "";
+      if (before !== after) changes[field] = { from: before, to: after };
+    }
+    return {
+      agent_id: agentId,
+      from_version: { id: from.id, number: Number(from.version_number) },
+      to_version: { id: to.id, number: Number(to.version_number) },
+      changed_fields: Object.keys(changes),
+      changes,
+    };
+  }
+
+  async validateRevision({ organizationId, agentId, versionNumber = null }) {
+    const agent = await queryOne(this.getDb(), `
+      SELECT id FROM customer_agents
+      WHERE id = ? AND organization_id = ? AND status != 'archived'
+    `, [agentId, organizationId]);
+    if (!agent) return null;
+
+    const version = versionNumber === null
+      ? await queryOne(this.getDb(), `
+        SELECT id, version_number, name, description, system_prompt, first_message
+        FROM customer_agent_versions
+        WHERE agent_id = ? AND organization_id = ?
+        ORDER BY version_number DESC LIMIT 1
+      `, [agentId, organizationId])
+      : await queryOne(this.getDb(), `
+        SELECT id, version_number, name, description, system_prompt, first_message
+        FROM customer_agent_versions
+        WHERE agent_id = ? AND organization_id = ? AND version_number = ?
+      `, [agentId, organizationId, versionNumber]);
+    if (!version) return null;
+
+    return validateAgentRevision(version, agentId);
+  }
+
   async publish({ organizationId, userId, agentId }) {
-    return this.versionManager.publish({ organizationId, userId, agentId });
+    return this.versionManager.publish({
+      organizationId,
+      userId,
+      agentId,
+      validateVersion: (version) => validateAgentRevision(version, agentId),
+    });
   }
 
   async rollback({ organizationId, userId, agentId, versionNumber }) {

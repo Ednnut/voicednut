@@ -678,16 +678,19 @@ Customer routes use `Authorization: Bearer <customer-session>` and live under `/
 | `POST /api/customer/organization/members` | Owner | Add an already registered account as a member |
 | `POST /api/customer/workspace/switch` | Customer session | Issue a session for another workspace the user belongs to |
 | `GET`, `POST /api/customer/agents` | Customer session | List or create tenant-owned agent configurations |
+| `POST /api/customer/agents/:agentId/clone` | Customer session | Create an unpublished workspace-owned draft from an active agent's saved configuration |
 | `GET`, `PATCH`, `DELETE /api/customer/agents/:agentId` | Customer session | Read, update, or soft-archive an agent within the current workspace |
 | `GET /api/customer/agents/:agentId/versions` | Customer session | Read immutable configuration snapshots for a workspace-owned agent |
-| `POST /api/customer/agents/:agentId/publish` | Owner | Mark the latest immutable snapshot as the workspace-published version |
+| `POST /api/customer/agents/:agentId/versions/compare` | Customer session | Compare supported customer fields between two immutable revisions |
+| `POST /api/customer/agents/:agentId/validate` | Customer session | Validate the latest or specified immutable revision's supported saved fields |
+| `POST /api/customer/agents/:agentId/publish` | Owner | Validate and mark the latest immutable snapshot as the workspace-published version |
 | `POST /api/customer/agents/:agentId/rollback` | Owner | Restore a prior snapshot as a new immutable revision |
 | `POST /api/customer/agents/:agentId/test-call` | Owner; staging gate only | Start or reconcile an allowlisted staging Speko test call |
 | `GET /api/customer/calls` | Customer session | List calls explicitly assigned to the current workspace |
-| `GET /api/customer/calls/:callSid` | Customer session | Read one workspace-owned call |
+| `GET /api/customer/calls/:callSid` | Customer session | Read one workspace-owned call and its bounded post-call QA result, linked to the exact customer-agent revision |
 | `GET /api/customer/calls/:callSid/transcript` | Customer session | Read transcript turns through the owned call row |
 | `GET /api/customer/calls/:callSid/recording` | Customer session | Read allowlisted recording metadata; never returns a media URL |
-| `GET /api/customer/usage` | Customer session | Read aggregate counts from workspace-owned call rows and unlinked reservations |
+| `GET /api/customer/usage` | Customer session | Read workspace aggregate and agent-revision counts/duration from owned calls and unlinked reservations |
 
 Use `cd api && npx mocha __tests__/customerAccountRoutes.test.js` for the focused API tests. The test fixture uses an in-memory SQLite database and does not contact a voice provider.
 
