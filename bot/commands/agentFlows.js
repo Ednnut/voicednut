@@ -1773,22 +1773,48 @@ function createAgentFlowsMenu({
       if (!rejectionReason) return;
     }
     const decision = action.id === 'approve' ? 'approved' : 'rejected';
-    const confirmed = await confirm(conversation, ctx,
+    let approvalRequestId = null;
+    const confirmation = await askOptionWithButtons(
+      conversation,
+      ctx,
       `${decision === 'approved' ? 'Approve' : 'Reject'} release ${releasePreview.release_id} with digest ${releasePreview.digest}? This records an approval decision only and does not deploy.`,
-      ensureActive);
+      [
+        { id: 'yes', label: '✅ Yes' },
+        { id: 'no', label: '❌ No' },
+      ],
+      {
+        prefix: 'agent-flow-release-approval-confirm',
+        columns: 2,
+        ensureActive,
+        onSelectionContext: (selectionCtx) => {
+          const callbackId = String(selectionCtx?.callbackQuery?.id || '');
+          approvalRequestId = callbackId
+            ? crypto.createHash('sha256').update(callbackId).digest('hex')
+            : '';
+        },
+      },
+    );
     ensureActive();
-    if (!confirmed) return;
+    if (confirmation?.id !== 'yes') return;
+    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(approvalRequestId)) {
+      await ctx.reply('The approval confirmation could not be safely identified. No decision was recorded; reopen the release review and try again.');
+      return;
+    }
     try {
       const approvalTask = () => recordReleaseApproval(agentId, releasePreview.release_id, {
         decision,
         manifest_digest: releasePreview.digest,
         ...(rejectionReason ? { rejection_reason: rejectionReason } : {}),
-      }, String(ctx.from.id));
+      }, String(ctx.from.id), approvalRequestId);
       const result = await (typeof conversation.external === 'function'
         ? conversation.external(approvalTask)
         : approvalTask());
       ensureActive();
       const approver = result?.approval?.approver_id;
+      if (result?.replayed === true) {
+        await ctx.reply(`This confirmation was already processed for ${escape(releasePreview.release_id)}; no duplicate decision was recorded. Refresh the release review before taking another action.`);
+        return;
+      }
       await ctx.reply(`${decision === 'approved' ? '✅ Approval recorded' : '🛑 Release rejection recorded'}${approver ? ` by ${escape(approver)}` : ''} for ${escape(releasePreview.release_id)}. No deployment was started; reopen Deploy only after a separate review.`);
     } catch (error) {
       rethrowIfCancelled(error);

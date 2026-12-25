@@ -1030,6 +1030,23 @@ class EnhancedDatabase {
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(release_id) REFERENCES speko_agent_release_manifests(id) ON DELETE RESTRICT
             )`,
+            `CREATE TABLE IF NOT EXISTS speko_agent_release_approval_requests (
+                actor_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(actor_id, request_id),
+                FOREIGN KEY(approval_id) REFERENCES speko_agent_release_approvals(id) ON DELETE RESTRICT
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_release_approval_requests_release
+                ON speko_agent_release_approval_requests(approval_id, created_at DESC)`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_approval_requests_no_update
+                BEFORE UPDATE ON speko_agent_release_approval_requests
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_approval_requests_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_approval_requests_no_delete
+                BEFORE DELETE ON speko_agent_release_approval_requests
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_approval_requests_are_immutable'); END`,
             `CREATE TABLE IF NOT EXISTS speko_agent_release_operations (
                 id TEXT PRIMARY KEY,
                 release_id TEXT,

@@ -10,6 +10,7 @@ This document records the implementation and verification state of the SPEKO rel
 - Release previews classify provider snake_case configuration paths correctly, redact live configuration secrets in diffs, and compare current dependency fingerprints with the last successfully deployed manifest so dependency drift is visible before approval.
 - Linked call scripts are included in the release dependency fingerprint using only script ID, name, version, lifecycle state, and pinned SPEKO version; prompt/configuration content is not copied into the release manifest. Approval, revalidation, and deployment all re-read this inventory, and changes invalidate or block the reviewed release.
 - Approvals are append-only, require a named administrator token, bind to the manifest digest, reject self-approval, and do not deploy.
+- Named approval submissions use actor-scoped request IDs for durable idempotency. Exact replay returns the original decision without a second approval/event; request-ID reuse with a different payload is rejected. The mapping is append-only and uses the final Telegram confirmation callback ID.
 - A release-bound deployment writes a durable operation intent before calling SPEKO, enforces one deploy operation per release at the database level, rechecks draft and dependencies, verifies the returned version against both current live state and refreshed provider version history, and records uncertain outcomes for reconciliation. Provider work is blocked when the start audit cannot be stored; a missing completion audit leaves the durable operation uncertain. Version-history verification is persisted in lifecycle audit details, and reconciliation requires both live and history agreement before confirming success.
 - Draft updates persist an active per-agent operation before provider writes. A database partial unique index coordinates API instances sharing the store; unknown outcomes remain locked until version-bound administrator reconciliation, and paginated draft-operation history is available to operators.
 - Existing Agent Flows show a release preview and named approver, block deployment until the exact manifest has a current approval, revalidate before deployment, and display operation and reconciliation status. Version health associates provider versions with recorded release deployments and rollback target/result from the bounded operation-history API. Deployment and rollback provider mutations use `conversation.external()` when running inside grammY conversations.
@@ -29,13 +30,14 @@ This document records the implementation and verification state of the SPEKO rel
 ## Verification state
 
 - API package: `npm test` — 586 passing in the latest full run.
-- Bot package: `npm test` — passed after adding paginated release approval history to Agent Flows (call command and Agent Flows custom test runners).
+- Bot package: `npm test` — passed after adding approval replay protection and request-option coverage to Agent Flows (call command and Agent Flows custom test runners).
 - Focused SPEKO release-manifest routes — 25 passing, including authenticated pagination over multiple immutable approval decisions.
 - Focused release preview and manifest route tests — 17 passing.
 - Focused database persistence and release-manifest route tests — 42 passing, including linked call-script drift across preview, approval, revalidation, and deployment.
+- Focused approval replay coverage — verifies exact replay returns the original immutable approval, request-ID payload reuse is rejected, and the release event records the request ID.
 - Focused release manifest, lifecycle audit, and agent management routes — 83 passing, including deployment/rollback audit-write failures, version-history reconciliation, and transactional reconciliation audit persistence.
 - Focused Speko agent management tests — 54 passing, including database-wide update claims and uncertain-operation reconciliation.
-- Database persistence migration check — passed for the new draft-operation table and active-agent constraint.
+- Database persistence migration check — passed for the draft-operation table/constraint and append-only release-approval idempotency table.
 - `node -c api/app.js` — passed after the latest edits.
 - `git diff --check` — passed after the latest edits.
 - Tests use provider stubs. No live provider deployment, rollback, or call was performed.

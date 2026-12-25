@@ -369,7 +369,7 @@ async function askOptionWithButtons(
   ctx,
   prompt,
   options,
-  { prefix, columns = 2, formatLabel, ensureActive, keepMessage = null } = {}
+  { prefix, columns = 2, formatLabel, ensureActive, keepMessage = null, onSelectionContext } = {}
 ) {
   const keyboard = new InlineKeyboard();
   const basePrefix = prefix || 'option';
@@ -424,6 +424,7 @@ async function askOptionWithButtons(
 
   await selectionCtx.answerCallbackQuery();
   await dismissMenuMessage(ctx, message);
+  if (typeof onSelectionContext === 'function') onSelectionContext(selectionCtx);
 
   const selectedData = selectionCtx?.callbackQuery?.data || '';
   const selectionAction = parseCallbackData(selectedData).action || selectedData;

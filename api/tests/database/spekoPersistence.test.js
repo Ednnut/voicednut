@@ -65,8 +65,17 @@ describe("Speko persistent lifecycle ordering", () => {
     const index = await new Promise((resolve, reject) => db.db.get(`SELECT name FROM sqlite_master
       WHERE type = 'index' AND name = 'idx_speko_one_active_draft_update'`,
     (error, row) => error ? reject(error) : resolve(row || null)));
+    const approvalRequestTable = await new Promise((resolve, reject) => db.db.get(`SELECT name FROM sqlite_master
+      WHERE type = 'table' AND name = 'speko_agent_release_approval_requests'`,
+    (error, row) => error ? reject(error) : resolve(row || null)));
+    const approvalRequestGuards = await new Promise((resolve, reject) => db.db.all(`SELECT name FROM sqlite_master
+      WHERE type = 'trigger' AND name IN ('speko_agent_release_approval_requests_no_update',
+        'speko_agent_release_approval_requests_no_delete') ORDER BY name`,
+    (error, rows) => error ? reject(error) : resolve(rows || [])));
     assert.equal(table?.name, "speko_agent_draft_update_operations");
     assert.equal(index?.name, "idx_speko_one_active_draft_update");
+    assert.equal(approvalRequestTable?.name, "speko_agent_release_approval_requests");
+    assert.equal(approvalRequestGuards.length, 2);
 
     await new Promise((resolve, reject) => db.db.run(`INSERT INTO speko_agent_draft_update_operations
       (id, agent_id, status) VALUES ('draft-op-active', 'agent-shared', 'in_progress')`,

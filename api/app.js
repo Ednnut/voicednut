@@ -24648,6 +24648,17 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
       (decision === "rejected" && !reason) || Object.keys(req.body || {}).some((key) => !["decision", "manifest_digest", "rejection_reason"].includes(key))) {
     return res.status(400).json({ success: false, error: "speko_invalid_release_approval" });
   }
+  const actorId = req.adminIdentity?.actorId;
+  if (!actorId) return res.status(403).json({ success: false, error: "speko_named_approver_identity_required" });
+  const requestId = normalizeRequestId(req.headers["x-request-id"]) || normalizeRequestId(req.requestId);
+  if (!requestId) return res.status(503).json({ success: false, error: "speko_release_approval_request_id_unavailable" });
+  const requestFingerprint = crypto.createHash("sha256").update(JSON.stringify(canonicalize({
+    agent_id: req.params.agentId,
+    release_id: req.params.releaseId,
+    decision,
+    manifest_digest: digest,
+    rejection_reason: reason,
+  }))).digest("hex");
   try {
     const release = await new Promise((resolve, reject) => db.db.get(`SELECT id, agent_id, manifest_digest, manifest_json, created_by
       FROM speko_agent_release_manifests WHERE agent_id = ? AND id = ?`, [req.params.agentId, req.params.releaseId],
@@ -24656,6 +24667,27 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
     const manifest = JSON.parse(release.manifest_json);
     if (!verifyReleaseManifest(manifest, release.manifest_digest) || digest !== release.manifest_digest) {
       return res.status(409).json({ success: false, error: "speko_release_manifest_mismatch" });
+    }
+    const findPriorRequest = () => new Promise((resolve, reject) => db.db.get(`SELECT request_fingerprint, approval_id
+      FROM speko_agent_release_approval_requests WHERE actor_id = ? AND request_id = ?`, [actorId, requestId],
+    (error, row) => error ? reject(error) : resolve(row || null)));
+    const readPriorApproval = (approvalId) => new Promise((resolve, reject) => db.db.get(`SELECT id, status,
+      manifest_digest, approver_id, approver_source FROM speko_agent_release_approvals
+      WHERE id = ? AND agent_id = ? AND release_id = ?`, [approvalId, release.agent_id, release.id],
+    (error, row) => error ? reject(error) : resolve(row || null)));
+    const replayResponse = (approval) => ({ success: true, replayed: true, approval: {
+      id: approval.id, status: approval.status, manifest_digest: approval.manifest_digest,
+      approver_id: approval.approver_id, approver_source: approval.approver_source,
+      deployment_triggered: false,
+    } });
+    const priorRequest = await findPriorRequest();
+    if (priorRequest) {
+      if (priorRequest.request_fingerprint !== requestFingerprint) {
+        return res.status(409).json({ success: false, error: "speko_release_approval_request_id_reused" });
+      }
+      const priorApproval = await readPriorApproval(priorRequest.approval_id);
+      if (!priorApproval) return res.status(503).json({ success: false, error: "speko_release_approval_replay_unavailable" });
+      return res.status(200).json(replayResponse(priorApproval));
     }
     let evaluationReferences = Array.isArray(manifest.evaluation_evidence) ? manifest.evaluation_evidence : [];
     if (decision === "approved") {
@@ -24687,7 +24719,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
         error: "speko_release_operator_attestation_required" });
       evaluationReferences = operatorEvidence;
     }
-    if (decision === "approved" && (!req.adminIdentity?.actorId || req.adminIdentity.actorId === release.created_by)) {
+    if (decision === "approved" && actorId === release.created_by) {
       return res.status(403).json({ success: false, error: "speko_release_approver_separation_required" });
     }
     const approvalId = crypto.randomUUID();
@@ -24696,24 +24728,41 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
       db.db.run(sql, values, (error) => error ? reject(error) : resolve()));
     await runSql("BEGIN IMMEDIATE", []);
     try {
+      const racedRequest = await findPriorRequest();
+      if (racedRequest) {
+        if (racedRequest.request_fingerprint !== requestFingerprint) {
+          await runSql("ROLLBACK", []);
+          return res.status(409).json({ success: false, error: "speko_release_approval_request_id_reused" });
+        }
+        const racedApproval = await readPriorApproval(racedRequest.approval_id);
+        if (!racedApproval) {
+          await runSql("ROLLBACK", []);
+          return res.status(503).json({ success: false, error: "speko_release_approval_replay_unavailable" });
+        }
+        await runSql("COMMIT", []);
+        return res.status(200).json(replayResponse(racedApproval));
+      }
       await runSql(`INSERT INTO speko_agent_release_approvals
         (id, release_id, agent_id, manifest_digest, draft_version, dependency_fingerprint,
          evaluation_evidence_json, approver_id, approver_source, status, rejection_reason)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [approvalId, release.id, release.agent_id,
         release.manifest_digest, Number(manifest.draft_revision.version_number), dependencyFingerprint,
-        JSON.stringify(evaluationReferences), req.adminIdentity.actorId,
+        JSON.stringify(evaluationReferences), actorId,
         req.adminIdentity.source, decision, reason]);
+      await runSql(`INSERT INTO speko_agent_release_approval_requests
+        (actor_id, request_id, request_fingerprint, approval_id) VALUES (?, ?, ?, ?)`,
+      [actorId, requestId, requestFingerprint, approvalId]);
       await runSql(`INSERT INTO speko_agent_release_events
         (id, release_id, agent_id, event_type, actor_id, details_json) VALUES (?, ?, ?, ?, ?, ?)`,
-      [crypto.randomUUID(), release.id, release.agent_id, `approval_${decision}`, req.adminIdentity.actorId,
-        JSON.stringify({ approval_id: approvalId, manifest_digest: release.manifest_digest })]);
+      [crypto.randomUUID(), release.id, release.agent_id, `approval_${decision}`, actorId,
+        JSON.stringify({ approval_id: approvalId, manifest_digest: release.manifest_digest, request_id: requestId })]);
       await runSql("COMMIT", []);
     } catch (error) {
       await runSql("ROLLBACK", []).catch(() => {});
       throw error;
     }
     return res.status(201).json({ success: true, approval: { id: approvalId, status: decision,
-      manifest_digest: release.manifest_digest, approver_id: req.adminIdentity.actorId,
+      manifest_digest: release.manifest_digest, approver_id: actorId,
       approver_source: req.adminIdentity.source, deployment_triggered: false } });
   } catch (error) {
     console.error("SPEKO release approval failed:", { code: error?.code || "speko_release_approval_failed" });

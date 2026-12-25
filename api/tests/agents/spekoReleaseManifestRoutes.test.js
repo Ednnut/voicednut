@@ -33,6 +33,10 @@ describe("SPEKO release manifest routes", () => {
         draft_version INTEGER, dependency_fingerprint TEXT, evaluation_evidence_json TEXT,
         approver_id TEXT, approver_source TEXT, status TEXT, rejection_reason TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE speko_agent_release_approval_requests (
+        actor_id TEXT NOT NULL, request_id TEXT NOT NULL, request_fingerprint TEXT NOT NULL,
+        approval_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(actor_id, request_id));
       CREATE TABLE speko_agent_release_operations (
         id TEXT PRIMARY KEY, release_id TEXT, agent_id TEXT, manifest_digest TEXT,
         draft_version INTEGER, actor_id TEXT, operation_type TEXT, status TEXT,
@@ -230,10 +234,25 @@ describe("SPEKO release manifest routes", () => {
     assert.deepEqual(evidenceHistory.body.evaluations, []);
     const approved = await request(app).post(approvalPath).set("x-admin-token", reviewerToken).send({
       decision: "approved", manifest_digest: preview.body.digest,
-    });
+    }).set("x-request-id", "release-approval-request-1");
     assert.equal(approved.status, 201);
     assert.equal(approved.body.approval.approver_id, "reviewer");
     assert.equal(approved.body.approval.deployment_triggered, false);
+    const approvalEvent = await new Promise((resolve, reject) => database.get(`SELECT details_json
+      FROM speko_agent_release_events WHERE release_id = ? AND event_type = 'approval_approved' ORDER BY rowid DESC LIMIT 1`,
+    [preview.body.release_id], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.equal(JSON.parse(approvalEvent.details_json).request_id, "release-approval-request-1");
+    const replayed = await request(app).post(approvalPath).set("x-admin-token", reviewerToken).send({
+      decision: "approved", manifest_digest: preview.body.digest,
+    }).set("x-request-id", "release-approval-request-1");
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.body.replayed, true);
+    assert.equal(replayed.body.approval.id, approved.body.approval.id);
+    const requestIdReuse = await request(app).post(approvalPath).set("x-admin-token", reviewerToken).send({
+      decision: "rejected", manifest_digest: preview.body.digest, rejection_reason: "Changed payload",
+    }).set("x-request-id", "release-approval-request-1");
+    assert.equal(requestIdReuse.status, 409);
+    assert.equal(requestIdReuse.body.error, "speko_release_approval_request_id_reused");
     const detail = await request(app).get(`${path}/${preview.body.release_id}`).set("x-admin-token", token);
     assert.equal(detail.body.release.approval.status, "approved");
 
@@ -241,7 +260,7 @@ describe("SPEKO release manifest routes", () => {
     assert([401, 403].includes(anonymousHistory.status));
     const rejected = await request(app).post(approvalPath).set("x-admin-token", reviewerToken).send({
       decision: "rejected", manifest_digest: preview.body.digest, rejection_reason: "Review found a gap",
-    });
+    }).set("x-request-id", "release-rejection-request-1");
     assert.equal(rejected.status, 201);
     const latestHistory = await request(app).get(`${approvalPath}s?limit=1`).set("x-admin-token", token);
     assert.equal(latestHistory.status, 200);

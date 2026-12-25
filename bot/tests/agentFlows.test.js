@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { createAgentFlowsMenu } = require('../commands/agentFlows');
+const { buildReleaseApprovalRequest, getNamedApprovalToken } = require('../utils/releaseApprovalApi');
 
 const REQUIRED_FUNCTIONS = [
   'fetchAgentCatalog',
@@ -51,6 +52,7 @@ function createHarness(overrides = {}) {
   const confirmations = [...(overrides.confirmations || [])];
   const draftSummaries = [...(overrides.draftSummaries || [])];
   let lifecycleEvents = [...(overrides.lifecycleEvents || [])];
+  let callbackSequence = 0;
   const dependencies = Object.fromEntries(REQUIRED_FUNCTIONS.map((name) => [name, async () => undefined]));
 
   dependencies.fetchAgentCatalog = async () => {
@@ -69,8 +71,8 @@ function createHarness(overrides = {}) {
   };
   dependencies.hasNamedReleaseApprovalToken = (telegramUserId) =>
     Boolean(overrides.namedApprovalToken) && Number(telegramUserId) === 123456789;
-  dependencies.recordReleaseApproval = async (agentId, releaseId, payload, telegramUserId) => {
-    calls.push({ type: 'release-approval', agentId, releaseId, payload, telegramUserId });
+  dependencies.recordReleaseApproval = async (agentId, releaseId, payload, telegramUserId, requestId) => {
+    calls.push({ type: 'release-approval', agentId, releaseId, payload, telegramUserId, requestId });
     if (overrides.releaseApprovalError) throw overrides.releaseApprovalError;
     return overrides.releaseApproval || { approval: { approver_id: 'reviewer' } };
   };
@@ -152,6 +154,7 @@ function createHarness(overrides = {}) {
   dependencies.promptText = async () => prompts.length ? prompts.shift() : 'DEPLOY agent-1 v4';
   dependencies.askOptionWithButtons = async (_conversation, _ctx, _message, options, settings) => {
     calls.push({ type: 'menu', prefix: settings.prefix, message: _message, optionIds: options.map(({ id }) => id) });
+    settings.onSelectionContext?.({ callbackQuery: { id: `telegram-callback-${++callbackSequence}` } });
     return actions.shift();
   };
   dependencies.askScriptSelectionWithPagination = async (_conversation, _ctx, options) => {
@@ -173,6 +176,29 @@ async function runTest(name, test) {
 }
 
 (async () => {
+  await runTest('named release approval request uses only the mapped token and stable callback request ID', async () => {
+    const namedToken = 'named-release-approval-token-with-at-least-32-characters';
+    const tokens = { '123456789': namedToken };
+    assert.equal(getNamedApprovalToken(tokens, 123456789), namedToken);
+    const request = buildReleaseApprovalRequest({
+      agentId: 'agent/one',
+      releaseId: 'release-1',
+      payload: { decision: 'approved', manifest_digest: `sha256:${'f'.repeat(64)}` },
+      telegramUserId: 123456789,
+      requestId: 'a'.repeat(64),
+      tokensByTelegramUserId: tokens,
+    });
+    assert.equal(request.method, 'post');
+    assert.equal(request.url, '/admin/speko/agents/agent%2Fone/releases/release-1/approval');
+    assert.equal(request.headers['x-admin-token'], namedToken);
+    assert.equal(request.headers['x-request-id'], 'a'.repeat(64));
+    assert.equal(request.retry.retries, 0);
+    assert.throws(() => buildReleaseApprovalRequest({
+      agentId: 'agent-1', releaseId: 'release-1', payload: {}, telegramUserId: 123456789,
+      tokensByTelegramUserId: {},
+    }), /named administrator token is not configured/);
+  });
+
   await runTest('constructor rejects missing dependencies', async () => {
     assert.throws(() => createAgentFlowsMenu({}), /fetchAgentCatalog must be a function/);
   });
@@ -421,7 +447,7 @@ async function runTest(name, test) {
 
   await runTest('named approver can approve the exact release from Agent Flows without deploying', async () => {
     const harness = createHarness({
-      actions: [{ id: 'browse' }, { id: 'release-review' }, { id: 'approve' }, { id: 'back' }],
+      actions: [{ id: 'browse' }, { id: 'release-review' }, { id: 'approve' }, { id: 'yes' }, { id: 'back' }],
       selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
       catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
       namedApprovalToken: true,
@@ -444,10 +470,34 @@ async function runTest(name, test) {
     assert.equal(approval.payload.decision, 'approved');
     assert.equal(approval.payload.manifest_digest, `sha256:${'a'.repeat(64)}`);
     assert.equal(approval.telegramUserId, '123456789');
+    assert.match(approval.requestId, /^[a-f0-9]{64}$/);
     assert.equal(harness.calls.some((call) => call?.type === 'deploy'), false);
     assert.ok(harness.replies.some((reply) => reply.includes('No deployment was started')));
     assert.ok(harness.replies.some((reply) => reply.includes('operator-attested item(s)')));
     assert.ok(harness.replies.some((reply) => reply.includes('Blocking requirements: none reported')));
+  });
+
+  await runTest('replayed release approval confirmation does not claim a new decision was recorded', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'release-review' }, { id: 'approve' }, { id: 'yes' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      namedApprovalToken: true,
+      releaseApproval: { replayed: true, approval: { approver_id: 'reviewer' } },
+      releasePreview: {
+        release_id: 'release-replay-7',
+        digest: `sha256:${'e'.repeat(64)}`,
+        manifest: {
+          draft_revision: { version_number: 4, live_version_number: 3 },
+          evaluation_evidence: [{ source: 'operator_report', outcome: 'passed', version_number: 4 }],
+        },
+        preview: { risk: 'low', changes: [], issues: [] },
+        approval: { status: 'pending' },
+      },
+    });
+    await harness.menu({ external: async (task) => task() }, harness.ctx);
+    assert.ok(harness.replies.some((reply) => reply.includes('already processed')));
+    assert.equal(harness.replies.some((reply) => reply.includes('Approval recorded')), false);
   });
 
   await runTest('release review displays dependency drift and suppresses approval when requirements block', async () => {
