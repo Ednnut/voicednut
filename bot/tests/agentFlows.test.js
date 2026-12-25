@@ -7,6 +7,7 @@ const REQUIRED_FUNCTIONS = [
   'fetchAgentCatalog',
   'fetchAgentDetails',
   'fetchAgentVersions',
+  'fetchAgentOperations',
   'fetchAgentCalls',
   'fetchDraftSummary',
   'fetchVoiceCatalog',
@@ -59,6 +60,10 @@ function createHarness(overrides = {}) {
     return overrides.scripts || [];
   };
   dependencies.fetchAgentVersions = async () => overrides.versions || [];
+  dependencies.fetchAgentOperations = async (_agentId, limit, offset) => {
+    calls.push({ type: 'agent-operations', limit, offset });
+    return overrides.agentOperations || [];
+  };
   dependencies.fetchDraftSummary = async () => {
     calls.push('fetchDraftSummary');
     return draftSummaries.length ? draftSummaries.shift() : overrides.draftSummary;
@@ -376,6 +381,25 @@ async function runTest(name, test) {
     assert.ok(harness.replies.some((reply) => reply.includes('script_1') && reply.includes('passed')));
     assert.ok(harness.calls.some((call) => call?.type === 'reports' && call.version === 1));
     assert.equal(harness.replies.some((reply) => reply.includes('systemPrompt')), false);
+  });
+
+  await runTest('version health links provider versions to recorded deployments and rollback targets', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'version-health' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      versions: [6, 5].map((version) => ({ version_number: version, status: version === 6 ? 'live' : 'historical' })),
+      profile: { version_number: 6 },
+      agentOperations: [
+        { operation_type: 'rollback', target_version: 2, provider_version: 6, status: 'succeeded' },
+        { operation_type: 'deploy', release_id: 'release-42', provider_version: 5, status: 'succeeded' },
+      ],
+      reports: [],
+    });
+    await harness.menu({}, harness.ctx);
+    assert.ok(harness.replies.some((reply) => reply.includes('rollback from v2 · succeeded')));
+    assert.ok(harness.replies.some((reply) => reply.includes('deployment · release release-42 · succeeded')));
+    assert.ok(harness.calls.some((call) => call?.type === 'agent-operations' && call.limit === 100 && call.offset === 0));
   });
 
   await runTest('linked script review pages evaluation history for an older pinned version', async () => {

@@ -1503,6 +1503,18 @@ async function fetchSpekoAgentVersions(agentId) {
   return data.versions;
 }
 
+async function fetchSpekoAgentOperations(agentId, limit = 100, offset = 0) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/operations`,
+    params: { limit, offset },
+  });
+  if (!Array.isArray(data?.operations)) {
+    throw new Error('Speko returned an invalid agent operation list.');
+  }
+  return data.operations;
+}
+
 async function fetchSpekoAgentCalls(agentId, cursor, since) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -4610,6 +4622,7 @@ const agentFlowsMenu = createAgentFlowsMenu({
   fetchAgentCatalog: fetchSpekoAgentCatalog,
   fetchAgentDetails: fetchSpekoAgentDetails,
   fetchAgentVersions: fetchSpekoAgentVersions,
+  fetchAgentOperations: fetchSpekoAgentOperations,
   fetchAgentCalls: fetchSpekoAgentCalls,
   fetchDraftSummary: fetchSpekoAgentDraftSummary,
   previewAgentRelease: previewSpekoAgentRelease,

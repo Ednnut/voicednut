@@ -95,6 +95,7 @@ function createAgentFlowsMenu({
   fetchAgentCatalog,
   fetchAgentDetails,
   fetchAgentVersions,
+  fetchAgentOperations,
   fetchAgentCalls,
   fetchDraftSummary,
   previewAgentRelease,
@@ -133,6 +134,7 @@ function createAgentFlowsMenu({
     fetchAgentCatalog,
     fetchAgentDetails,
     fetchAgentVersions,
+    fetchAgentOperations,
     fetchAgentCalls,
     fetchDraftSummary,
     previewAgentRelease,
@@ -1487,18 +1489,23 @@ function createAgentFlowsMenu({
         (value) => ({ status: 'fulfilled', value }),
         (reason) => ({ status: 'rejected', reason }),
       );
-    const [liveProfileResult, validationResult, evaluationResults] = await Promise.all([
+    const [liveProfileResult, validationResult, evaluationResults, operationHistoryResult] = await Promise.all([
       settle(() => fetchAgentDetails(safeAgentId(agent))),
       settle(() => fetchCatalogValidation(safeAgentId(agent), false)),
       Promise.all(recentVersions.map((record) => settle(() => fetchEvaluationReports(
         safeAgentId(agent),
         record.version,
       )))),
+      settle(() => fetchAgentOperations(safeAgentId(agent), 100, 0)),
     ]);
     ensureActive();
 
     const liveVersion = liveProfileResult.status === 'fulfilled'
       ? Number(liveProfileResult.value?.version_number ?? liveProfileResult.value?.versionNumber)
+      : null;
+    const operationHistory = operationHistoryResult.status === 'fulfilled'
+      && Array.isArray(operationHistoryResult.value)
+      ? operationHistoryResult.value
       : null;
     const reportsByVersion = new Map();
     evaluationResults.forEach((result, index) => {
@@ -1547,7 +1554,25 @@ function createAgentFlowsMenu({
           ? `${report.outcome}${report.verified_by_speko === true ? ' (Speko-verified)' : ' (operator-reported)'}`
           : 'no recorded evaluation';
       const liveLabel = record.version === liveVersion || record.status === 'live' ? ' · current live' : '';
-      return `• v${record.version} · ${escape(record.status || 'status unknown')}${liveLabel} · ${pinnedCounts.get(record.version) || 0} pinned script(s) · ${escape(reportLabel)}`;
+      const relatedOperations = operationHistory?.filter((operation) =>
+        Number(operation?.provider_version) === record.version) || [];
+      const operationLabels = relatedOperations.slice(0, 2).map((operation) => {
+        const operationStatus = String(operation?.status || 'unknown').slice(0, 40);
+        if (operation?.operation_type === 'rollback') {
+          const target = Number(operation?.target_version);
+          return `rollback${Number.isSafeInteger(target) ? ` from v${target}` : ''} · ${operationStatus}`;
+        }
+        if (operation?.operation_type === 'deploy') {
+          const release = typeof operation?.release_id === 'string' && operation.release_id
+            ? ` · release ${operation.release_id.slice(0, 20)}` : '';
+          return `deployment${release} · ${operationStatus}`;
+        }
+        return `${String(operation?.operation_type || 'operation').slice(0, 24)} · ${operationStatus}`;
+      });
+      const operationLabel = operationHistory === null
+        ? ' · operation history unavailable'
+        : operationLabels.length ? ` · ${operationLabels.join(' · ')}` : '';
+      return `• v${record.version} · ${escape(record.status || 'status unknown')}${liveLabel}${operationLabel} · ${pinnedCounts.get(record.version) || 0} pinned script(s) · ${escape(reportLabel)}`;
     });
     const ascending = [...recentVersions].sort((left, right) => left.version - right.version);
     const regressionPairs = [];
@@ -1582,6 +1607,10 @@ function createAgentFlowsMenu({
     });
     await ctx.reply([
       `Version health for ${escape(agent.label || safeAgentId(agent))} (latest ${recentVersions.length} versions):`,
+      ...(operationHistoryResult.status === 'fulfilled' && Array.isArray(operationHistoryResult.value)
+        && operationHistoryResult.value.length === 100
+        ? ['Operation mapping covers the latest 100 recorded deploy/rollback operations.']
+        : []),
       ...lines,
       ...(impactRows.length ? [
         'Linked script impact:',
