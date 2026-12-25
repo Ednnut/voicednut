@@ -329,6 +329,62 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(result.status, 200, `${JSON.stringify(result.body)} ${result.text || ""} path=${path}`);
     assert.equal(result.body.operation.status, "succeeded");
     assert.equal(result.body.operation.reconciliation_outcome, "confirmed_succeeded");
+    assert.equal(result.body.operation.provider_version_history_verified, true);
+  });
+
+  it("keeps deployment reconciliation unresolved when refreshed provider history omits the expected version", async () => {
+    __testables.setReleaseTestLiveToolName("reconciliation-history-tool");
+    const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
+      .set("x-admin-token", token).send({});
+    __testables.setReleaseTestLiveToolName("tool");
+    await new Promise((resolve, reject) => database.run(`INSERT INTO speko_agent_release_operations
+      (id, release_id, agent_id, manifest_digest, draft_version, operation_type, status, provider_version)
+      VALUES ('op-history-missing', ?, 'agent_1', ?, 4, 'deploy', 'outcome_unknown', 5)`,
+    [preview.body.release_id, preview.body.digest], (error) => error ? reject(error) : resolve()));
+    __testables.setReleaseTestLiveVersion(5);
+    __testables.setReleaseTestOmittedVersionHistoryEntry(5);
+    const path = `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/operations/op-history-missing/reconcile`;
+    const result = await request(app).post(path).set("x-admin-token", token).send({});
+    assert.equal(result.status, 200);
+    assert.equal(result.body.operation.status, "reconciliation_required");
+    assert.equal(result.body.operation.reconciliation_outcome, "unresolved");
+    assert.equal(result.body.operation.provider_version_history_verified, false);
+    const detail = await request(app).get(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}`)
+      .set("x-admin-token", token);
+    const reconciliationEvent = detail.body.release.events.find((event) => event.event_type === "deployment_reconciled"
+      && JSON.parse(event.details_json).operation_id === "op-history-missing");
+    assert.equal(JSON.parse(reconciliationEvent.details_json).provider_version_history_verified, false);
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = 'op-history-missing'",
+      (error) => error ? reject(error) : resolve()));
+    __testables.setReleaseTestOmittedVersionHistoryEntry(null);
+  });
+
+  it("keeps reconciliation state unchanged if the release audit event cannot be appended", async () => {
+    __testables.setReleaseTestLiveToolName("reconciliation-audit-failure-tool");
+    const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
+      .set("x-admin-token", token).send({});
+    __testables.setReleaseTestLiveToolName("tool");
+    await new Promise((resolve, reject) => database.run(`INSERT INTO speko_agent_release_operations
+      (id, release_id, agent_id, manifest_digest, draft_version, operation_type, status, provider_version)
+      VALUES ('op-audit-failure', ?, 'agent_1', ?, 4, 'deploy', 'outcome_unknown', 5)`,
+    [preview.body.release_id, preview.body.digest], (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => database.run(`CREATE TRIGGER reject_deployment_reconciliation_event
+      BEFORE INSERT ON speko_agent_release_events WHEN NEW.event_type = 'deployment_reconciled'
+      BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END`, (error) => error ? reject(error) : resolve()));
+    __testables.setReleaseTestLiveVersion(5);
+    const path = `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/operations/op-audit-failure/reconcile`;
+    const result = await request(app).post(path).set("x-admin-token", token).send({});
+    assert.equal(result.status, 502);
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status FROM speko_agent_release_operations WHERE id = 'op-audit-failure'",
+      (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "outcome_unknown" });
+    await new Promise((resolve, reject) => database.run("DROP TRIGGER reject_deployment_reconciliation_event",
+      (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = 'op-audit-failure'",
+      (error) => error ? reject(error) : resolve()));
   });
 
   it("atomically appends approval invalidation and its release audit event after dependency drift", async () => {

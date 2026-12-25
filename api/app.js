@@ -24493,22 +24493,52 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/operations/:operation
     if (!["outcome_unknown", "reconciliation_required", "in_progress"].includes(operation.status)) {
       return res.status(409).json({ success: false, error: "speko_release_operation_not_reconcilable" });
     }
-    const live = await getSpekoVoiceAdapter().getAgent(operation.agent_id);
+    const adapter = getSpekoVoiceAdapter();
+    const [live, versionHistoryResult] = await Promise.all([
+      adapter.getAgent(operation.agent_id),
+      adapter.listAgentVersions(operation.agent_id),
+    ]);
     const candidate = live?.version_number ?? live?.live_version_number ?? live?.version?.number;
     const observed = Number.isSafeInteger(Number(candidate)) ? Number(candidate) : null;
-    const confirmed = observed !== null && operation.provider_version !== null && observed === Number(operation.provider_version);
+    const versions = Array.isArray(versionHistoryResult)
+      ? versionHistoryResult
+      : Array.isArray(versionHistoryResult?.versions) ? versionHistoryResult.versions : null;
+    const providerVersionHistoryVerified = Array.isArray(versions)
+      && operation.provider_version !== null
+      && versions.some((entry) => Number(entry?.version_number) === Number(operation.provider_version));
+    const confirmed = observed !== null && operation.provider_version !== null
+      && observed === Number(operation.provider_version) && providerVersionHistoryVerified;
     const status = confirmed ? "succeeded" : "reconciliation_required";
-    await new Promise((resolve, reject) => db.db.run(`UPDATE speko_agent_release_operations
-      SET status = ?, observed_live_version = ?, completed_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE completed_at END
-      WHERE id = ? AND status IN ('outcome_unknown', 'reconciliation_required', 'in_progress')`,
-    [status, observed, confirmed ? 1 : 0, operation.id], (error) => error ? reject(error) : resolve()));
-    await new Promise((resolve, reject) => db.db.run(`INSERT INTO speko_agent_release_events
-      (id, release_id, agent_id, event_type, actor_id, details_json) VALUES (?, ?, ?, 'deployment_reconciled', ?, ?)`,
-    [crypto.randomUUID(), operation.release_id, operation.agent_id, req.adminIdentity?.actorId || null,
-      JSON.stringify({ operation_id: operation.id, observed_live_version: observed,
-        reconciliation_outcome: confirmed ? "confirmed_succeeded" : "unresolved" })],
-    (error) => error ? reject(error) : resolve()));
+    const runSql = (sql, values = []) => new Promise((resolve, reject) => db.db.run(sql, values, function(error) {
+      if (error) return reject(error);
+      resolve(this.changes);
+    }));
+    await runSql("BEGIN IMMEDIATE");
+    try {
+      const changed = await runSql(`UPDATE speko_agent_release_operations
+        SET status = ?, observed_live_version = ?,
+            completed_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE completed_at END
+        WHERE id = ? AND status IN ('outcome_unknown', 'reconciliation_required', 'in_progress')`,
+      [status, observed, confirmed ? 1 : 0, operation.id]);
+      if (changed !== 1) {
+        await runSql("ROLLBACK");
+        return res.status(409).json({ success: false, error: "speko_release_operation_reconciliation_conflict" });
+      }
+      await runSql(`INSERT INTO speko_agent_release_events
+        (id, release_id, agent_id, event_type, actor_id, details_json)
+        VALUES (?, ?, ?, 'deployment_reconciled', ?, ?)`,
+      [crypto.randomUUID(), operation.release_id, operation.agent_id, req.adminIdentity?.actorId || null,
+        JSON.stringify({ operation_id: operation.id, observed_live_version: observed,
+          provider_version_history_verified: providerVersionHistoryVerified,
+          reconciliation_outcome: confirmed ? "confirmed_succeeded" : "unresolved" })]);
+      await runSql("COMMIT");
+    } catch (error) {
+      await runSql("ROLLBACK").catch(() => {});
+      throw error;
+    }
     return res.json({ success: true, operation: { id: operation.id, status,
+      observed_live_version: observed,
+      provider_version_history_verified: providerVersionHistoryVerified,
       reconciliation_outcome: confirmed ? "confirmed_succeeded" : "unresolved" } });
   } catch (error) {
     return res.status(502).json({ success: false, error: error?.code || "speko_release_reconciliation_failed" });

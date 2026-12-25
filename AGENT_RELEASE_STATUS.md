@@ -9,7 +9,7 @@ This document records the implementation and verification state of the SPEKO rel
 - Admin release preview, paginated history, detail, revalidation, approval, operation history, and read-only reconciliation endpoints are available under `/admin/speko/agents/:agentId/releases`.
 - Release previews classify provider snake_case configuration paths correctly, redact live configuration secrets in diffs, and compare current dependency fingerprints with the last successfully deployed manifest so dependency drift is visible before approval.
 - Approvals are append-only, require a named administrator token, bind to the manifest digest, reject self-approval, and do not deploy.
-- A release-bound deployment writes a durable operation intent before calling SPEKO, enforces one deploy operation per release at the database level, rechecks draft and dependencies, verifies the returned version against both current live state and refreshed provider version history, and records uncertain outcomes for reconciliation. Provider work is blocked when the start audit cannot be stored; a missing completion audit leaves the durable operation uncertain. Version-history verification is persisted in lifecycle audit details.
+- A release-bound deployment writes a durable operation intent before calling SPEKO, enforces one deploy operation per release at the database level, rechecks draft and dependencies, verifies the returned version against both current live state and refreshed provider version history, and records uncertain outcomes for reconciliation. Provider work is blocked when the start audit cannot be stored; a missing completion audit leaves the durable operation uncertain. Version-history verification is persisted in lifecycle audit details, and reconciliation requires both live and history agreement before confirming success.
 - Draft updates persist an active per-agent operation before provider writes. A database partial unique index coordinates API instances sharing the store; unknown outcomes remain locked until version-bound administrator reconciliation, and paginated draft-operation history is available to operators.
 - Existing Agent Flows show a release preview and named approver, block deployment until the exact manifest has a current approval, revalidate before deployment, and display operation and reconciliation status. Deployment and rollback provider mutations use `conversation.external()` when running inside grammY conversations.
 - Release-bound deployment lifecycle records now expose database event IDs and correlate the exact release ID, manifest digest, provider operation ID, and request ID without recording prompt or provider response bodies.
@@ -27,10 +27,10 @@ This document records the implementation and verification state of the SPEKO rel
 
 ## Verification state
 
-- API package: `npm test` — 581 passing in the latest full run.
+- API package: `npm test` — 583 passing in the latest full run.
 - Bot package: `npm test` — passed (call command and Agent Flows custom test runners).
 - Focused release preview and manifest route tests — 17 passing.
-- Focused release manifest, lifecycle audit, and agent management routes — 81 passing, including deployment/rollback audit-write failures, version-history verification, and uncertain outcomes when provider history omits the returned version.
+- Focused release manifest, lifecycle audit, and agent management routes — 83 passing, including deployment/rollback audit-write failures, version-history reconciliation, and transactional reconciliation audit persistence.
 - Focused Speko agent management tests — 54 passing, including database-wide update claims and uncertain-operation reconciliation.
 - Database persistence migration check — passed for the new draft-operation table and active-agent constraint.
 - `node -c api/app.js` — passed after the latest edits.
