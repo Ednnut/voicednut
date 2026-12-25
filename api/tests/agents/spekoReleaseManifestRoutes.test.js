@@ -57,6 +57,7 @@ describe("SPEKO release manifest routes", () => {
         draft_version_number: 4, live_version_number: 3,
         config: { systemPrompt: "hello", apiKey: "must-not-persist" } }; },
       async getAgent() { return { version_number: rollbackVerificationFails ? 5 : liveVersion,
+        config: { system_prompt: "live prompt", api_key: "provider-secret" },
         tools: [{ id: "tool_1", name: liveToolName, api_key: "private" }] }; },
       async listAgentVersions() { return [{ version_number: 2 }, { version_number: 3 }]; },
       async listAgentEvaluations() { return { evals: [{ id: "eval_1", block_deploy_on_fail: true }] }; },
@@ -94,6 +95,7 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(first.status, 201);
     assert.equal(first.body.manifest.dependencies.tools[0].id, "tool_1");
     assert.equal(JSON.stringify(first.body.manifest).includes("must-not-persist"), false);
+    assert.equal(JSON.stringify(first.body.preview).includes("provider-secret"), false);
     const repeated = await request(app).post(path).set("x-admin-token", token).send({});
     assert.equal(repeated.status, 200);
     assert.equal(repeated.body.release_id, first.body.release_id);
@@ -104,6 +106,36 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(detail.status, 200);
     assert.equal(detail.body.release.manifest_digest, first.body.digest);
     assert.equal(detail.body.release.events[0].event_type, "preview_created");
+  });
+
+  it("includes dependency drift from the last successful deployment in the release preview", async () => {
+    await new Promise((resolve, reject) => database.run(`INSERT INTO service_health_logs
+      (service_name, status, details) VALUES ('speko_agent_evaluation', 'passed', ?)`,
+    [JSON.stringify({ report_id: "dependency-preview-eval", agent_id: "agent_1", target: "draft",
+      version_number: 4, source: "operator_report" })], (error) => error ? reject(error) : resolve()));
+    const priorManifest = { schema_version: 1, provider: "speko", agent_id: "agent_1",
+      dependencies: { tools: [{ id: "tool_1", fingerprint: "previous-fingerprint" }], knowledge: [],
+        workflows: [], integrations: [], linked_call_scripts: [], phone_numbers: [] } };
+    await new Promise((resolve, reject) => database.serialize(() => {
+      database.run(`INSERT INTO speko_agent_release_manifests (id, agent_id, manifest_digest, manifest_json)
+        VALUES ('deployed-release-dependency-preview', 'agent_1', ?, ?)`,
+      [`sha256:${"a".repeat(64)}`, JSON.stringify(priorManifest)], (manifestError) => {
+        if (manifestError) return reject(manifestError);
+        database.run(`INSERT INTO speko_agent_release_operations
+          (id, release_id, agent_id, manifest_digest, operation_type, status, completed_at)
+          VALUES ('deployed-op-dependency-preview', 'deployed-release-dependency-preview', 'agent_1', ?, 'deploy', 'succeeded', CURRENT_TIMESTAMP)`,
+        [`sha256:${"a".repeat(64)}`], (operationError) => operationError ? reject(operationError) : resolve());
+      });
+    }));
+    __testables.setReleaseTestLiveToolName("current-tool");
+    const response = await request(app).post("/admin/speko/agents/agent_1/releases")
+      .set("x-admin-token", token).send({});
+    assert.equal(response.status, 201);
+    assert.equal(response.body.preview.risk, "high");
+    assert.deepEqual(response.body.preview.dependency_changes, [
+      { kind: "tools", id: "tool_1", change: "configuration_changed" },
+    ]);
+    __testables.setReleaseTestLiveToolName("tool");
   });
 
   it("requires a named, separate approver and atomically persists manifest-bound approval plus audit event", async () => {

@@ -12,7 +12,7 @@ function flatten(value, prefix = "", result = {}) {
 }
 
 function categoryFor(path) {
-  const key = path.toLowerCase();
+  const key = path.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (/name|description/.test(key)) return "identity";
   if (/systemprompt|instructions|intent/.test(key)) return "instructions";
   if (/firstmessage|greeting/.test(key)) return "greeting";
@@ -25,13 +25,13 @@ function categoryFor(path) {
 }
 
 function classifyRisk(path) {
-  const key = path.toLowerCase();
+  const key = path.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (/systemprompt|instructions|model|tool|knowledge|workflow|integration/.test(key)) return "high";
   if (/firstmessage|greeting|voice|language|turnhandling|runtime/.test(key)) return "medium";
   return "low";
 }
 
-function compareReleaseSnapshots({ current, live, previous, draftStale = false, evaluationEvidence = [] }) {
+function compareReleaseSnapshots({ current, live, previous, draftStale = false, evaluationEvidence = [], dependencyChanges = [] }) {
   const currentValues = flatten(current || {});
   const liveValues = flatten(live || {});
   const previousValues = flatten(previous || {});
@@ -46,11 +46,13 @@ function compareReleaseSnapshots({ current, live, previous, draftStale = false, 
   if (!Array.isArray(evaluationEvidence) || !evaluationEvidence.length) {
     issues.push({ severity: "blocking", code: "evaluation_evidence_missing", path: "evaluation_evidence" });
   }
+  if (!Array.isArray(dependencyChanges)) dependencyChanges = [];
   const changes = changed(currentValues, liveValues);
   const priorChanges = changed(currentValues, previousValues);
   const rank = { low: 1, medium: 2, high: 3, blocking: 4 };
-  const risk = issues.length ? "blocking" : changes.reduce((highest, entry) => rank[entry.risk] > rank[highest] ? entry.risk : highest, "low");
-  return { changes, previous_release_changes: priorChanges, issues, risk,
+  const configRisk = changes.reduce((highest, entry) => rank[entry.risk] > rank[highest] ? entry.risk : highest, "low");
+  const risk = issues.length ? "blocking" : dependencyChanges.length ? "high" : configRisk;
+  return { changes, previous_release_changes: priorChanges, dependency_changes: dependencyChanges, issues, risk,
     dependency_versioning: "unverified", dependency_drift_review_required: true };
 }
 

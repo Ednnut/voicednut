@@ -24406,15 +24406,26 @@ app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req,
     const previous = await new Promise((resolve, reject) => db.db.get(`SELECT manifest_json FROM speko_agent_release_manifests
       WHERE agent_id = ? AND id != ? ORDER BY created_at DESC, id DESC LIMIT 1`, [agentId, stored.id],
     (error, row) => error ? reject(error) : resolve(row ? JSON.parse(row.manifest_json) : null)));
+    const lastDeployed = await new Promise((resolve, reject) => db.db.get(`SELECT m.manifest_json
+      FROM speko_agent_release_operations o
+      JOIN speko_agent_release_manifests m ON m.id = o.release_id AND m.agent_id = o.agent_id
+      WHERE o.agent_id = ? AND o.operation_type = 'deploy' AND o.status = 'succeeded'
+      ORDER BY o.completed_at DESC, o.rowid DESC LIMIT 1`, [agentId],
+    (error, row) => error ? reject(error) : resolve(row ? JSON.parse(row.manifest_json) : null)));
+    const dependencyChanges = lastDeployed
+      ? compareDependencySnapshots(lastDeployed.dependencies || {}, release.manifest.dependencies || {}).changes
+      : [];
     const liveConfiguration = liveAgent?.config && typeof liveAgent.config === "object"
-      ? liveAgent.config
-      : Object.fromEntries(Object.entries(liveAgent || {}).filter(([key]) => !/(token|secret|password|credential|api.?key)/i.test(key)));
+      ? redactSecrets(liveAgent.config)
+      : redactSecrets(Object.fromEntries(Object.entries(liveAgent || {})
+        .filter(([key]) => !/(token|secret|password|credential|api.?key)/i.test(key))));
     const preview = compareReleaseSnapshots({
       current: release.manifest.draft_revision.configuration,
       live: liveConfiguration,
       previous: previous?.draft_revision?.configuration || {},
       draftStale: draft.stale === true,
       evaluationEvidence: release.manifest.evaluation_evidence,
+      dependencyChanges,
     });
     const approval = await new Promise((resolve, reject) => db.db.get(`SELECT id, status, manifest_digest,
       approver_id, approver_source, created_at FROM speko_agent_release_approvals

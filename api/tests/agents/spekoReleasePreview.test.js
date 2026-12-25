@@ -17,6 +17,20 @@ describe("SPEKO release preview", () => {
     assert.equal(preview.dependency_drift_review_required, true);
   });
 
+  it("normalizes provider snake_case fields before assigning categories and risk", () => {
+    const preview = compareReleaseSnapshots({
+      current: { system_prompt: "new", first_message: "hello", voice_id: "v2" },
+      live: { system_prompt: "old", first_message: "hi", voice_id: "v1" },
+      evaluationEvidence: [{ report_id: "r1" }],
+    });
+    assert.equal(preview.risk, "high");
+    assert.deepEqual(preview.changes.map((entry) => [entry.path, entry.category, entry.risk]), [
+      ["first_message", "greeting", "medium"],
+      ["system_prompt", "instructions", "high"],
+      ["voice_id", "voice", "medium"],
+    ]);
+  });
+
   it("blocks stale drafts and missing evaluation evidence", () => {
     const preview = compareReleaseSnapshots({ current: {}, live: {}, draftStale: true });
     assert.equal(preview.risk, "blocking");
@@ -32,5 +46,14 @@ describe("SPEKO release preview", () => {
       { kind: "tools", id: "new", change: "added" },
     ]);
     assert.equal(result.versioning_status, "unverified");
+  });
+
+  it("surfaces dependency changes and raises release risk to high", () => {
+    const dependencyChanges = compareDependencySnapshots({ tools: [{ id: "tool-old" }] },
+      { tools: [{ id: "tool-new" }] }).changes;
+    const preview = compareReleaseSnapshots({ current: {}, live: {},
+      evaluationEvidence: [{ report_id: "r1" }], dependencyChanges });
+    assert.equal(preview.risk, "high");
+    assert.deepEqual(preview.dependency_changes, dependencyChanges);
   });
 });

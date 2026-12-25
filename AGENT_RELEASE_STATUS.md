@@ -7,6 +7,7 @@ This document records the implementation and verification state of the SPEKO rel
 - SPEKO releases use immutable, digest-verified manifests with secret redaction, draft revision data, dependency fingerprints, and explicit operator-attested evaluation provenance.
 - Named administrators can attach SPEKO simulated evaluation runs by provider run ID. The API fetches each run through the configured authenticated adapter, verifies its run ID and exact version, preserves passed/failed/incomplete/inconclusive outcomes, and stores immutable evidence bound to the manifest digest. Approval checks all provider cases marked as blocking for passing evidence on the exact draft revision.
 - Admin release preview, paginated history, detail, revalidation, approval, operation history, and read-only reconciliation endpoints are available under `/admin/speko/agents/:agentId/releases`.
+- Release previews classify provider snake_case configuration paths correctly, redact live configuration secrets in diffs, and compare current dependency fingerprints with the last successfully deployed manifest so dependency drift is visible before approval.
 - Approvals are append-only, require a named administrator token, bind to the manifest digest, reject self-approval, and do not deploy.
 - A release-bound deployment writes a durable operation intent before calling SPEKO, enforces one deploy operation per release at the database level, rechecks draft and dependencies, verifies the returned live version, and records uncertain outcomes for reconciliation.
 - Existing Agent Flows show a release preview and named approver, block deployment until the exact manifest has a current approval, revalidate before deployment, and display operation and reconciliation status. Deployment and rollback provider mutations use `conversation.external()` when running inside grammY conversations.
@@ -24,9 +25,10 @@ This document records the implementation and verification state of the SPEKO rel
 
 ## Verification state
 
-- API package: `npm test` — 564 passing in the latest full run.
+- API package: `npm test` — 571 passing in the latest full run.
 - Bot package: `npm test` — passed (call command and Agent Flows custom test runners).
-- `node -c api/app.js` and `node -c bot/commands/agentFlows.js` — passed after the latest edits.
+- Focused release preview and manifest route tests — 17 passing.
+- `node -c api/app.js` — passed after the latest edits.
 - `git diff --check` — passed after the latest edits.
 - Tests use provider stubs. No live provider deployment, rollback, or call was performed.
 
