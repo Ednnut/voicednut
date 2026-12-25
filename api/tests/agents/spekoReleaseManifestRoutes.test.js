@@ -130,6 +130,19 @@ describe("SPEKO release manifest routes", () => {
       [id], (error) => error ? reject(error) : resolve()));
   }
 
+  async function addActiveDraftUpdateOperation(id = `active-draft-operation-${Date.now()}`) {
+    await new Promise((resolve, reject) => database.run(`INSERT INTO speko_agent_draft_update_operations
+      (id, agent_id, status) VALUES (?, 'agent_1', 'outcome_unknown')`,
+    [id], (error) => error ? reject(error) : resolve()));
+    return id;
+  }
+
+  async function finishDraftUpdateOperation(id) {
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_draft_update_operations SET status = 'failed' WHERE id = ?",
+      [id], (error) => error ? reject(error) : resolve()));
+  }
+
   it("persists an immutable digest-bound preview and serves tenant/admin-scoped history/detail", async () => {
     const path = "/admin/speko/agents/agent_1/releases";
     const unauthenticated = await request(app).post(path).send({});
@@ -163,6 +176,19 @@ describe("SPEKO release manifest routes", () => {
       });
     } finally {
       await finishReleaseOperation(operationId);
+    }
+  });
+
+  it("marks a release preview blocking while a draft update operation is unresolved", async () => {
+    const operationId = await addActiveDraftUpdateOperation();
+    try {
+      const preview = await createPreviewWithOperatorPass();
+      assert.equal(preview.status, 201);
+      assert.equal(preview.body.preview.risk, "blocking");
+      assert.deepEqual(preview.body.preview.issues.find((issue) => issue.code === "unresolved_release_operation")?.details,
+        { operation_id: operationId, operation_type: "draft_update", status: "outcome_unknown" });
+    } finally {
+      await finishDraftUpdateOperation(operationId);
     }
   });
 
@@ -274,6 +300,39 @@ describe("SPEKO release manifest routes", () => {
       assert.equal(detail.body.release.approval.status, "invalidated");
     } finally {
       await finishReleaseOperation(operationId);
+    }
+  });
+
+  it("blocks deployment while a draft update operation is unresolved", async () => {
+    const reportId = "release-deploy-draft-update-conflict";
+    const preview = await createPreviewWithOperatorPass(reportId);
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201);
+    const operationId = await addActiveDraftUpdateOperation();
+    try {
+      const deployCallsBefore = __testables.getReleaseTestDeployCalls();
+      const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+        .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+          release_gate: { release_id: preview.body.release_id, evaluation_report_id: reportId,
+            reviewed_draft_version_number: 4, draft_diff_reviewed: true, simulated_test_reviewed: true,
+            failure_paths_reviewed: true, rollback_ready: true } });
+      assert.equal(deployment.status, 409);
+      assert.equal(deployment.body.error, "speko_release_operation_unresolved");
+      assert.equal(deployment.body.operation.operation_type, "draft_update");
+      assert.equal(deployment.body.operation.id, operationId);
+      assert.equal(__testables.getReleaseTestDeployCalls(), deployCallsBefore);
+
+      const rollbackCallsBefore = __testables.getReleaseTestRollbackCalls();
+      const rollback = await request(app).post("/admin/speko/agents/agent_1/rollback")
+        .set("x-admin-token", token)
+        .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
+      assert.equal(rollback.status, 409);
+      assert.equal(rollback.body.error, "speko_release_operation_unresolved");
+      assert.equal(rollback.body.operation.id, operationId);
+      assert.equal(__testables.getReleaseTestRollbackCalls(), rollbackCallsBefore);
+    } finally {
+      await finishDraftUpdateOperation(operationId);
     }
   });
 

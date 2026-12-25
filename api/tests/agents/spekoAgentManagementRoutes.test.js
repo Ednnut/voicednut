@@ -1125,6 +1125,14 @@ describe("Speko agent management routes", () => {
       throw new TypeError("transport disconnected after request");
     };
     try {
+      await new Promise((resolve, reject) => database.run(`INSERT INTO speko_agent_release_operations
+        (id, agent_id, operation_type, status) VALUES ('release-active-for-draft-claim', 'agent_2', 'deploy', 'outcome_unknown')`,
+      (error) => error ? reject(error) : resolve()));
+      const blockedByRelease = await createDraftUpdateOperation(database, {
+        id: "draft-blocked-by-release", agentId: "agent_2", expectedDraftVersion: 4,
+      });
+      assert.deepEqual(blockedByRelease, { created: false, conflict: true });
+
       const uncertain = await request(app).put("/admin/speko/agents/agent_1/draft")
         .set("x-admin-token", adminToken).set("x-request-id", "draft-update-unknown-1")
         .send({ name: "First", expected_draft_version: 4 });
@@ -1936,7 +1944,10 @@ describe("Speko agent management routes", () => {
       id TEXT PRIMARY KEY, release_id TEXT, agent_id TEXT NOT NULL, manifest_digest TEXT,
       draft_version INTEGER NOT NULL, actor_id TEXT, operation_type TEXT NOT NULL, status TEXT NOT NULL,
       provider_version INTEGER, observed_live_version INTEGER, error_code TEXT,
-      requested_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME)`,
+      requested_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME);
+      CREATE TABLE speko_agent_draft_update_operations (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, status TEXT NOT NULL,
+        requested_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
     (error) => error ? reject(error) : resolve()));
     __testables.setDbForTests({ db: database, logServiceHealth: async () => {} });
 

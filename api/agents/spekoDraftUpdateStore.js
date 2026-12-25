@@ -11,12 +11,23 @@ function run(database, sql, values = []) {
 
 async function createDraftUpdateOperation(database, operation) {
   try {
+    await run(database, "BEGIN IMMEDIATE");
+    const activeReleaseOperation = await new Promise((resolve, reject) => database.get(`SELECT id
+      FROM speko_agent_release_operations WHERE agent_id = ?
+        AND status IN (${ACTIVE_STATUSES.map(() => "?").join(", ")}) LIMIT 1`,
+    [operation.agentId, ...ACTIVE_STATUSES], (error, row) => error ? reject(error) : resolve(row || null)));
+    if (activeReleaseOperation) {
+      await run(database, "ROLLBACK");
+      return { created: false, conflict: true };
+    }
     await run(database, `INSERT INTO speko_agent_draft_update_operations
       (id, agent_id, actor_id, expected_draft_version, status)
       VALUES (?, ?, ?, ?, 'requested')`, [operation.id, operation.agentId, operation.actorId || null,
       operation.expectedDraftVersion ?? null]);
+    await run(database, "COMMIT");
     return { created: true };
   } catch (error) {
+    await run(database, "ROLLBACK").catch(() => {});
     if (error?.code === "SQLITE_CONSTRAINT" || /UNIQUE constraint failed/i.test(String(error?.message || ""))) {
       return { created: false, conflict: true };
     }

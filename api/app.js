@@ -24367,11 +24367,18 @@ async function getSpekoReleaseLinkedCallScripts(agentId) {
 }
 
 async function getActiveSpekoReleaseOperation(agentId) {
-  return new Promise((resolve, reject) => db.db.get(`SELECT id, operation_type, status
-    FROM speko_agent_release_operations WHERE agent_id = ?
-      AND status IN ('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required')
-    ORDER BY requested_at DESC, rowid DESC LIMIT 1`, [agentId],
-  (error, row) => error ? reject(error) : resolve(row || null)));
+  const activeStatuses = "('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required')";
+  const read = (sql, values) => new Promise((resolve, reject) => db.db.get(sql, values,
+    (error, row) => error ? reject(error) : resolve(row || null)));
+  const [releaseOperation, draftOperation] = await Promise.all([
+    read(`SELECT id, operation_type, status FROM speko_agent_release_operations
+      WHERE agent_id = ? AND status IN ${activeStatuses}
+      ORDER BY rowid DESC LIMIT 1`, [agentId]),
+    read(`SELECT id, 'draft_update' AS operation_type, status
+      FROM speko_agent_draft_update_operations WHERE agent_id = ? AND status IN ${activeStatuses}
+      ORDER BY rowid DESC LIMIT 1`, [agentId]),
+  ]);
+  return releaseOperation || draftOperation;
 }
 
 app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req, res) => {
@@ -25936,6 +25943,15 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
   };
   const releaseId = String(releaseGate.release_id || "").trim();
   if (/^[A-Za-z0-9_-]{1,128}$/.test(releaseId)) auditContext.releaseId = releaseId;
+  if (typeof db?.db?.get === "function") {
+    try {
+      const activeOperation = await getActiveSpekoReleaseOperation(agentId);
+      if (activeOperation) return res.status(409).json({ success: false,
+        error: "speko_release_operation_unresolved", operation: activeOperation });
+    } catch (_error) {
+      return res.status(503).json({ success: false, error: "speko_release_operation_read_failed" });
+    }
+  }
   let durableOperationId = null;
   let reviewedReleaseManifest = null;
   if (releaseId) {
@@ -26008,11 +26024,25 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
       }
       durableOperationId = crypto.randomUUID();
       auditContext.operationId = durableOperationId;
-      await new Promise((resolve, reject) => db.db.run(`INSERT INTO speko_agent_release_operations
-        (id, release_id, agent_id, manifest_digest, draft_version, actor_id, operation_type, status)
-        VALUES (?, ?, ?, ?, ?, ?, 'deploy', 'requested')`, [durableOperationId, releaseId, agentId,
-        release.manifest_digest, confirmedVersion, req.adminIdentity?.actorId || null],
-      (error) => error ? reject(error) : resolve()));
+      const runSql = (sql, values = []) => new Promise((resolve, reject) => db.db.run(sql, values,
+        (error) => error ? reject(error) : resolve()));
+      await runSql("BEGIN IMMEDIATE");
+      try {
+        const activeOperation = await getActiveSpekoReleaseOperation(agentId);
+        if (activeOperation) {
+          await runSql("ROLLBACK");
+          return res.status(409).json({ success: false,
+            error: "speko_release_operation_unresolved", operation: activeOperation });
+        }
+        await runSql(`INSERT INTO speko_agent_release_operations
+          (id, release_id, agent_id, manifest_digest, draft_version, actor_id, operation_type, status)
+          VALUES (?, ?, ?, ?, ?, ?, 'deploy', 'requested')`, [durableOperationId, releaseId, agentId,
+          release.manifest_digest, confirmedVersion, req.adminIdentity?.actorId || null]);
+        await runSql("COMMIT");
+      } catch (error) {
+        await runSql("ROLLBACK").catch(() => {});
+        throw error;
+      }
     } catch (error) {
       if (String(error?.message || "").includes("UNIQUE constraint failed")) {
         return res.status(409).json({ success: false, error: "speko_release_deployment_already_requested" });
@@ -26212,11 +26242,25 @@ app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req,
       }
       return res.status(409).json({ success: false, error: "speko_rollback_operation_already_failed", operation_id: operationId });
     }
-    await new Promise((resolve, reject) => db.db.run(`INSERT INTO speko_agent_release_operations
-      (id, release_id, agent_id, manifest_digest, draft_version, actor_id, operation_type, status)
-      VALUES (?, NULL, ?, NULL, ?, ?, 'rollback', 'requested')`,
-    [operationId, agentId, targetVersion, req.adminIdentity?.actorId || null],
-    (error) => error ? reject(error) : resolve()));
+    const runSql = (sql, values = []) => new Promise((resolve, reject) => db.db.run(sql, values,
+      (error) => error ? reject(error) : resolve()));
+    await runSql("BEGIN IMMEDIATE");
+    try {
+      const activeOperation = await getActiveSpekoReleaseOperation(agentId);
+      if (activeOperation) {
+        await runSql("ROLLBACK");
+        return res.status(409).json({ success: false,
+          error: "speko_release_operation_unresolved", operation: activeOperation });
+      }
+      await runSql(`INSERT INTO speko_agent_release_operations
+        (id, release_id, agent_id, manifest_digest, draft_version, actor_id, operation_type, status)
+        VALUES (?, NULL, ?, NULL, ?, ?, 'rollback', 'requested')`,
+      [operationId, agentId, targetVersion, req.adminIdentity?.actorId || null]);
+      await runSql("COMMIT");
+    } catch (error) {
+      await runSql("ROLLBACK").catch(() => {});
+      throw error;
+    }
   } catch (error) {
     if (String(error?.message || "").includes("UNIQUE constraint failed")) {
       return res.status(409).json({ success: false, error: "speko_agent_operation_in_progress" });
