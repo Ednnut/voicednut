@@ -31,7 +31,7 @@ function classifyRisk(path) {
   return "low";
 }
 
-function compareReleaseSnapshots({ current, live, previous, draftStale = false, evaluationEvidence = [], dependencyChanges = [] }) {
+function compareReleaseSnapshots({ current, live, previous, draftStale = false, evaluationEvidence = [], dependencyChanges = [], activeOperation = null }) {
   const currentValues = flatten(current || {});
   const liveValues = flatten(live || {});
   const previousValues = flatten(previous || {});
@@ -45,6 +45,10 @@ function compareReleaseSnapshots({ current, live, previous, draftStale = false, 
   if (draftStale) issues.push({ severity: "blocking", code: "draft_stale", path: "draft" });
   if (!Array.isArray(evaluationEvidence) || !evaluationEvidence.length) {
     issues.push({ severity: "blocking", code: "evaluation_evidence_missing", path: "evaluation_evidence" });
+  }
+  if (activeOperation) {
+    issues.push({ severity: "blocking", code: "unresolved_release_operation", path: "operations",
+      details: { operation_id: activeOperation.id, operation_type: activeOperation.operation_type, status: activeOperation.status } });
   }
   if (!Array.isArray(dependencyChanges)) dependencyChanges = [];
   const changes = changed(currentValues, liveValues);

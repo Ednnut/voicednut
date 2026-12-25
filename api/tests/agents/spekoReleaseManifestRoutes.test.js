@@ -117,6 +117,19 @@ describe("SPEKO release manifest routes", () => {
       .set("x-admin-token", token).send({});
   }
 
+  async function addActiveReleaseOperation(id = `active-release-operation-${Date.now()}`) {
+    await new Promise((resolve, reject) => database.run(`INSERT INTO speko_agent_release_operations
+      (id, agent_id, operation_type, status) VALUES (?, 'agent_1', 'deploy', 'outcome_unknown')`,
+    [id], (error) => error ? reject(error) : resolve()));
+    return id;
+  }
+
+  async function finishReleaseOperation(id) {
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = ?",
+      [id], (error) => error ? reject(error) : resolve()));
+  }
+
   it("persists an immutable digest-bound preview and serves tenant/admin-scoped history/detail", async () => {
     const path = "/admin/speko/agents/agent_1/releases";
     const unauthenticated = await request(app).post(path).send({});
@@ -136,6 +149,21 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(detail.status, 200);
     assert.equal(detail.body.release.manifest_digest, first.body.digest);
     assert.equal(detail.body.release.events[0].event_type, "preview_created");
+  });
+
+  it("marks a release preview blocking while a provider operation has an unresolved outcome", async () => {
+    const operationId = await addActiveReleaseOperation();
+    try {
+      const preview = await createPreviewWithOperatorPass();
+      assert.equal(preview.status, 201);
+      assert.equal(preview.body.preview.risk, "blocking");
+      assert.deepEqual(preview.body.preview.issues.find((issue) => issue.code === "unresolved_release_operation"), {
+        severity: "blocking", code: "unresolved_release_operation", path: "operations",
+        details: { operation_id: operationId, operation_type: "deploy", status: "outcome_unknown" },
+      });
+    } finally {
+      await finishReleaseOperation(operationId);
+    }
   });
 
   it("includes dependency drift from the last successful deployment in the release preview", async () => {
@@ -216,6 +244,37 @@ describe("SPEKO release manifest routes", () => {
       .set("x-admin-token", token);
     assert.equal(detail.body.release.approval.status, "invalidated");
     __testables.setReleaseTestLinkedCallScripts([]);
+  });
+
+  it("blocks new approval and invalidates existing approval while a release operation is unresolved", async () => {
+    const preview = await createPreviewWithOperatorPass();
+    const approvalPath = `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`;
+    const approved = await request(app).post(approvalPath).set("x-admin-token", reviewerToken)
+      .send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approved.status, 201);
+
+    const operationId = await addActiveReleaseOperation();
+    try {
+      const blocked = await request(app).post(approvalPath).set("x-admin-token", reviewerToken)
+        .send({ decision: "approved", manifest_digest: preview.body.digest })
+        .set("x-request-id", "approval-during-unresolved-operation");
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.body.error, "speko_release_operation_unresolved");
+      assert.equal(blocked.body.operation.id, operationId);
+
+      const revalidated = await request(app).post(
+        `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/revalidate`,
+      ).set("x-admin-token", token).send({});
+      assert.equal(revalidated.status, 200);
+      assert.equal(revalidated.body.review_valid, false);
+      assert.equal(revalidated.body.active_operation.id, operationId);
+      assert.ok(revalidated.body.preview.issues.some((issue) => issue.code === "unresolved_release_operation"));
+      const detail = await request(app).get(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}`)
+        .set("x-admin-token", token);
+      assert.equal(detail.body.release.approval.status, "invalidated");
+    } finally {
+      await finishReleaseOperation(operationId);
+    }
   });
 
   it("requires a named, separate approver and atomically persists manifest-bound approval plus audit event", async () => {

@@ -24366,6 +24366,14 @@ async function getSpekoReleaseLinkedCallScripts(agentId) {
     .sort((left, right) => left.id.localeCompare(right.id));
 }
 
+async function getActiveSpekoReleaseOperation(agentId) {
+  return new Promise((resolve, reject) => db.db.get(`SELECT id, operation_type, status
+    FROM speko_agent_release_operations WHERE agent_id = ?
+      AND status IN ('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required')
+    ORDER BY requested_at DESC, rowid DESC LIMIT 1`, [agentId],
+  (error, row) => error ? reject(error) : resolve(row || null)));
+}
+
 app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) ||
@@ -24374,10 +24382,11 @@ app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req,
   }
   if (!db?.db) return res.status(503).json({ success: false, error: "speko_release_store_unavailable" });
   try {
-    const [draft, liveAgent, linkedCallScripts] = await Promise.all([
+    const [draft, liveAgent, linkedCallScripts, activeOperation] = await Promise.all([
       getSpekoVoiceAdapter().getAgentDraft(agentId),
       getSpekoVoiceAdapter().getAgent(agentId),
       getSpekoReleaseLinkedCallScripts(agentId),
+      getActiveSpekoReleaseOperation(agentId),
     ]);
     const dependencyItems = (value, keyName) => Array.isArray(value)
       ? value.map((item) => {
@@ -24477,6 +24486,7 @@ app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req,
       draftStale: draft.stale === true,
       evaluationEvidence: release.manifest.evaluation_evidence,
       dependencyChanges,
+      activeOperation,
     });
     const approval = await new Promise((resolve, reject) => db.db.get(`SELECT id, status, manifest_digest,
       approver_id, approver_source, created_at FROM speko_agent_release_approvals
@@ -24689,6 +24699,11 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
       if (!priorApproval) return res.status(503).json({ success: false, error: "speko_release_approval_replay_unavailable" });
       return res.status(200).json(replayResponse(priorApproval));
     }
+    if (decision === "approved") {
+      const activeOperation = await getActiveSpekoReleaseOperation(release.agent_id);
+      if (activeOperation) return res.status(409).json({ success: false,
+        error: "speko_release_operation_unresolved", operation: activeOperation });
+    }
     let evaluationReferences = Array.isArray(manifest.evaluation_evidence) ? manifest.evaluation_evidence : [];
     if (decision === "approved") {
       const adapter = getSpekoVoiceAdapter();
@@ -24741,6 +24756,14 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
         }
         await runSql("COMMIT", []);
         return res.status(200).json(replayResponse(racedApproval));
+      }
+      if (decision === "approved") {
+        const activeOperation = await getActiveSpekoReleaseOperation(release.agent_id);
+        if (activeOperation) {
+          await runSql("ROLLBACK", []);
+          return res.status(409).json({ success: false,
+            error: "speko_release_operation_unresolved", operation: activeOperation });
+        }
       }
       await runSql(`INSERT INTO speko_agent_release_approvals
         (id, release_id, agent_id, manifest_digest, draft_version, dependency_fingerprint,
@@ -24820,8 +24843,9 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireA
       return res.status(409).json({ success: false, error: "speko_release_integrity_failed", review_valid: false });
     }
     const adapter = getSpekoVoiceAdapter();
-    const [draft, liveAgent, linkedCallScripts] = await Promise.all([
+    const [draft, liveAgent, linkedCallScripts, activeOperation] = await Promise.all([
       adapter.getAgentDraft(agentId), adapter.getAgent(agentId), getSpekoReleaseLinkedCallScripts(agentId),
+      getActiveSpekoReleaseOperation(agentId),
     ]);
     const items = (value, keyName) => Array.isArray(value)
       ? value.map((item) => {
@@ -24845,7 +24869,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireA
     const currentConfiguration = draft?.config && typeof draft.config === "object" ? draft.config : {};
     const configPreview = compareReleaseSnapshots({ current: currentConfiguration,
       live: liveAgent?.config || {}, previous: reviewedManifest.draft_revision.configuration,
-      draftStale: !versionMatches, evaluationEvidence: reviewedManifest.evaluation_evidence });
+      draftStale: !versionMatches, evaluationEvidence: reviewedManifest.evaluation_evidence, activeOperation });
     const reviewValid = versionMatches && !dependencyDrift.drift && configPreview.risk !== "blocking";
     if (!reviewValid) {
       const previousApproval = await new Promise((resolve, reject) => db.db.get(`SELECT id, status, manifest_digest,
@@ -24889,7 +24913,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireA
     return res.set("Cache-Control", "no-store").json({ success: true, release_id: release.id,
       manifest_digest: release.manifest_digest, review_valid: reviewValid,
       draft_version_matches: versionMatches, dependency_drift: dependencyDrift,
-      preview: configPreview, blocking: !reviewValid });
+      active_operation: activeOperation, preview: configPreview, blocking: !reviewValid });
   } catch (error) {
     console.error("SPEKO release revalidation failed:", { code: error?.code || "speko_release_revalidation_failed" });
     return res.status(502).json({ success: false, error: error?.code || "speko_release_revalidation_failed" });
