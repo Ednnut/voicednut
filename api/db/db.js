@@ -1046,6 +1046,23 @@ class EnhancedDatabase {
                 completed_at DATETIME,
                 FOREIGN KEY(release_id) REFERENCES speko_agent_release_manifests(id) ON DELETE RESTRICT
             )`,
+            `CREATE TABLE IF NOT EXISTS speko_agent_draft_update_operations (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                actor_id TEXT,
+                expected_draft_version INTEGER,
+                resulting_draft_version INTEGER,
+                status TEXT NOT NULL CHECK(status IN ('requested', 'validating', 'in_progress', 'succeeded', 'failed', 'outcome_unknown', 'reconciliation_required')),
+                error_code TEXT,
+                requested_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at DATETIME
+            )`,
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_speko_one_active_draft_update
+                ON speko_agent_draft_update_operations(agent_id)
+                WHERE status IN ('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required')`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_draft_update_history
+                ON speko_agent_draft_update_operations(agent_id, requested_at DESC)`,
             `CREATE TABLE IF NOT EXISTS speko_agent_release_evaluations (
                 id TEXT PRIMARY KEY,
                 release_id TEXT NOT NULL,

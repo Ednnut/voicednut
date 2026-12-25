@@ -36,6 +36,7 @@ const { buildCallJobDlqDiagnostic } = require("./observability/callJobDiagnostic
 const { buildSpekoReleaseReadiness } = require("./observability/spekoReleaseReadiness");
 const { createSpekoReleaseManifest, verifyReleaseManifest, redactSecrets, canonicalize } = require("./agents/releaseManifest");
 const { compareReleaseSnapshots, compareDependencySnapshots } = require("./agents/spekoReleasePreview");
+const { createDraftUpdateOperation, updateDraftUpdateOperation } = require("./agents/spekoDraftUpdateStore");
 const {
   buildSpekoInboundAssignmentEvidence,
   buildSpekoInboundReadiness,
@@ -24822,17 +24823,43 @@ app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res
     });
   }
   spekoAgentDraftUpdateLocks.add(agentId);
+  const draftUpdateDatabase = typeof db?.db?.run === "function" ? db.db : null;
+  const draftUpdateOperationId = draftUpdateDatabase ? String(req.requestId || crypto.randomUUID()) : null;
   let draftLockReleased = false;
   const releaseDraftLock = () => {
     if (draftLockReleased) return;
     draftLockReleased = true;
     spekoAgentDraftUpdateLocks.delete(agentId);
   };
+  const updatePersistedDraftOperation = (status, details = {}) => draftUpdateDatabase
+    ? updateDraftUpdateOperation(draftUpdateDatabase, draftUpdateOperationId, agentId, status, details)
+    : Promise.resolve(true);
+  if (draftUpdateDatabase) {
+    try {
+      const claim = await createDraftUpdateOperation(draftUpdateDatabase, {
+        id: draftUpdateOperationId,
+        agentId,
+        actorId: req.adminIdentity?.actorId || null,
+        expectedDraftVersion: hasExpectedDraftVersion ? expectedDraftVersion : null,
+      });
+      if (claim.conflict) {
+        releaseDraftLock();
+        return res.status(409).json({ success: false, error: "speko_agent_draft_update_in_progress" });
+      }
+    } catch (error) {
+      releaseDraftLock();
+      console.error("Failed to persist Speko draft update intent:", {
+        code: error?.code || "speko_agent_draft_operation_store_failed",
+      });
+      return res.status(503).json({ success: false, error: "speko_agent_draft_operation_store_failed" });
+    }
+  }
   if (hasExpectedDraftVersion) {
     let currentDraft;
     try {
       currentDraft = await getSpekoVoiceAdapter().getAgentDraft(agentId);
     } catch (error) {
+      await updatePersistedDraftOperation("failed", { errorCode: error?.code || "speko_agent_draft_check_failed" }).catch(() => {});
       releaseDraftLock();
       console.error("Failed to verify Speko draft before update:", {
         code: error?.code || "speko_agent_draft_check_failed",
@@ -24850,6 +24877,7 @@ app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res
         && (!Number.isSafeInteger(Number(currentDraft.draft_version_number))
           || Number(currentDraft.draft_version_number) < 1))
     ) {
+      await updatePersistedDraftOperation("failed", { errorCode: "speko_agent_draft_check_invalid_response" }).catch(() => {});
       releaseDraftLock();
       return res.status(502).json({
         success: false,
@@ -24862,6 +24890,7 @@ app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res
       ? Number(currentDraft.draft_version_number)
       : null;
     if (currentDraft?.stale === true || currentDraftVersion !== expectedDraftVersion) {
+      await updatePersistedDraftOperation("failed", { errorCode: "speko_agent_draft_version_conflict" }).catch(() => {});
       releaseDraftLock();
       return res.status(409).json({
         success: false,
@@ -24878,16 +24907,23 @@ app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res
     reasonCode: auditReason,
   };
   if (!await recordSpekoAgentLifecycleEvent(req, "started", auditContext)) {
+    await updatePersistedDraftOperation("failed", { errorCode: "speko_agent_draft_audit_unavailable" }).catch(() => {});
     releaseDraftLock();
     return res.status(503).json({ success: false, error: "speko_agent_draft_audit_unavailable" });
   }
 
   try {
+    if (!await updatePersistedDraftOperation("in_progress")) {
+      return res.status(409).json({ success: false, error: "speko_agent_draft_operation_state_conflict" });
+    }
     const draft = await getSpekoVoiceAdapter().updateAgentDraft(
       agentId,
       draftChanges,
     );
     const draftVersion = Number(draft?.draft_version_number);
+    await updatePersistedDraftOperation("succeeded", {
+      resultingDraftVersion: Number.isSafeInteger(draftVersion) && draftVersion > 0 ? draftVersion : null,
+    });
     const auditRecorded = await recordSpekoAgentLifecycleEvent(req, "succeeded", {
       ...auditContext,
       ...(Number.isSafeInteger(draftVersion) && draftVersion > 0
@@ -24908,6 +24944,9 @@ app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res
       || Number(error?.status) >= 500
       || error?.name === "AbortError"
       || error?.name === "TypeError";
+    await updatePersistedDraftOperation(uncertain ? "outcome_unknown" : "failed", {
+      errorCode: error?.code || "speko_agent_draft_failed",
+    }).catch(() => {});
     await recordSpekoAgentLifecycleEvent(req, uncertain ? "uncertain" : "failed", {
       ...auditContext,
       errorCode: error?.code || "speko_agent_draft_failed",
@@ -24922,6 +24961,31 @@ app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res
     });
   } finally {
     releaseDraftLock();
+  }
+});
+
+app.get("/admin/speko/agents/:agentId/draft-operations", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params?.agentId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
+  }
+  if (typeof db?.db?.all !== "function") {
+    return res.status(503).json({ success: false, error: "speko_agent_draft_operation_store_unavailable" });
+  }
+  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query?.limit, 10) || 50));
+  const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query?.offset, 10) || 0));
+  try {
+    const operations = await new Promise((resolve, reject) => db.db.all(`SELECT id, agent_id, actor_id,
+      expected_draft_version, resulting_draft_version, status, error_code, requested_at, updated_at, completed_at
+      FROM speko_agent_draft_update_operations WHERE agent_id = ?
+      ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?`, [agentId, limit, offset],
+    (error, rows) => error ? reject(error) : resolve(rows || [])));
+    return res.set("Cache-Control", "no-store").json({ success: true, operations, pagination: { limit, offset } });
+  } catch (error) {
+    console.error("Failed to read Speko draft update operations:", {
+      code: error?.code || "speko_agent_draft_operation_read_failed",
+    });
+    return res.status(500).json({ success: false, error: "speko_agent_draft_operation_read_failed" });
   }
 });
 
@@ -25333,6 +25397,38 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
     || (observedDraftVersion !== undefined && (!Number.isSafeInteger(observedDraftVersion) || observedDraftVersion < 1))) {
     return res.status(400).json({ success: false, error: "speko_invalid_reconciliation_version" });
   }
+  let draftUpdateOperation = null;
+  if (typeof db?.db?.get === "function") {
+    try {
+      draftUpdateOperation = await new Promise((resolve, reject) => db.db.get(`SELECT id, status, expected_draft_version
+        FROM speko_agent_draft_update_operations WHERE id = ? AND agent_id = ?`, [requestId, agentId],
+      (error, row) => error ? reject(error) : resolve(row || null)));
+    } catch (error) {
+      console.error("Failed to inspect draft update before reconciliation:", {
+        code: error?.code || "speko_agent_draft_operation_read_failed",
+      });
+      return res.status(503).json({ success: false, error: "speko_agent_draft_operation_read_failed" });
+    }
+  }
+  if (draftUpdateOperation) {
+    if (!["outcome_unknown", "reconciliation_required", "in_progress", "requested", "validating"].includes(draftUpdateOperation.status)) {
+      return res.status(409).json({ success: false, error: "speko_agent_draft_operation_not_reconcilable" });
+    }
+    if (outcome === "confirmed_succeeded" && observedDraftVersion === undefined) {
+      return res.status(400).json({ success: false, error: "speko_reconciliation_draft_version_required" });
+    }
+    if (outcome === "confirmed_not_applied") {
+      if (observedDraftVersion === undefined) {
+        return res.status(400).json({ success: false, error: "speko_reconciliation_draft_version_required" });
+      }
+      if (draftUpdateOperation.expected_draft_version === null) {
+        return res.status(409).json({ success: false, error: "speko_reconciliation_draft_version_unverifiable" });
+      }
+      if (observedDraftVersion !== Number(draftUpdateOperation.expected_draft_version)) {
+        return res.status(409).json({ success: false, error: "speko_reconciliation_draft_version_mismatch" });
+      }
+    }
+  }
   const saved = await recordSpekoAgentLifecycleEvent(req, "reconciled", {
     operation: "reconcile",
     agentId,
@@ -25344,6 +25440,18 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
   if (!saved) return res.status(503).json({ success: false, error: "speko_lifecycle_reconciliation_store_failed" });
   const operationStatus = outcome === "confirmed_succeeded" ? "succeeded"
     : outcome === "confirmed_not_applied" ? "failed" : "reconciliation_required";
+  if (draftUpdateOperation) {
+    const changed = await updateDraftUpdateOperation(db.db, requestId, agentId, operationStatus, {
+      resultingDraftVersion: observedDraftVersion ?? null,
+      errorCode: outcome === "confirmed_not_applied" ? "speko_agent_draft_update_not_applied" : null,
+    }).catch((error) => {
+      console.error("Failed to persist draft update reconciliation:", {
+        code: error?.code || "speko_agent_draft_reconciliation_failed",
+      });
+      return false;
+    });
+    if (!changed) return res.status(503).json({ success: false, error: "speko_agent_draft_reconciliation_failed" });
+  }
   if (typeof db?.db?.run === "function") {
     await new Promise((resolve, reject) => db.db.run(`UPDATE speko_agent_release_operations
       SET status = ?, observed_live_version = COALESCE(?, observed_live_version),
@@ -25354,7 +25462,9 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
     (error) => error ? reject(error) : resolve()));
   }
   res.set("Cache-Control", "no-store");
-  return res.status(201).json({ success: true, outcome });
+  return res.status(201).json({ success: true, outcome,
+    ...(draftUpdateOperation ? { draft_operation: { id: requestId, status: operationStatus,
+      observed_draft_version: observedDraftVersion ?? null } } : {}) });
 });
 
 app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res) => {

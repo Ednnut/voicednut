@@ -3,6 +3,7 @@ const sqlite3 = require("sqlite3").verbose();
 const request = require("supertest");
 const config = require("../../config");
 const { app, __testables } = require("../../app");
+const { createDraftUpdateOperation } = require("../../agents/spekoDraftUpdateStore");
 
 describe("Speko agent management routes", () => {
   const priorAdminToken = config.admin.apiToken;
@@ -1094,6 +1095,84 @@ describe("Speko agent management routes", () => {
     } finally {
       releaseUpdate();
       __testables.setDbForTests(null);
+    }
+  });
+
+  it("uses a database-wide draft update claim and retains uncertain updates until explicit reconciliation", async () => {
+    const database = new sqlite3.Database(":memory:");
+    await new Promise((resolve, reject) => database.exec(`
+      CREATE TABLE speko_agent_draft_update_operations (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, actor_id TEXT, expected_draft_version INTEGER,
+        resulting_draft_version INTEGER, status TEXT NOT NULL, error_code TEXT,
+        requested_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        completed_at DATETIME);
+      CREATE UNIQUE INDEX one_active_draft_update ON speko_agent_draft_update_operations(agent_id)
+        WHERE status IN ('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required');
+      CREATE TABLE speko_agent_release_operations (
+        id TEXT PRIMARY KEY, agent_id TEXT, operation_type TEXT, status TEXT,
+        observed_live_version INTEGER, completed_at DATETIME);
+    `, (error) => error ? reject(error) : resolve()));
+    __testables.setDbForTests({ db: database, logServiceHealth: async () => {} });
+    let providerWrites = 0;
+    adapter.getAgentDraft = async () => ({ has_draft: true, stale: false, draft_version_number: 4 });
+    adapter.updateAgentDraft = async () => {
+      providerWrites += 1;
+      throw new TypeError("transport disconnected after request");
+    };
+    try {
+      const uncertain = await request(app).put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken).set("x-request-id", "draft-update-unknown-1")
+        .send({ name: "First", expected_draft_version: 4 });
+      assert.equal(uncertain.status, 502);
+      assert.equal(uncertain.body.uncertain, true);
+      assert.equal(uncertain.body.request_id, "draft-update-unknown-1");
+      const stored = await new Promise((resolve, reject) => database.get(
+        "SELECT status FROM speko_agent_draft_update_operations WHERE id = ?",
+        ["draft-update-unknown-1"], (error, row) => error ? reject(error) : resolve(row)));
+      assert.equal(stored.status, "outcome_unknown");
+
+      const crossInstanceClaim = await createDraftUpdateOperation(database, {
+        id: "draft-update-other-instance", agentId: "agent_1", expectedDraftVersion: 4,
+      });
+      assert.deepEqual(crossInstanceClaim, { created: false, conflict: true });
+      const retry = await request(app).put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken).set("x-request-id", "draft-update-retry")
+        .send({ name: "Retry", expected_draft_version: 4 });
+      assert.equal(retry.status, 409);
+      assert.equal(providerWrites, 1);
+
+      const missingObservation = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+        .set("x-admin-token", adminToken)
+        .send({ related_request_id: "draft-update-unknown-1", outcome: "confirmed_not_applied" });
+      assert.equal(missingObservation.status, 400);
+      const mismatchedObservation = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+        .set("x-admin-token", adminToken)
+        .send({ related_request_id: "draft-update-unknown-1", outcome: "confirmed_not_applied",
+          observed_draft_version: 5 });
+      assert.equal(mismatchedObservation.status, 409);
+
+      const reconciled = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+        .set("x-admin-token", adminToken)
+        .send({ related_request_id: "draft-update-unknown-1", outcome: "confirmed_not_applied",
+          observed_draft_version: 4 });
+      assert.equal(reconciled.status, 201);
+      assert.equal(reconciled.body.draft_operation.status, "failed");
+      adapter.updateAgentDraft = async () => {
+        providerWrites += 1;
+        return { has_draft: true, draft_version_number: 5 };
+      };
+      const accepted = await request(app).put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", adminToken).set("x-request-id", "draft-update-after-reconcile")
+        .send({ name: "Retry", expected_draft_version: 4 });
+      assert.equal(accepted.status, 200);
+      assert.equal(providerWrites, 2);
+      const history = await request(app).get("/admin/speko/agents/agent_1/draft-operations?limit=10")
+        .set("x-admin-token", adminToken);
+      assert.equal(history.status, 200);
+      assert.deepEqual(history.body.operations.map((operation) => operation.status).sort(), ["failed", "succeeded"]);
+    } finally {
+      __testables.setDbForTests(null);
+      await new Promise((resolve) => database.close(resolve));
     }
   });
 

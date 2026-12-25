@@ -35,6 +35,11 @@ describe("SPEKO release manifest routes", () => {
         draft_version INTEGER, actor_id TEXT, operation_type TEXT, status TEXT,
         provider_version INTEGER, observed_live_version INTEGER, error_code TEXT,
         requested_at TEXT DEFAULT CURRENT_TIMESTAMP, completed_at TEXT);
+      CREATE TABLE speko_agent_draft_update_operations (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, actor_id TEXT, expected_draft_version INTEGER,
+        resulting_draft_version INTEGER, status TEXT NOT NULL, error_code TEXT,
+        requested_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        completed_at TEXT);
       CREATE TABLE speko_agent_release_evaluations (
         id TEXT PRIMARY KEY, release_id TEXT NOT NULL, agent_id TEXT NOT NULL, manifest_digest TEXT NOT NULL,
         evaluation_suite_id TEXT, evaluation_run_id TEXT NOT NULL, test_case_id TEXT NOT NULL,

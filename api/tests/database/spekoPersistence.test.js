@@ -51,6 +51,32 @@ describe("Speko persistent lifecycle ordering", () => {
     assert.equal(updated.speko_agent_version, 7);
   });
 
+  it("migrates durable draft update claims with a database-wide active-agent constraint", async () => {
+    const table = await new Promise((resolve, reject) => db.db.get(`SELECT name FROM sqlite_master
+      WHERE type = 'table' AND name = 'speko_agent_draft_update_operations'`,
+    (error, row) => error ? reject(error) : resolve(row || null)));
+    const index = await new Promise((resolve, reject) => db.db.get(`SELECT name FROM sqlite_master
+      WHERE type = 'index' AND name = 'idx_speko_one_active_draft_update'`,
+    (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.equal(table?.name, "speko_agent_draft_update_operations");
+    assert.equal(index?.name, "idx_speko_one_active_draft_update");
+
+    await new Promise((resolve, reject) => db.db.run(`INSERT INTO speko_agent_draft_update_operations
+      (id, agent_id, status) VALUES ('draft-op-active', 'agent-shared', 'in_progress')`,
+    (error) => error ? reject(error) : resolve()));
+    const duplicateError = await new Promise((resolve) => db.db.run(`INSERT INTO speko_agent_draft_update_operations
+      (id, agent_id, status) VALUES ('draft-op-overlap', 'agent-shared', 'requested')`,
+    (error) => resolve(error || null)));
+    assert.equal(duplicateError?.code, "SQLITE_CONSTRAINT");
+
+    await new Promise((resolve, reject) => db.db.run(`UPDATE speko_agent_draft_update_operations
+      SET status = 'succeeded' WHERE id = 'draft-op-active'`,
+    (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => db.db.run(`INSERT INTO speko_agent_draft_update_operations
+      (id, agent_id, status) VALUES ('draft-op-after-success', 'agent-shared', 'requested')`,
+    (error) => error ? reject(error) : resolve()));
+  });
+
   it("persists bounded test artifacts and append-only governance events with atomic lifecycle guards", async () => {
     const templateId = await db.createCallTemplate({
       name: "Governance test script",
