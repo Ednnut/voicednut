@@ -12,6 +12,7 @@ describe("SPEKO release manifest routes", () => {
   let database;
   let operatorEvidenceSequence = 0;
   let lifecycleAuditEntries = [];
+  let lifecycleAuditFailureStatus = null;
 
   before(async () => {
     config.admin.apiToken = token;
@@ -54,6 +55,9 @@ describe("SPEKO release manifest routes", () => {
         details TEXT NOT NULL, timestamp TEXT DEFAULT CURRENT_TIMESTAMP);
     `, (error) => error ? reject(error) : resolve()));
     __testables.setDbForTests({ db: database, logServiceHealth: async (service, status, details) => {
+      if (service === "speko_agent_lifecycle" && status === lifecycleAuditFailureStatus) {
+        throw new Error("lifecycle audit storage unavailable");
+      }
       if (service === "speko_agent_lifecycle") lifecycleAuditEntries.push({ status, details });
     } });
     let liveVersion = 3;
@@ -81,6 +85,7 @@ describe("SPEKO release manifest routes", () => {
     __testables.getReleaseTestDeployCalls = () => deployCalls;
     __testables.setReleaseTestRollbackVerificationFails = (fails) => { rollbackVerificationFails = fails; };
     __testables.setReleaseTestOmittedVersionHistoryEntry = (version) => { omittedVersionHistoryEntry = version; };
+    __testables.setReleaseTestLifecycleAuditFailureStatus = (status) => { lifecycleAuditFailureStatus = status; };
   });
 
   after(async () => {
@@ -244,6 +249,51 @@ describe("SPEKO release manifest routes", () => {
     __testables.setReleaseTestOmittedVersionHistoryEntry(null);
   });
 
+  it("blocks deployment before the provider write when its started audit event cannot be persisted", async () => {
+    __testables.setReleaseTestLiveVersion(3);
+    const preview = await createPreviewWithOperatorPass("release-deploy-start-audit-failure");
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201, JSON.stringify(approval.body));
+    const deployCallsBefore = __testables.getReleaseTestDeployCalls();
+    __testables.setReleaseTestLifecycleAuditFailureStatus("started");
+    const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+        release_gate: { release_id: preview.body.release_id } });
+    __testables.setReleaseTestLifecycleAuditFailureStatus(null);
+    assert.equal(deployment.status, 503);
+    assert.equal(deployment.body.error, "speko_agent_deploy_audit_unavailable");
+    assert.equal(__testables.getReleaseTestDeployCalls(), deployCallsBefore);
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status, error_code FROM speko_agent_release_operations WHERE id = ?",
+      [deployment.body.operation_id], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "failed", error_code: "speko_agent_deploy_audit_unavailable" });
+  });
+
+  it("marks deployment uncertain when the provider succeeds but completion audit persistence fails", async () => {
+    __testables.setReleaseTestLiveVersion(3);
+    const preview = await createPreviewWithOperatorPass("release-deploy-completion-audit-failure");
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201, JSON.stringify(approval.body));
+    __testables.setReleaseTestLifecycleAuditFailureStatus("succeeded");
+    const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+        release_gate: { release_id: preview.body.release_id } });
+    __testables.setReleaseTestLifecycleAuditFailureStatus(null);
+    assert.equal(deployment.status, 202);
+    assert.equal(deployment.body.uncertain, true);
+    assert.equal(deployment.body.error, "speko_agent_deploy_audit_write_failed");
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status, provider_version, observed_live_version, error_code FROM speko_agent_release_operations WHERE id = ?",
+      [deployment.body.operation_id], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "outcome_unknown", provider_version: 5, observed_live_version: 5,
+      error_code: "speko_agent_deploy_audit_write_failed" });
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = ?",
+      [deployment.body.operation_id], (error) => error ? reject(error) : resolve()));
+  });
+
   it("does not promote client-supplied provider run IDs to verified evaluation evidence", async () => {
     await new Promise((resolve, reject) => database.run(
       "DELETE FROM service_health_logs WHERE service_name = 'speko_agent_evaluation'",
@@ -333,6 +383,42 @@ describe("SPEKO release manifest routes", () => {
       "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = ?",
       ["rollback-missing-history"], (error) => error ? reject(error) : resolve()));
     __testables.setReleaseTestOmittedVersionHistoryEntry(null);
+  });
+
+  it("blocks rollback before the provider write when its started audit event cannot be persisted", async () => {
+    const rollbackCallsBefore = __testables.getReleaseTestRollbackCalls();
+    __testables.setReleaseTestLifecycleAuditFailureStatus("started");
+    const rollback = await request(app).post("/admin/speko/agents/agent_1/rollback")
+      .set("x-admin-token", token).set("x-request-id", "rollback-start-audit-failure")
+      .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
+    __testables.setReleaseTestLifecycleAuditFailureStatus(null);
+    assert.equal(rollback.status, 503);
+    assert.equal(rollback.body.error, "speko_agent_rollback_audit_unavailable");
+    assert.equal(__testables.getReleaseTestRollbackCalls(), rollbackCallsBefore);
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status, error_code FROM speko_agent_release_operations WHERE id = ?",
+      ["rollback-start-audit-failure"], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "failed", error_code: "speko_agent_rollback_audit_unavailable" });
+  });
+
+  it("marks rollback uncertain when the provider succeeds but completion audit persistence fails", async () => {
+    __testables.setReleaseTestLiveVersion(3);
+    __testables.setReleaseTestLifecycleAuditFailureStatus("succeeded");
+    const rollback = await request(app).post("/admin/speko/agents/agent_1/rollback")
+      .set("x-admin-token", token).set("x-request-id", "rollback-completion-audit-failure")
+      .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
+    __testables.setReleaseTestLifecycleAuditFailureStatus(null);
+    assert.equal(rollback.status, 202);
+    assert.equal(rollback.body.uncertain, true);
+    assert.equal(rollback.body.error, "speko_agent_rollback_audit_write_failed");
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status, provider_version, observed_live_version, error_code FROM speko_agent_release_operations WHERE id = ?",
+      ["rollback-completion-audit-failure"], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "outcome_unknown", provider_version: 6, observed_live_version: 6,
+      error_code: "speko_agent_rollback_audit_write_failed" });
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = ?",
+      ["rollback-completion-audit-failure"], (error) => error ? reject(error) : resolve()));
   });
 
   it("marks an uncertain rollback reconciled using the existing operator reconciliation route", async () => {

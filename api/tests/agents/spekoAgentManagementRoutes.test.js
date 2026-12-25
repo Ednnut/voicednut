@@ -1656,6 +1656,7 @@ describe("Speko agent management routes", () => {
     assert.equal(noConfirmation.status, 400);
     assert.equal(deployments, 0);
 
+    __testables.setDbForTests({ logServiceHealth: async () => {} });
     adapter.getAgentDraft = async () => ({
       has_draft: true,
       stale: false,
@@ -1673,12 +1674,16 @@ describe("Speko agent management routes", () => {
       stale: false,
       draft_version_number: 4,
     });
-    const deployed = await request(app)
-      .post("/admin/speko/agents/agent_1/deploy")
-      .set("x-admin-token", adminToken)
-      .send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4 });
-    assert.equal(deployed.status, 200);
-    assert.equal(deployments, 1);
+    try {
+      const deployed = await request(app)
+        .post("/admin/speko/agents/agent_1/deploy")
+        .set("x-admin-token", adminToken)
+        .send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4 });
+      assert.equal(deployed.status, 200);
+      assert.equal(deployments, 1);
+    } finally {
+      __testables.setDbForTests(null);
+    }
   });
 
   it("reads a bounded, authenticated workflow graph without publishing changes", async () => {
@@ -1933,7 +1938,7 @@ describe("Speko agent management routes", () => {
       provider_version INTEGER, observed_live_version INTEGER, error_code TEXT,
       requested_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME)`,
     (error) => error ? reject(error) : resolve()));
-    __testables.setDbForTests({ db: database });
+    __testables.setDbForTests({ db: database, logServiceHealth: async () => {} });
 
     try {
       const accepted = await request(app)

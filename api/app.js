@@ -25840,7 +25840,12 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
       WHERE id = ?`, [status, providerVersion, observedLiveVersion, errorCode, status, durableOperationId],
     (error) => error ? reject(error) : resolve()));
   };
-  await recordSpekoAgentLifecycleEvent(req, "started", auditContext);
+  const startedAuditRecorded = await recordSpekoAgentLifecycleEvent(req, "started", auditContext);
+  if (!startedAuditRecorded) {
+    await updateDurableOperation("failed", null, null, "speko_agent_deploy_audit_unavailable").catch(() => {});
+    return res.status(503).json({ success: false, error: "speko_agent_deploy_audit_unavailable",
+      operation_id: durableOperationId });
+  }
   try {
     const adapter = getSpekoVoiceAdapter();
     const draft = await adapter.getAgentDraft(agentId);
@@ -25908,12 +25913,20 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
         operation_id: durableOperationId, deployment: result, observed_live_version: observedLiveVersion });
     }
     await updateDurableOperation("succeeded", expectedLiveVersion, observedLiveVersion);
-    await recordSpekoAgentLifecycleEvent(req, "succeeded", {
+    const completionAuditRecorded = await recordSpekoAgentLifecycleEvent(req, "succeeded", {
       ...auditContext,
       resultingVersion: expectedLiveVersion,
       observedLiveVersion,
       providerVersionHistoryVerified,
     });
+    if (!completionAuditRecorded) {
+      await updateDurableOperation("outcome_unknown", expectedLiveVersion, observedLiveVersion,
+        "speko_agent_deploy_audit_write_failed").catch(() => {});
+      return res.status(202).json({ success: false, uncertain: true,
+        error: "speko_agent_deploy_audit_write_failed", operation_id: durableOperationId,
+        deployment: result, observed_live_version: observedLiveVersion,
+        provider_version_history_verified: providerVersionHistoryVerified });
+    }
     console.info("Speko agent draft deployed:", {
       agentId,
       versionNumber: Number(result?.version_number) || null,
@@ -26031,7 +26044,12 @@ app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req,
     targetVersion,
   };
   await updateOperation("in_progress");
-  await recordSpekoAgentLifecycleEvent({ ...req, requestId: operationId }, "started", auditContext);
+  const startedAuditRecorded = await recordSpekoAgentLifecycleEvent({ ...req, requestId: operationId }, "started", auditContext);
+  if (!startedAuditRecorded) {
+    await updateOperation("failed", null, null, "speko_agent_rollback_audit_unavailable").catch(() => {});
+    return res.status(503).json({ success: false, error: "speko_agent_rollback_audit_unavailable",
+      operation_id: operationId, request_id: operationId });
+  }
   let rollbackWriteStarted = false;
   try {
     const adapter = getSpekoVoiceAdapter();
@@ -26087,12 +26105,20 @@ app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req,
         operation_id: operationId, request_id: operationId, rollback, observed_live_version: observedLiveVersion });
     }
     await updateOperation("succeeded", expectedLiveVersion, observedLiveVersion);
-    await recordSpekoAgentLifecycleEvent({ ...req, requestId: operationId }, "succeeded", {
+    const completionAuditRecorded = await recordSpekoAgentLifecycleEvent({ ...req, requestId: operationId }, "succeeded", {
       ...auditContext,
       resultingVersion: expectedLiveVersion,
       observedLiveVersion,
       providerVersionHistoryVerified,
     });
+    if (!completionAuditRecorded) {
+      await updateOperation("outcome_unknown", expectedLiveVersion, observedLiveVersion,
+        "speko_agent_rollback_audit_write_failed").catch(() => {});
+      return res.status(202).json({ success: false, uncertain: true,
+        error: "speko_agent_rollback_audit_write_failed", operation_id: operationId,
+        request_id: operationId, rollback, observed_live_version: observedLiveVersion,
+        provider_version_history_verified: providerVersionHistoryVerified });
+    }
     console.info("Speko agent version rolled back:", {
       agentId,
       targetVersionNumber: targetVersion,
