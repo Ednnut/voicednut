@@ -98,6 +98,7 @@ function createAgentFlowsMenu({
   fetchAgentOperations,
   hasNamedReleaseApprovalToken,
   recordReleaseApproval,
+  fetchReleaseApprovalHistory,
   fetchAgentCalls,
   fetchDraftSummary,
   previewAgentRelease,
@@ -139,6 +140,7 @@ function createAgentFlowsMenu({
     fetchAgentOperations,
     hasNamedReleaseApprovalToken,
     recordReleaseApproval,
+    fetchReleaseApprovalHistory,
     fetchAgentCalls,
     fetchDraftSummary,
     previewAgentRelease,
@@ -1634,6 +1636,44 @@ function createAgentFlowsMenu({
     }
   }
 
+  async function showReleaseApprovalHistory(conversation, ctx, ensureActive, agentId, releaseId) {
+    let offset = 0;
+    while (true) {
+      let page;
+      try {
+        page = await fetchReleaseApprovalHistory(agentId, releaseId, 5, offset);
+        ensureActive();
+      } catch (error) {
+        rethrowIfCancelled(error);
+        await ctx.reply(formatApiError(error, 'Could not load release approval history'));
+        return;
+      }
+      const approvals = Array.isArray(page?.approvals) ? page.approvals : [];
+      await ctx.reply([
+        `Approval history · ${escape(releaseId)}`,
+        ...(approvals.length ? approvals.flatMap((approval) => [
+          `${escape(approval.status || 'unknown')} · ${escape(approval.approver_id || 'unattributed')} · ${escape(approval.created_at || 'time unknown')}`,
+          `Draft v${escape(approval.draft_version ?? 'unknown')} · ${escape(approval.manifest_digest || 'digest unavailable')}`,
+          ...(approval.rejection_reason ? [`Reason: ${escape(approval.rejection_reason)}`] : []),
+        ]) : ['No approval decisions have been recorded for this release.']),
+        `Showing ${approvals.length ? offset + 1 : 0}-${offset + approvals.length} of ${escape(page?.pagination?.total ?? approvals.length)} decision(s).`,
+      ].join('\n'));
+      const action = await askOptionWithButtons(
+        conversation,
+        ctx,
+        'Approval history is read-only.',
+        [
+          ...(page?.pagination?.has_more ? [{ id: 'next', label: '➡️ Older decisions' }] : []),
+          { id: 'back', label: '⬅️ Back to release review' },
+        ],
+        { prefix: 'agent-flow-release-approval-history', columns: 1, ensureActive },
+      );
+      ensureActive();
+      if (action?.id !== 'next' || !page?.pagination?.has_more) return;
+      offset += approvals.length;
+    }
+  }
+
   async function showReleaseReview(conversation, ctx, ensureActive, agent) {
     const agentId = safeAgentId(agent);
     let releasePreview;
@@ -1696,6 +1736,7 @@ function createAgentFlowsMenu({
       'Review the exact release identity above. Approval and deployment are separate actions; approving here never deploys.',
       [
         { id: 'refresh', label: '🔄 Refresh release review' },
+        { id: 'history', label: '🕘 Approval history' },
         ...(approvalAllowed
           ? [{ id: 'approve', label: '✅ Approve this exact release' }]
           : []),
@@ -1709,6 +1750,10 @@ function createAgentFlowsMenu({
     ensureActive();
     if (!action?.id || action.id === 'back') return;
     if (action.id === 'refresh') return showReleaseReview(conversation, ctx, ensureActive, agent);
+    if (action.id === 'history') {
+      await showReleaseApprovalHistory(conversation, ctx, ensureActive, agentId, releasePreview.release_id);
+      return;
+    }
     if (action.id !== 'approve' && action.id !== 'reject') return;
     if (!tokenAvailable || typeof ctx.from?.id !== 'number' || !Number.isSafeInteger(ctx.from.id)) {
       await ctx.reply('A verified Telegram user ID and mapped named-admin token are required. No approval was recorded.');

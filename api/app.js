@@ -24531,6 +24531,37 @@ app.get("/admin/speko/agents/:agentId/releases/:releaseId", requireAdminToken, a
   }
 });
 
+app.get("/admin/speko/agents/:agentId/releases/:releaseId/approvals", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params.agentId || "").trim();
+  const releaseId = String(req.params.releaseId || "").trim();
+  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+  const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query.offset, 10) || 0));
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) || !/^[A-Za-z0-9_-]{1,128}$/.test(releaseId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_release_approval_history_request" });
+  }
+  try {
+    const release = await new Promise((resolve, reject) => db.db.get(
+      "SELECT id FROM speko_agent_release_manifests WHERE id = ? AND agent_id = ?",
+      [releaseId, agentId], (error, row) => error ? reject(error) : resolve(row || null)));
+    if (!release) return res.status(404).json({ success: false, error: "speko_release_not_found" });
+    const [approvals, total] = await Promise.all([
+      new Promise((resolve, reject) => db.db.all(`SELECT id, status, manifest_digest, draft_version,
+        dependency_fingerprint, approver_id, approver_source, rejection_reason, created_at
+        FROM speko_agent_release_approvals WHERE agent_id = ? AND release_id = ?
+        ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`, [agentId, releaseId, limit, offset],
+      (error, rows) => error ? reject(error) : resolve(rows || []))),
+      new Promise((resolve, reject) => db.db.get(`SELECT COUNT(*) AS total FROM speko_agent_release_approvals
+        WHERE agent_id = ? AND release_id = ?`, [agentId, releaseId],
+      (error, row) => error ? reject(error) : resolve(Number(row?.total || 0)))),
+    ]);
+    return res.set("Cache-Control", "no-store").json({ success: true, release_id: releaseId,
+      approvals, pagination: { limit, offset, total, has_more: offset + approvals.length < total } });
+  } catch (error) {
+    console.error("SPEKO release approval history failed:", { code: error?.code || "speko_release_approval_history_failed" });
+    return res.status(500).json({ success: false, error: "speko_release_approval_history_failed" });
+  }
+});
+
 app.post("/admin/speko/agents/:agentId/releases/:releaseId/operations/:operationId/reconcile", requireAdminToken, async (req, res) => {
   try {
     const operation = await new Promise((resolve, reject) => db.db.get(`SELECT * FROM speko_agent_release_operations

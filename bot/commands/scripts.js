@@ -1539,6 +1539,18 @@ async function recordSpekoReleaseApproval(agentId, releaseId, payload, telegramU
   });
 }
 
+async function fetchSpekoReleaseApprovalHistory(agentId, releaseId, limit = 20, offset = 0) {
+  const data = await scriptsApiRequest({
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/approvals`,
+    params: { limit, offset },
+  });
+  if (!Array.isArray(data?.approvals) || !data?.pagination || !Number.isSafeInteger(data.pagination.total)) {
+    throw new Error('Speko returned an invalid release approval history.');
+  }
+  return data;
+}
+
 async function fetchSpekoAgentCalls(agentId, cursor, since) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -4649,6 +4661,7 @@ const agentFlowsMenu = createAgentFlowsMenu({
   fetchAgentOperations: fetchSpekoAgentOperations,
   hasNamedReleaseApprovalToken: hasNamedSpekoReleaseApprovalToken,
   recordReleaseApproval: recordSpekoReleaseApproval,
+  fetchReleaseApprovalHistory: fetchSpekoReleaseApprovalHistory,
   fetchAgentCalls: fetchSpekoAgentCalls,
   fetchDraftSummary: fetchSpekoAgentDraftSummary,
   previewAgentRelease: previewSpekoAgentRelease,

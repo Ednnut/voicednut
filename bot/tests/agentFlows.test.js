@@ -10,6 +10,7 @@ const REQUIRED_FUNCTIONS = [
   'fetchAgentOperations',
   'hasNamedReleaseApprovalToken',
   'recordReleaseApproval',
+  'fetchReleaseApprovalHistory',
   'fetchAgentCalls',
   'fetchDraftSummary',
   'fetchVoiceCatalog',
@@ -72,6 +73,13 @@ function createHarness(overrides = {}) {
     calls.push({ type: 'release-approval', agentId, releaseId, payload, telegramUserId });
     if (overrides.releaseApprovalError) throw overrides.releaseApprovalError;
     return overrides.releaseApproval || { approval: { approver_id: 'reviewer' } };
+  };
+  dependencies.fetchReleaseApprovalHistory = async (agentId, releaseId, limit, offset) => {
+    calls.push({ type: 'release-approval-history', agentId, releaseId, limit, offset });
+    return overrides.releaseApprovalHistory || {
+      approvals: [],
+      pagination: { limit, offset, total: 0, has_more: false },
+    };
   };
   dependencies.fetchDraftSummary = async () => {
     calls.push('fetchDraftSummary');
@@ -467,6 +475,37 @@ async function runTest(name, test) {
     assert.equal(reviewMenu.optionIds.includes('approve'), false);
     assert.ok(harness.replies.some((reply) => reply.includes('tools lookup: configuration_changed')));
     assert.ok(harness.replies.some((reply) => reply.includes('evaluation_evidence_missing')));
+  });
+
+  await runTest('release review pages immutable approval history through the existing Agent Flows menu', async () => {
+    const harness = createHarness({
+      actions: [
+        { id: 'browse' }, { id: 'release-review' }, { id: 'history' }, { id: 'next' },
+        { id: 'back' }, { id: 'back' }, { id: 'back' },
+      ],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      releasePreview: {
+        release_id: 'release-history-7',
+        digest: `sha256:${'d'.repeat(64)}`,
+        manifest: { draft_revision: { version_number: 4, live_version_number: 3 }, evaluation_evidence: [] },
+        preview: { risk: 'blocking', changes: [], issues: [{ severity: 'blocking', code: 'evaluation_evidence_missing' }] },
+        approval: { status: 'invalidated' },
+      },
+      releaseApprovalHistory: {
+        approvals: [{ status: 'invalidated', approver_id: 'reviewer', manifest_digest: `sha256:${'d'.repeat(64)}`,
+          draft_version: 4, created_at: '2026-12-25 12:00:00' }],
+        pagination: { limit: 5, offset: 0, total: 6, has_more: true },
+      },
+    });
+    await harness.menu({}, harness.ctx);
+    const historyRequest = harness.calls.find((call) => call?.type === 'release-approval-history');
+    assert.deepEqual(historyRequest, {
+      type: 'release-approval-history', agentId: 'agent-1', releaseId: 'release-history-7', limit: 5, offset: 0,
+    });
+    assert.ok(harness.replies.some((reply) => reply.includes('Approval history')));
+    assert.ok(harness.calls.some((call) => call?.type === 'menu'
+      && call.prefix === 'agent-flow-release-approval-history' && call.optionIds.includes('next')));
   });
 
   await runTest('release review does not offer approval without a mapped named-admin token', async () => {

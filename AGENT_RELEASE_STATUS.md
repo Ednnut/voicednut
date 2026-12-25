@@ -6,7 +6,7 @@ This document records the implementation and verification state of the SPEKO rel
 
 - SPEKO releases use immutable, digest-verified manifests with secret redaction, draft revision data, dependency fingerprints, and explicit operator-attested evaluation provenance.
 - Version-bound evaluation reports are stored with explicit operator-attested provenance and included in the reviewed manifest. The installed SPEKO SDK/adapter has no evaluation-run retrieval method, and the provider documents CLI evaluation commands but no server-side run-verification contract. The run-ID evidence endpoint therefore returns an explicit unsupported/unverified response instead of promoting a client claim to provider-verified evidence.
-- Admin release preview, paginated history, detail, revalidation, approval, operation history, and read-only reconciliation endpoints are available under `/admin/speko/agents/:agentId/releases`.
+- Admin release preview, paginated release and approval history, detail, revalidation, approval, operation history, and read-only reconciliation endpoints are available under `/admin/speko/agents/:agentId/releases`; Agent Flows can page through immutable approval decisions.
 - Release previews classify provider snake_case configuration paths correctly, redact live configuration secrets in diffs, and compare current dependency fingerprints with the last successfully deployed manifest so dependency drift is visible before approval.
 - Linked call scripts are included in the release dependency fingerprint using only script ID, name, version, lifecycle state, and pinned SPEKO version; prompt/configuration content is not copied into the release manifest. Approval, revalidation, and deployment all re-read this inventory, and changes invalidate or block the reviewed release.
 - Approvals are append-only, require a named administrator token, bind to the manifest digest, reject self-approval, and do not deploy.
@@ -29,7 +29,8 @@ This document records the implementation and verification state of the SPEKO rel
 ## Verification state
 
 - API package: `npm test` — 586 passing in the latest full run.
-- Bot package: `npm test` — passed (call command and Agent Flows custom test runners).
+- Bot package: `npm test` — passed after adding paginated release approval history to Agent Flows (call command and Agent Flows custom test runners).
+- Focused SPEKO release-manifest routes — 25 passing, including authenticated pagination over multiple immutable approval decisions.
 - Focused release preview and manifest route tests — 17 passing.
 - Focused database persistence and release-manifest route tests — 42 passing, including linked call-script drift across preview, approval, revalidation, and deployment.
 - Focused release manifest, lifecycle audit, and agent management routes — 83 passing, including deployment/rollback audit-write failures, version-history reconciliation, and transactional reconciliation audit persistence.

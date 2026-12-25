@@ -236,6 +236,22 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(approved.body.approval.deployment_triggered, false);
     const detail = await request(app).get(`${path}/${preview.body.release_id}`).set("x-admin-token", token);
     assert.equal(detail.body.release.approval.status, "approved");
+
+    const anonymousHistory = await request(app).get(`${approvalPath}s`);
+    assert([401, 403].includes(anonymousHistory.status));
+    const rejected = await request(app).post(approvalPath).set("x-admin-token", reviewerToken).send({
+      decision: "rejected", manifest_digest: preview.body.digest, rejection_reason: "Review found a gap",
+    });
+    assert.equal(rejected.status, 201);
+    const latestHistory = await request(app).get(`${approvalPath}s?limit=1`).set("x-admin-token", token);
+    assert.equal(latestHistory.status, 200);
+    assert.equal(latestHistory.body.approvals.length, 1);
+    assert.equal(latestHistory.body.approvals[0].status, "rejected");
+    assert.equal(latestHistory.body.approvals[0].rejection_reason, "Review found a gap");
+    assert.deepEqual(latestHistory.body.pagination, { limit: 1, offset: 0, total: 2, has_more: true });
+    const earlierHistory = await request(app).get(`${approvalPath}s?limit=1&offset=1`).set("x-admin-token", token);
+    assert.equal(earlierHistory.body.approvals[0].status, "approved");
+    assert.equal(earlierHistory.body.pagination.has_more, false);
   });
 
   it("deploys an approved release using exact operator-attested evidence and correlates lifecycle events", async () => {
