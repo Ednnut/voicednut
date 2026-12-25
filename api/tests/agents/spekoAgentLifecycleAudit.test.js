@@ -82,8 +82,7 @@ describe("Speko agent lifecycle audit", () => {
       async getAgentDraft() {
         return { has_draft: true, stale: false, draft_version_number: 4 };
       },
-      async listAgentVersions() { return [{ version_number: 2, status: "live" }]; },
-      async listAgentVersions() { return [{ version_number: 2 }]; },
+      async listAgentVersions() { return [{ version_number: 2 }, { version_number: 5 }]; },
       async deployAgentDraft() {
         return { version_number: 5 };
       },
@@ -137,6 +136,7 @@ describe("Speko agent lifecycle audit", () => {
     assert.equal(events[1].details.agent_id, "agent_1");
     assert.equal(events[1].details.reviewed_version, 4);
     assert.equal(events[1].details.resulting_version, 5);
+    assert.equal(events[1].details.provider_version_history_verified, true);
     assert.equal(events[1].details.actor_source, "shared_admin_token");
     assert.equal(events[1].details.actor_id, null);
     assert.equal(events[0].details.evaluation_report_id, "eval-4");

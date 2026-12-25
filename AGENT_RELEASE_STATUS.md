@@ -9,7 +9,7 @@ This document records the implementation and verification state of the SPEKO rel
 - Admin release preview, paginated history, detail, revalidation, approval, operation history, and read-only reconciliation endpoints are available under `/admin/speko/agents/:agentId/releases`.
 - Release previews classify provider snake_case configuration paths correctly, redact live configuration secrets in diffs, and compare current dependency fingerprints with the last successfully deployed manifest so dependency drift is visible before approval.
 - Approvals are append-only, require a named administrator token, bind to the manifest digest, reject self-approval, and do not deploy.
-- A release-bound deployment writes a durable operation intent before calling SPEKO, enforces one deploy operation per release at the database level, rechecks draft and dependencies, verifies the returned live version, and records uncertain outcomes for reconciliation.
+- A release-bound deployment writes a durable operation intent before calling SPEKO, enforces one deploy operation per release at the database level, rechecks draft and dependencies, verifies the returned version against both current live state and refreshed provider version history, and records uncertain outcomes for reconciliation. Version-history verification is persisted in lifecycle audit details.
 - Draft updates persist an active per-agent operation before provider writes. A database partial unique index coordinates API instances sharing the store; unknown outcomes remain locked until version-bound administrator reconciliation, and paginated draft-operation history is available to operators.
 - Existing Agent Flows show a release preview and named approver, block deployment until the exact manifest has a current approval, revalidate before deployment, and display operation and reconciliation status. Deployment and rollback provider mutations use `conversation.external()` when running inside grammY conversations.
 - Release-bound deployment lifecycle records now expose database event IDs and correlate the exact release ID, manifest digest, provider operation ID, and request ID without recording prompt or provider response bodies.
@@ -21,16 +21,16 @@ This document records the implementation and verification state of the SPEKO rel
 - SPEKO does not guarantee that tools, knowledge bases, webhooks, phone assignments, or every live setting are frozen in an agent version. The manifest labels dependency versioning unverified and detects observed fingerprint drift; it cannot provide provider-side immutability.
 - CLI-produced evaluation output remains operator-attested or unverified: the CLI supports machine-readable output, but no documented artifact schema or API verification method is available for trustworthy server-side ingestion. Automated rule-check vs AI-judged provenance and blocking policy are not yet represented by verified per-case API evidence.
 - The Telegram bot uses the shared administrator credential for its API calls. It displays approval state and blocks deployment until approval exists, but it has no authenticated named-token delegation, so approval must be performed through an authorized named-admin client. Telegram cannot safely impersonate an approver.
-- Rollback now writes a durable operation before provider work, validates that the target exists in SPEKO version history, deduplicates repeated request IDs, verifies the resulting live version, and exposes paginated operation history. The existing operator reconciliation path updates uncertain rollback operation state without retrying the provider write.
+- Rollback now writes a durable operation before provider work, validates that the target exists in SPEKO version history, deduplicates repeated request IDs, verifies the resulting version against both current live state and refreshed provider version history, and exposes paginated operation history. The existing operator reconciliation path updates uncertain rollback operation state without retrying the provider write.
 - Draft update claims serialize API processes sharing the configured database. SPEKO still does not expose a conditional write/version token, so the claim cannot prevent out-of-band provider edits or coordinate instances using separate databases. For legacy requests omitting an expected draft version, an uncertain update cannot be marked not-applied solely from version evidence and remains blocked for manual investigation.
 - Legacy deployment calls without a release ID remain available for backward compatibility and continue to use the existing version-specific release gate. New release-aware deployment requests require digest-bound approval.
 
 ## Verification state
 
-- API package: `npm test` — 574 passing in the latest full run.
+- API package: `npm test` — 577 passing in the latest full run.
 - Bot package: `npm test` — passed (call command and Agent Flows custom test runners).
 - Focused release preview and manifest route tests — 17 passing.
-- Focused release manifest routes — 13 passing, including approved deployment with exact operator-attested evidence and refusal to verify client-supplied run IDs.
+- Focused release manifest, lifecycle audit, and agent management routes — 77 passing, including approved deployment, deployment/rollback version-history verification, and uncertain outcomes when provider history omits the returned version.
 - Focused Speko agent management tests — 54 passing, including database-wide update claims and uncertain-operation reconciliation.
 - Database persistence migration check — passed for the new draft-operation table and active-agent constraint.
 - `node -c api/app.js` — passed after the latest edits.

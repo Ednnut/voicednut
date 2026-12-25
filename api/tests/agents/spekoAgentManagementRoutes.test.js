@@ -28,8 +28,10 @@ describe("Speko agent management routes", () => {
   });
 
   beforeEach(() => {
+    let liveVersion = 5;
     adapter = {
-      getAgent: async () => ({ version_number: 5 }),
+      getAgent: async () => ({ version_number: liveVersion }),
+      listAgentVersions: async () => [2, 5, 6].map((version_number) => ({ version_number })),
       getAgentDraft: async () => ({
         has_draft: true,
         stale: false,
@@ -37,7 +39,10 @@ describe("Speko agent management routes", () => {
         changed_fields: ["systemPrompt"],
       }),
       deployAgentDraft: async () => ({ published_draft: true, version_number: 5 }),
-      rollbackAgent: async (_agentId, targetVersion) => ({ version_number: 6, restored: targetVersion }),
+      rollbackAgent: async (_agentId, targetVersion) => {
+        liveVersion = 6;
+        return { version_number: 6, restored: targetVersion };
+      },
     };
     __testables.setSpekoVoiceAdapterForTests(adapter);
   });
@@ -1906,10 +1911,12 @@ describe("Speko agent management routes", () => {
 
   it("requires a version-specific confirmation before rollback", async () => {
     let rollbacks = 0;
-    adapter.getAgent = async () => ({ version_number: 6 });
-    adapter.listAgentVersions = async () => [{ version_number: 2 }];
+    let liveVersion = 5;
+    adapter.getAgent = async () => ({ version_number: liveVersion });
+    adapter.listAgentVersions = async () => [{ version_number: 2 }, { version_number: 6 }];
     adapter.rollbackAgent = async (_agentId, version) => {
       rollbacks += 1;
+      liveVersion = 6;
       return { version_number: 6, restored: version };
     };
     const rejected = await request(app)

@@ -61,6 +61,7 @@ describe("SPEKO release manifest routes", () => {
     let rollbackCalls = 0;
     let deployCalls = 0;
     let rollbackVerificationFails = false;
+    let omittedVersionHistoryEntry = null;
     __testables.setSpekoVoiceAdapterForTests({
       async getAgentDraft() { return { agent_id: "agent_1", has_draft: true, stale: false,
         draft_version_number: 4, live_version_number: 3,
@@ -68,7 +69,9 @@ describe("SPEKO release manifest routes", () => {
       async getAgent() { return { version_number: rollbackVerificationFails ? 5 : liveVersion,
         config: { system_prompt: "live prompt", api_key: "provider-secret" },
         tools: [{ id: "tool_1", name: liveToolName, api_key: "private" }] }; },
-      async listAgentVersions() { return [{ version_number: 2 }, { version_number: 3 }]; },
+      async listAgentVersions() { return [2, 3, 5, 6]
+        .filter((version) => version !== omittedVersionHistoryEntry)
+        .map((version) => ({ version_number: version })); },
       async deployAgentDraft() { deployCalls += 1; liveVersion = 5; return { version_number: 5 }; },
       async rollbackAgent(_agentId, targetVersion) { rollbackCalls += 1; liveVersion = 6; return { version_number: 6, restored: targetVersion }; },
     });
@@ -77,6 +80,7 @@ describe("SPEKO release manifest routes", () => {
     __testables.getReleaseTestRollbackCalls = () => rollbackCalls;
     __testables.getReleaseTestDeployCalls = () => deployCalls;
     __testables.setReleaseTestRollbackVerificationFails = (fails) => { rollbackVerificationFails = fails; };
+    __testables.setReleaseTestOmittedVersionHistoryEntry = (version) => { omittedVersionHistoryEntry = version; };
   });
 
   after(async () => {
@@ -196,6 +200,7 @@ describe("SPEKO release manifest routes", () => {
     assert.deepEqual(relatedEvents.map((event) => event.status), ["started", "succeeded"]);
     assert.ok(relatedEvents.every((event) => event.details.manifest_digest === preview.body.digest));
     assert.ok(relatedEvents.every((event) => event.details.operation_id === deployment.body.operation_id));
+    assert.equal(relatedEvents.at(-1).details.provider_version_history_verified, true);
   });
 
   it("blocks deployment when an approval draft-version binding does not match the release", async () => {
@@ -213,6 +218,30 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(deployment.status, 409);
     assert.equal(deployment.body.error, "speko_release_approval_binding_mismatch");
     assert.equal(__testables.getReleaseTestDeployCalls(), providerCallsBefore);
+  });
+
+  it("keeps deployment outcome unknown when the resulting live version is absent from refreshed history", async () => {
+    __testables.setReleaseTestLiveVersion(3);
+    __testables.setReleaseTestOmittedVersionHistoryEntry(5);
+    const preview = await createPreviewWithOperatorPass("release-deploy-missing-history-report");
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201, JSON.stringify(approval.body));
+    const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+        release_gate: { release_id: preview.body.release_id } });
+    assert.equal(deployment.status, 202);
+    assert.equal(deployment.body.uncertain, true);
+    assert.equal(deployment.body.observed_live_version, 5);
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status, provider_version, observed_live_version FROM speko_agent_release_operations WHERE id = ?",
+      [deployment.body.operation_id], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "outcome_unknown", provider_version: 5, observed_live_version: 5 });
+    assert.equal(lifecycleAuditEntries.at(-1).details.provider_version_history_verified, false);
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = ?",
+      [deployment.body.operation_id], (error) => error ? reject(error) : resolve()));
+    __testables.setReleaseTestOmittedVersionHistoryEntry(null);
   });
 
   it("does not promote client-supplied provider run IDs to verified evaluation evidence", async () => {
@@ -285,7 +314,29 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(operations.body.operations[0].status, "succeeded");
   });
 
+  it("keeps rollback outcome unknown when the resulting live version is absent from refreshed history", async () => {
+    __testables.setReleaseTestLiveVersion(3);
+    __testables.setReleaseTestOmittedVersionHistoryEntry(6);
+    const rollback = await request(app).post("/admin/speko/agents/agent_1/rollback")
+      .set("x-admin-token", token)
+      .set("x-request-id", "rollback-missing-history")
+      .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
+    assert.equal(rollback.status, 202);
+    assert.equal(rollback.body.uncertain, true);
+    assert.equal(rollback.body.observed_live_version, 6);
+    const operation = await new Promise((resolve, reject) => database.get(
+      "SELECT status, provider_version, observed_live_version FROM speko_agent_release_operations WHERE id = ?",
+      ["rollback-missing-history"], (error, row) => error ? reject(error) : resolve(row || null)));
+    assert.deepEqual(operation, { status: "outcome_unknown", provider_version: 6, observed_live_version: 6 });
+    assert.equal(lifecycleAuditEntries.at(-1).details.provider_version_history_verified, false);
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_operations SET status = 'failed' WHERE id = ?",
+      ["rollback-missing-history"], (error) => error ? reject(error) : resolve()));
+    __testables.setReleaseTestOmittedVersionHistoryEntry(null);
+  });
+
   it("marks an uncertain rollback reconciled using the existing operator reconciliation route", async () => {
+    const rollbackCallsBefore = __testables.getReleaseTestRollbackCalls();
     __testables.setReleaseTestRollbackVerificationFails(true);
     const response = await request(app).post("/admin/speko/agents/agent_1/rollback")
       .set("x-admin-token", token).set("x-request-id", "rollback-op-uncertain")
@@ -297,7 +348,7 @@ describe("SPEKO release manifest routes", () => {
       .set("x-admin-token", token).set("x-request-id", "rollback-op-retry")
       .send({ target_version_number: 3, confirm_live_rollback: "agent_1:3" });
     assert.equal(blockedRetry.status, 409);
-    assert.equal(__testables.getReleaseTestRollbackCalls(), 2);
+    assert.equal(__testables.getReleaseTestRollbackCalls(), rollbackCallsBefore + 1);
     __testables.setReleaseTestRollbackVerificationFails(false);
     const reconciled = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
       .set("x-admin-token", token)
@@ -349,7 +400,7 @@ describe("SPEKO release manifest routes", () => {
       async getAgent() { return { version_number: 6 }; },
       async getAgentDraft() { return { has_draft: true, stale: false, draft_version_number: 4,
         live_version_number: 3, config: { systemPrompt: "hello" } }; },
-      async listAgentVersions() { return [{ version_number: 2 }]; },
+      async listAgentVersions() { return [{ version_number: 2 }, { version_number: 6 }]; },
       async rollbackAgent(_agentId, targetVersion) {
         rollbackCalls += 1;
         markStarted();

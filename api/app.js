@@ -25041,6 +25041,9 @@ async function recordSpekoAgentLifecycleEvent(req, status, details = {}) {
     ...(Number.isInteger(details.resultingVersion)
       ? { resulting_version: details.resultingVersion }
       : {}),
+    ...(typeof details.providerVersionHistoryVerified === "boolean"
+      ? { provider_version_history_verified: details.providerVersionHistoryVerified }
+      : {}),
     ...(Number.isSafeInteger(details.draftVersion) && details.draftVersion > 0
       ? { draft_version: details.draftVersion }
       : {}),
@@ -25873,20 +25876,31 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
     await updateDurableOperation("in_progress", Number(result?.version_number) || null);
     const expectedLiveVersion = Number(result?.version_number);
     let observedLiveVersion = null;
+    let providerVersionHistoryVerified = false;
     try {
-      const liveAgent = await adapter.getAgent(agentId);
+      const [liveAgent, versionHistoryResult] = await Promise.all([
+        adapter.getAgent(agentId),
+        adapter.listAgentVersions(agentId),
+      ]);
       const candidate = liveAgent?.version_number ?? liveAgent?.live_version_number ?? liveAgent?.version?.number;
       observedLiveVersion = Number.isSafeInteger(Number(candidate)) ? Number(candidate) : null;
+      const versions = Array.isArray(versionHistoryResult)
+        ? versionHistoryResult
+        : Array.isArray(versionHistoryResult?.versions) ? versionHistoryResult.versions : null;
+      providerVersionHistoryVerified = Array.isArray(versions)
+        && versions.some((entry) => Number(entry?.version_number) === expectedLiveVersion);
     } catch (_verificationError) {
       observedLiveVersion = null;
     }
-    if (!Number.isSafeInteger(expectedLiveVersion) || expectedLiveVersion < 1 || observedLiveVersion !== expectedLiveVersion) {
+    if (!Number.isSafeInteger(expectedLiveVersion) || expectedLiveVersion < 1
+      || observedLiveVersion !== expectedLiveVersion || !providerVersionHistoryVerified) {
       await updateDurableOperation("outcome_unknown", Number.isSafeInteger(expectedLiveVersion) ? expectedLiveVersion : null,
         observedLiveVersion, "speko_agent_deployment_verification_unconfirmed");
       await recordSpekoAgentLifecycleEvent(req, "uncertain", {
         ...auditContext,
         resultingVersion: Number.isSafeInteger(expectedLiveVersion) ? expectedLiveVersion : null,
         observedLiveVersion,
+        providerVersionHistoryVerified,
         errorCode: "speko_agent_deployment_verification_unconfirmed",
       });
       return res.status(202).json({ success: false, uncertain: true,
@@ -25898,6 +25912,7 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
       ...auditContext,
       resultingVersion: expectedLiveVersion,
       observedLiveVersion,
+      providerVersionHistoryVerified,
     });
     console.info("Speko agent draft deployed:", {
       agentId,
@@ -26040,20 +26055,31 @@ app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req,
     const rollback = await adapter.rollbackAgent(agentId, targetVersion);
     const expectedLiveVersion = Number(rollback?.version_number);
     let observedLiveVersion = null;
+    let providerVersionHistoryVerified = false;
     try {
-      const liveAgent = await adapter.getAgent(agentId);
+      const [liveAgent, versionHistoryAfterRollback] = await Promise.all([
+        adapter.getAgent(agentId),
+        adapter.listAgentVersions(agentId),
+      ]);
       const candidate = liveAgent?.version_number ?? liveAgent?.live_version_number ?? liveAgent?.version?.number;
       observedLiveVersion = Number.isSafeInteger(Number(candidate)) ? Number(candidate) : null;
+      const versions = Array.isArray(versionHistoryAfterRollback)
+        ? versionHistoryAfterRollback
+        : Array.isArray(versionHistoryAfterRollback?.versions) ? versionHistoryAfterRollback.versions : null;
+      providerVersionHistoryVerified = Array.isArray(versions)
+        && versions.some((entry) => Number(entry?.version_number) === expectedLiveVersion);
     } catch (_verificationError) {
       observedLiveVersion = null;
     }
-    if (!Number.isSafeInteger(expectedLiveVersion) || expectedLiveVersion < 1 || observedLiveVersion !== expectedLiveVersion) {
+    if (!Number.isSafeInteger(expectedLiveVersion) || expectedLiveVersion < 1
+      || observedLiveVersion !== expectedLiveVersion || !providerVersionHistoryVerified) {
       await updateOperation("outcome_unknown", Number.isSafeInteger(expectedLiveVersion) ? expectedLiveVersion : null,
         observedLiveVersion, "speko_agent_rollback_verification_unconfirmed");
       await recordSpekoAgentLifecycleEvent({ ...req, requestId: operationId }, "uncertain", {
         ...auditContext,
         resultingVersion: Number.isSafeInteger(expectedLiveVersion) ? expectedLiveVersion : null,
         observedLiveVersion,
+        providerVersionHistoryVerified,
         errorCode: "speko_agent_rollback_verification_unconfirmed",
       });
       return res.status(202).json({ success: false, uncertain: true,
@@ -26065,6 +26091,7 @@ app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req,
       ...auditContext,
       resultingVersion: expectedLiveVersion,
       observedLiveVersion,
+      providerVersionHistoryVerified,
     });
     console.info("Speko agent version rolled back:", {
       agentId,
