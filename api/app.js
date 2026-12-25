@@ -25768,6 +25768,12 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
       if (approval?.status !== "approved" || approval.manifest_digest !== release.manifest_digest) {
         return res.status(409).json({ success: false, error: "speko_release_approval_required" });
       }
+      const expectedDependencyFingerprint = crypto.createHash("sha256")
+        .update(JSON.stringify(canonicalize(manifest.dependencies || {}))).digest("hex");
+      if (Number(approval.draft_version) !== confirmedVersion
+        || approval.dependency_fingerprint !== expectedDependencyFingerprint) {
+        return res.status(409).json({ success: false, error: "speko_release_approval_binding_mismatch" });
+      }
       let approvedEvidenceReferences = [];
       try {
         const parsed = JSON.parse(approval.evaluation_evidence_json || "[]");

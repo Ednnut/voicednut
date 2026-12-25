@@ -59,6 +59,7 @@ describe("SPEKO release manifest routes", () => {
     let liveVersion = 3;
     let liveToolName = "tool";
     let rollbackCalls = 0;
+    let deployCalls = 0;
     let rollbackVerificationFails = false;
     __testables.setSpekoVoiceAdapterForTests({
       async getAgentDraft() { return { agent_id: "agent_1", has_draft: true, stale: false,
@@ -68,12 +69,13 @@ describe("SPEKO release manifest routes", () => {
         config: { system_prompt: "live prompt", api_key: "provider-secret" },
         tools: [{ id: "tool_1", name: liveToolName, api_key: "private" }] }; },
       async listAgentVersions() { return [{ version_number: 2 }, { version_number: 3 }]; },
-      async deployAgentDraft() { liveVersion = 5; return { version_number: 5 }; },
+      async deployAgentDraft() { deployCalls += 1; liveVersion = 5; return { version_number: 5 }; },
       async rollbackAgent(_agentId, targetVersion) { rollbackCalls += 1; liveVersion = 6; return { version_number: 6, restored: targetVersion }; },
     });
     __testables.setReleaseTestLiveVersion = (version) => { liveVersion = version; };
     __testables.setReleaseTestLiveToolName = (name) => { liveToolName = name; };
     __testables.getReleaseTestRollbackCalls = () => rollbackCalls;
+    __testables.getReleaseTestDeployCalls = () => deployCalls;
     __testables.setReleaseTestRollbackVerificationFails = (fails) => { rollbackVerificationFails = fails; };
   });
 
@@ -194,6 +196,23 @@ describe("SPEKO release manifest routes", () => {
     assert.deepEqual(relatedEvents.map((event) => event.status), ["started", "succeeded"]);
     assert.ok(relatedEvents.every((event) => event.details.manifest_digest === preview.body.digest));
     assert.ok(relatedEvents.every((event) => event.details.operation_id === deployment.body.operation_id));
+  });
+
+  it("blocks deployment when an approval draft-version binding does not match the release", async () => {
+    const preview = await createPreviewWithOperatorPass("release-wrong-approval-binding-report");
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201, JSON.stringify(approval.body));
+    await new Promise((resolve, reject) => database.run(
+      "UPDATE speko_agent_release_approvals SET draft_version = 3 WHERE id = ?",
+      [approval.body.approval.id], (error) => error ? reject(error) : resolve()));
+    const providerCallsBefore = __testables.getReleaseTestDeployCalls();
+    const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+        release_gate: { release_id: preview.body.release_id } });
+    assert.equal(deployment.status, 409);
+    assert.equal(deployment.body.error, "speko_release_approval_binding_mismatch");
+    assert.equal(__testables.getReleaseTestDeployCalls(), providerCallsBefore);
   });
 
   it("does not promote client-supplied provider run IDs to verified evaluation evidence", async () => {
