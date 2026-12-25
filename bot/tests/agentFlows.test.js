@@ -421,7 +421,10 @@ async function runTest(name, test) {
         release_id: 'release-approval-42',
         digest: `sha256:${'a'.repeat(64)}`,
         dependency_versioning: 'unverified',
-        manifest: { draft_revision: { version_number: 4, live_version_number: 3 }, evaluation_evidence: [] },
+        manifest: {
+          draft_revision: { version_number: 4, live_version_number: 3 },
+          evaluation_evidence: [{ source: 'operator_reported', outcome: 'passed', version_number: 4, run_id: 'run-4' }],
+        },
         preview: { risk: 'medium', changes: [{ risk: 'medium', category: 'voice', path: 'voice' }] },
         approval: { status: 'pending' },
       },
@@ -435,6 +438,35 @@ async function runTest(name, test) {
     assert.equal(approval.telegramUserId, '123456789');
     assert.equal(harness.calls.some((call) => call?.type === 'deploy'), false);
     assert.ok(harness.replies.some((reply) => reply.includes('No deployment was started')));
+    assert.ok(harness.replies.some((reply) => reply.includes('operator-attested item(s)')));
+    assert.ok(harness.replies.some((reply) => reply.includes('Blocking requirements: none reported')));
+  });
+
+  await runTest('release review displays dependency drift and suppresses approval when requirements block', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'release-review' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      namedApprovalToken: true,
+      releasePreview: {
+        release_id: 'release-blocked-drift',
+        digest: `sha256:${'c'.repeat(64)}`,
+        dependency_versioning: 'unverified',
+        manifest: { draft_revision: { version_number: 4, live_version_number: 3 }, evaluation_evidence: [] },
+        preview: {
+          risk: 'blocking',
+          changes: [],
+          dependency_changes: [{ kind: 'tools', id: 'lookup', change: 'configuration_changed' }],
+          issues: [{ severity: 'blocking', code: 'evaluation_evidence_missing', path: 'evaluation_evidence' }],
+        },
+        approval: { status: 'pending' },
+      },
+    });
+    await harness.menu({}, harness.ctx);
+    const reviewMenu = harness.calls.find((call) => call?.type === 'menu' && call.prefix === 'agent-flow-release-review');
+    assert.equal(reviewMenu.optionIds.includes('approve'), false);
+    assert.ok(harness.replies.some((reply) => reply.includes('tools lookup: configuration_changed')));
+    assert.ok(harness.replies.some((reply) => reply.includes('evaluation_evidence_missing')));
   });
 
   await runTest('release review does not offer approval without a mapped named-admin token', async () => {

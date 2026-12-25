@@ -1657,9 +1657,17 @@ function createAgentFlowsMenu({
     const draftVersion = Number(releasePreview.manifest?.draft_revision?.version_number);
     const liveVersion = Number(releasePreview.manifest?.draft_revision?.live_version_number);
     const changes = Array.isArray(releasePreview.preview?.changes) ? releasePreview.preview.changes : [];
+    const dependencyChanges = Array.isArray(releasePreview.preview?.dependency_changes)
+      ? releasePreview.preview.dependency_changes : [];
+    const blockingIssues = Array.isArray(releasePreview.preview?.issues)
+      ? releasePreview.preview.issues.filter((issue) => issue?.severity === 'blocking') : [];
     const evidence = Array.isArray(releasePreview.manifest?.evaluation_evidence)
       ? releasePreview.manifest.evaluation_evidence : [];
+    const verifiedEvaluations = Array.isArray(releasePreview.verified_evaluations)
+      ? releasePreview.verified_evaluations : [];
     const tokenAvailable = hasNamedReleaseApprovalToken(ctx.from?.id);
+    const approvalAllowed = tokenAvailable && !approvalCurrent
+      && releasePreview.preview?.risk !== 'blocking' && blockingIssues.length === 0;
     await ctx.reply([
       `Release review · ${escape(agent.label || agentId)}`,
       `Release: ${escape(releasePreview.release_id)}`,
@@ -1667,8 +1675,17 @@ function createAgentFlowsMenu({
       `Draft v${Number.isSafeInteger(draftVersion) ? draftVersion : 'unknown'} · live v${Number.isSafeInteger(liveVersion) ? liveVersion : 'unknown'}`,
       `Risk: ${escape(releasePreview.preview?.risk || 'unknown')} · ${changes.length} visible change(s)`,
       ...changes.slice(0, 12).map((change) => `• ${escape(change.risk || 'unknown')} ${escape(change.category || 'configuration')}: ${escape(change.path || 'field')}`),
+      ...(changes.length > 12 ? [`…and ${changes.length - 12} more configuration change(s).`] : []),
+      `Dependency changes: ${dependencyChanges.length}${dependencyChanges.length ? '' : ' · none observed'}`,
+      ...dependencyChanges.slice(0, 10).map((change) => `• ${escape(change.kind || 'dependency')} ${escape(change.id || 'unknown')}: ${escape(change.change || 'changed')}`),
+      ...(dependencyChanges.length > 10 ? [`…and ${dependencyChanges.length - 10} more dependency change(s).`] : []),
       `Dependencies: ${escape(releasePreview.dependency_versioning || 'unverified')} versioning; current drift is checked again before deployment.`,
-      `Evaluation evidence: ${evidence.length} item(s); operator-attested evidence is not provider-verified.`,
+      `Evaluation evidence: ${evidence.length} operator-attested item(s); these are not provider-verified.`,
+      ...evidence.slice(0, 8).map((item) => `• ${escape(item.outcome || 'unknown')} · v${escape(item.version_number ?? 'unknown')} · ${escape(item.source || item.provenance || 'operator-attested')}${item.run_id ? ` · run ${escape(item.run_id)}` : ''}`),
+      ...(verifiedEvaluations.length ? [`Provider-verified evaluation records: ${verifiedEvaluations.length}.`] : []),
+      ...(blockingIssues.length
+        ? [`Blocking requirements (${blockingIssues.length}):`, ...blockingIssues.slice(0, 8).map((issue) => `• ${escape(issue.code || 'release_blocked')}${issue.path ? ` · ${escape(issue.path)}` : ''}`)]
+        : ['Blocking requirements: none reported by the preview.']),
       `Approval: ${escape(approval?.status || 'not approved')}${approval?.approver_id ? ` by ${escape(approval.approver_id)}` : ''}${approvalCurrent ? ' · current' : ''}`,
       ...(!tokenAvailable ? ['This Telegram account has no mapped named-admin token; approval must be recorded by an authorized named administrator.'] : []),
     ].join('\n'));
@@ -1679,7 +1696,7 @@ function createAgentFlowsMenu({
       'Review the exact release identity above. Approval and deployment are separate actions; approving here never deploys.',
       [
         { id: 'refresh', label: '🔄 Refresh release review' },
-        ...(tokenAvailable && !approvalCurrent && releasePreview.preview?.risk !== 'blocking'
+        ...(approvalAllowed
           ? [{ id: 'approve', label: '✅ Approve this exact release' }]
           : []),
         ...(tokenAvailable && approval?.status !== 'rejected'
