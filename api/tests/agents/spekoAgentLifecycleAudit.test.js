@@ -51,11 +51,15 @@ describe("Speko agent lifecycle audit", () => {
           }
           callback(null, [
             {
+              id: "lifecycle-event-1",
               status: "succeeded",
               timestamp: "2026-11-22 14:00:00",
               details: JSON.stringify({
                 operation: "deploy",
                 agent_id: "agent_1",
+                release_id: "release_1",
+                operation_id: "deploy-op-1",
+                manifest_digest: `sha256:${"a".repeat(64)}`,
                 evaluation_report_id: "eval-4",
                 release_checks: { draft_diff_reviewed: true, unexpected: true },
                 script_bindings: [
@@ -224,11 +228,15 @@ describe("Speko agent lifecycle audit", () => {
     assert.equal(response.status, 200);
     assert.equal(response.headers["cache-control"], "no-store");
     assert.deepEqual(response.body.events[0], {
+      event_id: "lifecycle-event-1",
       status: "succeeded",
       timestamp: "2026-11-22 14:00:00",
       details: {
         operation: "deploy",
         agent_id: "agent_1",
+        release_id: "release_1",
+        operation_id: "deploy-op-1",
+        manifest_digest: `sha256:${"a".repeat(64)}`,
         evaluation_report_id: "eval-4",
         release_checks: { draft_diff_reviewed: true },
         script_bindings: [{ script_id: "script_1", version: null, lifecycle_state: "live" }],

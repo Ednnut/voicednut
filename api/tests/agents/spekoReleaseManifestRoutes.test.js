@@ -10,7 +10,8 @@ describe("SPEKO release manifest routes", () => {
   const token = "speko-release-manifest-test-token";
   const reviewerToken = "speko-release-reviewer-token";
   let database;
-  let evaluationSequence = 0;
+  let operatorEvidenceSequence = 0;
+  let lifecycleAuditEntries = [];
 
   before(async () => {
     config.admin.apiToken = token;
@@ -52,7 +53,9 @@ describe("SPEKO release manifest routes", () => {
         id INTEGER PRIMARY KEY AUTOINCREMENT, service_name TEXT NOT NULL, status TEXT NOT NULL,
         details TEXT NOT NULL, timestamp TEXT DEFAULT CURRENT_TIMESTAMP);
     `, (error) => error ? reject(error) : resolve()));
-    __testables.setDbForTests({ db: database, logServiceHealth: async () => {} });
+    __testables.setDbForTests({ db: database, logServiceHealth: async (service, status, details) => {
+      if (service === "speko_agent_lifecycle") lifecycleAuditEntries.push({ status, details });
+    } });
     let liveVersion = 3;
     let liveToolName = "tool";
     let rollbackCalls = 0;
@@ -65,11 +68,7 @@ describe("SPEKO release manifest routes", () => {
         config: { system_prompt: "live prompt", api_key: "provider-secret" },
         tools: [{ id: "tool_1", name: liveToolName, api_key: "private" }] }; },
       async listAgentVersions() { return [{ version_number: 2 }, { version_number: 3 }]; },
-      async listAgentEvaluations() { return { evals: [{ id: "eval_1", block_deploy_on_fail: true }] }; },
-      async getAgentEvaluationRun(_agentId, runId) { return { run: { id: runId, eval_id: "eval_1", status: "passed",
-        version_number: runId.startsWith("run-wrong-version") ? 3 : 4,
-        ...(runId.startsWith("run-failed") ? { status: "failed" } : {}),
-        created_at: "2026-12-21T00:00:00.000Z", updated_at: "2026-12-21T00:01:00.000Z", result: { passed: true } } }; },
+      async deployAgentDraft() { liveVersion = 5; return { version_number: 5 }; },
       async rollbackAgent(_agentId, targetVersion) { rollbackCalls += 1; liveVersion = 6; return { version_number: 6, restored: targetVersion }; },
     });
     __testables.setReleaseTestLiveVersion = (version) => { liveVersion = version; };
@@ -86,10 +85,18 @@ describe("SPEKO release manifest routes", () => {
     await new Promise((resolve) => database.close(resolve));
   });
 
-  async function addProviderPass(preview) {
-    const runId = `run-pass-${++evaluationSequence}`;
-    return request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/evaluation-evidence`)
-      .set("x-admin-token", reviewerToken).send({ run_id: runId, manifest_digest: preview.body.digest });
+  async function addOperatorPass(reportId = `operator-pass-${++operatorEvidenceSequence}`) {
+    await new Promise((resolve, reject) => database.run(`INSERT INTO service_health_logs
+      (service_name, status, details) VALUES ('speko_agent_evaluation', 'passed', ?)`,
+    [JSON.stringify({ report_id: reportId, agent_id: "agent_1", target: "draft", version_number: 4,
+      source: "operator_report" })], (error) => error ? reject(error) : resolve()));
+    return reportId;
+  }
+
+  async function createPreviewWithOperatorPass(reportId) {
+    await addOperatorPass(reportId);
+    return request(app).post("/admin/speko/agents/agent_1/releases")
+      .set("x-admin-token", token).send({});
   }
 
   it("persists an immutable digest-bound preview and serves tenant/admin-scoped history/detail", async () => {
@@ -145,18 +152,18 @@ describe("SPEKO release manifest routes", () => {
 
   it("requires a named, separate approver and atomically persists manifest-bound approval plus audit event", async () => {
     const path = "/admin/speko/agents/agent_1/releases";
-    const preview = await request(app).post(path).set("x-admin-token", token).send({});
+    const preview = await createPreviewWithOperatorPass();
+    assert.equal(preview.body.manifest.evaluation_evidence[0].provenance, "operator_attested");
+    assert.equal(preview.body.manifest.evaluation_evidence[0].verification_status, "unverified");
+    assert.equal(preview.body.manifest.evaluation_evidence[0].verified_by_speko, false);
     const approvalPath = `${path}/${preview.body.release_id}/approval`;
     const shared = await request(app).post(approvalPath).set("x-admin-token", token).send({
       decision: "approved", manifest_digest: preview.body.digest,
     });
     assert.equal(shared.status, 403);
-    const evidence = await addProviderPass(preview);
-    assert.equal(evidence.status, 201, JSON.stringify(evidence.body));
-    assert.equal(evidence.body.evidence.verification_status, "provider_verified");
     const evidenceHistory = await request(app).get(`${path}/${preview.body.release_id}/evaluations`).set("x-admin-token", token);
     assert.equal(evidenceHistory.status, 200);
-    assert.equal(evidenceHistory.body.evaluations[0].outcome, "passed");
+    assert.deepEqual(evidenceHistory.body.evaluations, []);
     const approved = await request(app).post(approvalPath).set("x-admin-token", reviewerToken).send({
       decision: "approved", manifest_digest: preview.body.digest,
     });
@@ -167,27 +174,53 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(detail.body.release.approval.status, "approved");
   });
 
-  it("rejects evaluation evidence for another version and preserves provider failures as failed evidence", async () => {
+  it("deploys an approved release using exact operator-attested evidence and correlates lifecycle events", async () => {
+    lifecycleAuditEntries = [];
+    __testables.setReleaseTestLiveVersion(3);
+    const reportId = await addOperatorPass("release-deploy-operator-report");
+    const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
+      .set("x-admin-token", token).send({});
+    assert.equal(preview.status, 201);
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201, JSON.stringify(approval.body));
+    const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+        release_gate: { release_id: preview.body.release_id, evaluation_report_id: reportId,
+          reviewed_draft_version_number: 4, draft_diff_reviewed: true, simulated_test_reviewed: true,
+          failure_paths_reviewed: true, rollback_ready: true } });
+    assert.equal(deployment.status, 200, JSON.stringify(deployment.body));
+    const relatedEvents = lifecycleAuditEntries.filter((event) => event.details.release_id === preview.body.release_id);
+    assert.deepEqual(relatedEvents.map((event) => event.status), ["started", "succeeded"]);
+    assert.ok(relatedEvents.every((event) => event.details.manifest_digest === preview.body.digest));
+    assert.ok(relatedEvents.every((event) => event.details.operation_id === deployment.body.operation_id));
+  });
+
+  it("does not promote client-supplied provider run IDs to verified evaluation evidence", async () => {
+    await new Promise((resolve, reject) => database.run(
+      "DELETE FROM service_health_logs WHERE service_name = 'speko_agent_evaluation'",
+      (error) => error ? reject(error) : resolve()));
     const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
       .set("x-admin-token", token).send({});
     const base = `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/evaluation-evidence`;
-    const wrongVersion = await request(app).post(base).set("x-admin-token", reviewerToken).send({
-      run_id: "run-wrong-version", manifest_digest: preview.body.digest,
+    const unavailable = await request(app).post(base).set("x-admin-token", reviewerToken).send({
+      run_id: "run-client-claim", manifest_digest: preview.body.digest,
     });
-    assert.equal(wrongVersion.status, 409);
-    const failed = await request(app).post(base).set("x-admin-token", reviewerToken).send({
-      run_id: `run-failed-${++evaluationSequence}`, manifest_digest: preview.body.digest,
-    });
-    assert.equal(failed.status, 201);
-    assert.equal(failed.body.evidence.outcome, "failed");
-    assert.equal(failed.body.evidence.verification_status, "provider_verified");
+    assert.equal(unavailable.status, 501);
+    assert.equal(unavailable.body.verification_status, "unverified");
+    const unverifiedApproval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(unverifiedApproval.status, 422);
+    assert.equal(unverifiedApproval.body.error, "speko_release_operator_attestation_required");
+    const row = await new Promise((resolve, reject) => database.get(
+      "SELECT id FROM speko_agent_release_evaluations WHERE evaluation_run_id = 'run-client-claim'",
+      (error, result) => error ? reject(error) : resolve(result || null)));
+    assert.equal(row, null);
   });
 
   it("reconciles an uncertain operation only when the provider reports the expected live version", async () => {
     const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
       .set("x-admin-token", token).send({});
-    const evidenceResponse = await addProviderPass(preview);
-    assert([200, 201].includes(evidenceResponse.status), JSON.stringify(evidenceResponse.body));
     await new Promise((resolve, reject) => database.run(`INSERT INTO speko_agent_release_operations
       (id, release_id, agent_id, manifest_digest, draft_version, operation_type, status, provider_version)
       VALUES ('op-1', ?, 'agent_1', ?, 4, 'deploy', 'outcome_unknown', 5)`,
@@ -202,9 +235,7 @@ describe("SPEKO release manifest routes", () => {
 
   it("atomically appends approval invalidation and its release audit event after dependency drift", async () => {
     const path = "/admin/speko/agents/agent_1/releases";
-    const preview = await request(app).post(path).set("x-admin-token", token).send({});
-    const evidenceResponse = await addProviderPass(preview);
-    assert([200, 201].includes(evidenceResponse.status), JSON.stringify(evidenceResponse.body));
+    const preview = await createPreviewWithOperatorPass();
     const approval = await request(app).post(`${path}/${preview.body.release_id}/approval`)
       .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
     assert.equal(approval.status, 201);
@@ -300,9 +331,6 @@ describe("SPEKO release manifest routes", () => {
       async getAgentDraft() { return { has_draft: true, stale: false, draft_version_number: 4,
         live_version_number: 3, config: { systemPrompt: "hello" } }; },
       async listAgentVersions() { return [{ version_number: 2 }]; },
-      async listAgentEvaluations() { return { evals: [{ id: "eval_1", block_deploy_on_fail: true }] }; },
-      async getAgentEvaluationRun(_agentId, runId) { return { run: { id: runId, eval_id: "eval_1", status: "passed",
-        version_number: 4, result: { passed: true } } }; },
       async rollbackAgent(_agentId, targetVersion) {
         rollbackCalls += 1;
         markStarted();
@@ -331,8 +359,6 @@ describe("SPEKO release manifest routes", () => {
       version_number: 4, source: "operator_report" })], (error) => error ? reject(error) : resolve()));
     const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
       .set("x-admin-token", token).send({});
-    const expiryEvidence = await addProviderPass(preview);
-    assert([200, 201].includes(expiryEvidence.status), JSON.stringify(expiryEvidence.body));
     const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
       .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
     assert.equal(approval.status, 201);
