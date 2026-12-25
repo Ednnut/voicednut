@@ -41,6 +41,11 @@ describe("Speko persistent lifecycle ordering", () => {
     const script = await db.getCallTemplateById(id);
     assert.equal(script.speko_agent_id, "agent_sales");
     assert.equal(script.speko_agent_version, 3);
+    const releaseDependencies = await db.getCallTemplatesForSpekoAgent("agent_sales");
+    assert.deepEqual(releaseDependencies.map(({ id: linkedId, version, lifecycle_state, speko_agent_version }) => ({
+      id: linkedId, version, lifecycle_state, speko_agent_version,
+    })), [{ id, version: 1, lifecycle_state: "draft", speko_agent_version: 3 }]);
+    assert.equal(Object.hasOwn(releaseDependencies[0], "prompt"), false);
 
     await db.updateCallTemplate(id, {
       speko_agent_id: "agent_support",
@@ -49,6 +54,8 @@ describe("Speko persistent lifecycle ordering", () => {
     const updated = await db.getCallTemplateById(id);
     assert.equal(updated.speko_agent_id, "agent_support");
     assert.equal(updated.speko_agent_version, 7);
+    assert.deepEqual(await db.getCallTemplatesForSpekoAgent("agent_sales"), []);
+    assert.equal((await db.getCallTemplatesForSpekoAgent("agent_support")).length, 1);
   });
 
   it("migrates durable draft update claims with a database-wide active-agent constraint", async () => {

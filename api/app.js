@@ -24323,6 +24323,49 @@ app.get("/admin/speko/agents/:agentId/draft/summary", requireAdminToken, async (
   }
 });
 
+async function getSpekoReleaseLinkedCallScripts(agentId) {
+  if (typeof db?.getCallTemplatesForSpekoAgent !== "function") {
+    throw Object.assign(new Error("speko_release_call_script_inventory_unavailable"), {
+      code: "speko_release_call_script_inventory_unavailable",
+      status: 503,
+    });
+  }
+  const scripts = await db.getCallTemplatesForSpekoAgent(agentId);
+  if (!Array.isArray(scripts)) {
+    throw Object.assign(new Error("speko_release_call_script_inventory_invalid"), {
+      code: "speko_release_call_script_inventory_invalid",
+      status: 503,
+    });
+  }
+  return scripts
+    .filter((script) => String(script?.speko_agent_id || "").trim() === String(agentId))
+    .map((script) => {
+      const id = String(script?.id ?? "").trim();
+      const version = Number(script?.version);
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(id) || !Number.isSafeInteger(version) || version < 1) {
+        throw Object.assign(new Error("speko_release_call_script_identity_invalid"), {
+          code: "speko_release_call_script_identity_invalid",
+          status: 503,
+        });
+      }
+      const lifecycleState = String(script?.lifecycle_state || "draft").trim().toLowerCase();
+      const agentVersion = Number(script?.speko_agent_version);
+      const binding = {
+        id,
+        version,
+        name: String(script?.name || "").slice(0, 160),
+        lifecycle_state: lifecycleState || "draft",
+        speko_agent_version: Number.isSafeInteger(agentVersion) && agentVersion > 0 ? agentVersion : null,
+      };
+      return {
+        ...binding,
+        fingerprint: crypto.createHash("sha256")
+          .update(JSON.stringify(canonicalize(binding))).digest("hex"),
+      };
+    })
+    .sort((left, right) => left.id.localeCompare(right.id));
+}
+
 app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) ||
@@ -24331,8 +24374,11 @@ app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req,
   }
   if (!db?.db) return res.status(503).json({ success: false, error: "speko_release_store_unavailable" });
   try {
-    const draft = await getSpekoVoiceAdapter().getAgentDraft(agentId);
-    const liveAgent = await getSpekoVoiceAdapter().getAgent(agentId);
+    const [draft, liveAgent, linkedCallScripts] = await Promise.all([
+      getSpekoVoiceAdapter().getAgentDraft(agentId),
+      getSpekoVoiceAdapter().getAgent(agentId),
+      getSpekoReleaseLinkedCallScripts(agentId),
+    ]);
     const dependencyItems = (value, keyName) => Array.isArray(value)
       ? value.map((item) => {
         const id = String(item?.id || item?.[keyName] || "").slice(0, 128);
@@ -24348,6 +24394,7 @@ app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req,
       workflows: dependencyItems(liveAgent?.workflows, "workflow_id"),
       integrations: dependencyItems(liveAgent?.integrations, "integration_id"),
       phone_numbers: dependencyItems(liveAgent?.phoneNumbers || liveAgent?.phone_numbers, "phone_number_id"),
+      linked_call_scripts: linkedCallScripts,
     };
     let evaluationEvidence = [];
     try {
@@ -24582,7 +24629,10 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
     let evaluationReferences = Array.isArray(manifest.evaluation_evidence) ? manifest.evaluation_evidence : [];
     if (decision === "approved") {
       const adapter = getSpekoVoiceAdapter();
-      const [draft, liveAgent] = await Promise.all([adapter.getAgentDraft(release.agent_id), adapter.getAgent(release.agent_id)]);
+      const [draft, liveAgent, linkedCallScripts] = await Promise.all([
+        adapter.getAgentDraft(release.agent_id), adapter.getAgent(release.agent_id),
+        getSpekoReleaseLinkedCallScripts(release.agent_id),
+      ]);
       const currentVersion = draft?.has_draft === true && draft.stale !== true
         && Number(draft.draft_version_number) === Number(manifest.draft_revision.version_number);
       const currentItems = (value, keyName) => (Array.isArray(value) ? value : []).map((item) => {
@@ -24596,6 +24646,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
         workflows: currentItems(liveAgent?.workflows, "workflow_id"),
         integrations: currentItems(liveAgent?.integrations, "integration_id"),
         phone_numbers: currentItems(liveAgent?.phoneNumbers || liveAgent?.phone_numbers, "phone_number_id"),
+        linked_call_scripts: linkedCallScripts,
       });
       if (!currentVersion || drift.drift) return res.status(409).json({ success: false,
         error: "speko_release_review_stale", draft_version_matches: currentVersion, dependency_drift: drift });
@@ -24689,7 +24740,9 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireA
       return res.status(409).json({ success: false, error: "speko_release_integrity_failed", review_valid: false });
     }
     const adapter = getSpekoVoiceAdapter();
-    const [draft, liveAgent] = await Promise.all([adapter.getAgentDraft(agentId), adapter.getAgent(agentId)]);
+    const [draft, liveAgent, linkedCallScripts] = await Promise.all([
+      adapter.getAgentDraft(agentId), adapter.getAgent(agentId), getSpekoReleaseLinkedCallScripts(agentId),
+    ]);
     const items = (value, keyName) => Array.isArray(value)
       ? value.map((item) => {
         const id = String(item?.id || item?.[keyName] || "").slice(0, 128);
@@ -24704,6 +24757,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireA
       workflows: items(liveAgent?.workflows, "workflow_id"),
       integrations: items(liveAgent?.integrations, "integration_id"),
       phone_numbers: items(liveAgent?.phoneNumbers || liveAgent?.phone_numbers, "phone_number_id"),
+      linked_call_scripts: linkedCallScripts,
     };
     const dependencyDrift = compareDependencySnapshots(reviewedManifest.dependencies, currentDependencies);
     const versionMatches = draft?.has_draft === true && draft.stale !== true &&
@@ -25888,7 +25942,9 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
       });
     }
     if (reviewedReleaseManifest) {
-      const liveAgent = await adapter.getAgent(agentId);
+      const [liveAgent, linkedCallScripts] = await Promise.all([
+        adapter.getAgent(agentId), getSpekoReleaseLinkedCallScripts(agentId),
+      ]);
       const items = (value, keyName) => (Array.isArray(value) ? value : []).map((item) => {
         const id = String(item?.id || item?.[keyName] || "").slice(0, 128);
         if (!id) return null;
@@ -25900,6 +25956,7 @@ app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, r
         workflows: items(liveAgent?.workflows, "workflow_id"),
         integrations: items(liveAgent?.integrations, "integration_id"),
         phone_numbers: items(liveAgent?.phoneNumbers || liveAgent?.phone_numbers, "phone_number_id"),
+        linked_call_scripts: linkedCallScripts,
       });
       if (drift.drift) {
         await updateDurableOperation("failed", null, null, "speko_release_dependency_drift").catch(() => {});

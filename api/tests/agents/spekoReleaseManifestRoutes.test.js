@@ -13,6 +13,7 @@ describe("SPEKO release manifest routes", () => {
   let operatorEvidenceSequence = 0;
   let lifecycleAuditEntries = [];
   let lifecycleAuditFailureStatus = null;
+  let linkedCallScripts = [];
 
   before(async () => {
     config.admin.apiToken = token;
@@ -54,7 +55,8 @@ describe("SPEKO release manifest routes", () => {
         id INTEGER PRIMARY KEY AUTOINCREMENT, service_name TEXT NOT NULL, status TEXT NOT NULL,
         details TEXT NOT NULL, timestamp TEXT DEFAULT CURRENT_TIMESTAMP);
     `, (error) => error ? reject(error) : resolve()));
-    __testables.setDbForTests({ db: database, logServiceHealth: async (service, status, details) => {
+    __testables.setDbForTests({ db: database, getCallTemplatesForSpekoAgent: async () => linkedCallScripts,
+      logServiceHealth: async (service, status, details) => {
       if (service === "speko_agent_lifecycle" && status === lifecycleAuditFailureStatus) {
         throw new Error("lifecycle audit storage unavailable");
       }
@@ -86,6 +88,7 @@ describe("SPEKO release manifest routes", () => {
     __testables.setReleaseTestRollbackVerificationFails = (fails) => { rollbackVerificationFails = fails; };
     __testables.setReleaseTestOmittedVersionHistoryEntry = (version) => { omittedVersionHistoryEntry = version; };
     __testables.setReleaseTestLifecycleAuditFailureStatus = (status) => { lifecycleAuditFailureStatus = status; };
+    __testables.setReleaseTestLinkedCallScripts = (scripts) => { linkedCallScripts = scripts; };
   });
 
   after(async () => {
@@ -161,6 +164,56 @@ describe("SPEKO release manifest routes", () => {
     __testables.setReleaseTestLiveToolName("tool");
   });
 
+  it("captures linked call-script version metadata without prompt content and rejects stale approval", async () => {
+    __testables.setReleaseTestLinkedCallScripts([{
+      id: 41, name: "Support intake", version: 2, lifecycle_state: "live",
+      speko_agent_id: "agent_1", speko_agent_version: 3, prompt: "private script prompt",
+    }]);
+    const preview = await createPreviewWithOperatorPass();
+    assert.equal(preview.status, 201);
+    assert.deepEqual(preview.body.manifest.dependencies.linked_call_scripts.map((script) => ({
+      id: script.id, version: script.version, lifecycle_state: script.lifecycle_state,
+      speko_agent_version: script.speko_agent_version,
+    })), [{ id: "41", version: 2, lifecycle_state: "live", speko_agent_version: 3 }]);
+    assert.equal(JSON.stringify(preview.body.manifest).includes("private script prompt"), false);
+
+    __testables.setReleaseTestLinkedCallScripts([{
+      id: 41, name: "Support intake", version: 3, lifecycle_state: "live",
+      speko_agent_id: "agent_1", speko_agent_version: 3, prompt: "private script prompt changed",
+    }]);
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 409);
+    assert.equal(approval.body.error, "speko_release_review_stale");
+    assert.ok(approval.body.dependency_drift.changes.some((change) =>
+      change.kind === "linked_call_scripts" && change.change === "configuration_changed"));
+    __testables.setReleaseTestLinkedCallScripts([]);
+  });
+
+  it("invalidates an approval after linked call-script lifecycle changes", async () => {
+    __testables.setReleaseTestLinkedCallScripts([{
+      id: 42, name: "Renewal", version: 1, lifecycle_state: "approved",
+      speko_agent_id: "agent_1", speko_agent_version: 3,
+    }]);
+    const preview = await createPreviewWithOperatorPass();
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201);
+    __testables.setReleaseTestLinkedCallScripts([{
+      id: 42, name: "Renewal", version: 1, lifecycle_state: "live",
+      speko_agent_id: "agent_1", speko_agent_version: 3,
+    }]);
+    const revalidated = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/revalidate`)
+      .set("x-admin-token", token).send({});
+    assert.equal(revalidated.status, 200);
+    assert.equal(revalidated.body.review_valid, false);
+    assert.ok(revalidated.body.dependency_drift.changes.some((change) => change.kind === "linked_call_scripts"));
+    const detail = await request(app).get(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}`)
+      .set("x-admin-token", token);
+    assert.equal(detail.body.release.approval.status, "invalidated");
+    __testables.setReleaseTestLinkedCallScripts([]);
+  });
+
   it("requires a named, separate approver and atomically persists manifest-bound approval plus audit event", async () => {
     const path = "/admin/speko/agents/agent_1/releases";
     const preview = await createPreviewWithOperatorPass();
@@ -223,6 +276,30 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(deployment.status, 409);
     assert.equal(deployment.body.error, "speko_release_approval_binding_mismatch");
     assert.equal(__testables.getReleaseTestDeployCalls(), providerCallsBefore);
+  });
+
+  it("blocks deployment when a linked call script changes after release approval", async () => {
+    __testables.setReleaseTestLinkedCallScripts([{
+      id: 43, name: "Billing", version: 2, lifecycle_state: "approved",
+      speko_agent_id: "agent_1", speko_agent_version: 3,
+    }]);
+    const preview = await createPreviewWithOperatorPass("release-deploy-linked-script-drift");
+    const approval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
+      .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
+    assert.equal(approval.status, 201, JSON.stringify(approval.body));
+    __testables.setReleaseTestLinkedCallScripts([{
+      id: 43, name: "Billing", version: 3, lifecycle_state: "approved",
+      speko_agent_id: "agent_1", speko_agent_version: 3,
+    }]);
+    const deployCallsBefore = __testables.getReleaseTestDeployCalls();
+    const deployment = await request(app).post("/admin/speko/agents/agent_1/deploy")
+      .set("x-admin-token", token).send({ confirm_live_deploy: "agent_1", confirmed_draft_version_number: 4,
+        release_gate: { release_id: preview.body.release_id } });
+    assert.equal(deployment.status, 409);
+    assert.equal(deployment.body.error, "speko_release_dependency_drift");
+    assert.ok(deployment.body.dependency_drift.changes.some((change) => change.kind === "linked_call_scripts"));
+    assert.equal(__testables.getReleaseTestDeployCalls(), deployCallsBefore);
+    __testables.setReleaseTestLinkedCallScripts([]);
   });
 
   it("keeps deployment outcome unknown when the resulting live version is absent from refreshed history", async () => {

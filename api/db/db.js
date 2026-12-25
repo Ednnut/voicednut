@@ -2654,6 +2654,23 @@ class EnhancedDatabase {
         });
     }
 
+    async getCallTemplatesForSpekoAgent(agentId) {
+        const normalizedAgentId = String(agentId || '').trim();
+        if (!normalizedAgentId) return [];
+        return new Promise((resolve, reject) => {
+            const sql = `
+                SELECT id, name, version, speko_agent_id, speko_agent_version, lifecycle_state
+                FROM call_templates
+                WHERE TRIM(COALESCE(speko_agent_id, '')) = ?
+                ORDER BY id ASC
+            `;
+            this.db.all(sql, [normalizedAgentId], (err, rows) => {
+                if (err) reject(err);
+                else resolve(rows || []);
+            });
+        });
+    }
+
     async getCallTemplateById(id) {
         return new Promise((resolve, reject) => {
             const sql = `
