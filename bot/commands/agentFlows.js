@@ -97,6 +97,10 @@ function createAgentFlowsMenu({
   fetchAgentVersions,
   fetchAgentCalls,
   fetchDraftSummary,
+  previewAgentRelease,
+  revalidateAgentRelease,
+  fetchReleaseOperations,
+  reconcileReleaseOperation,
   fetchVoiceCatalog,
   fetchModelCatalog,
   fetchCatalogValidation,
@@ -131,6 +135,10 @@ function createAgentFlowsMenu({
     fetchAgentVersions,
     fetchAgentCalls,
     fetchDraftSummary,
+    previewAgentRelease,
+    revalidateAgentRelease,
+    fetchReleaseOperations,
+    reconcileReleaseOperation,
     fetchVoiceCatalog,
     fetchModelCatalog,
     fetchCatalogValidation,
@@ -2219,14 +2227,23 @@ function createAgentFlowsMenu({
     operation,
     requestedVersion,
     requestId,
+    operationId,
+    releaseId,
     returnedVersion,
   }) {
     let profile = null;
+    let releaseOperation = null;
     let readError = null;
     const refresh = async () => {
       try {
         profile = await fetchAgentDetails(agentId);
         ensureActive();
+        if (releaseId && operationId) {
+          const operations = await fetchReleaseOperations(agentId, releaseId);
+          ensureActive();
+          releaseOperation = Array.isArray(operations)
+            ? operations.find((entry) => entry?.id === operationId) || null : null;
+        }
         readError = null;
       } catch (error) {
         rethrowIfCancelled(error);
@@ -2249,6 +2266,8 @@ function createAgentFlowsMenu({
         `Speko response version: ${Number.isSafeInteger(returnedVersion) ? `v${returnedVersion}` : 'not reported'}`,
         state,
         requestId ? `Request ID: ${escape(requestId)}` : 'Request ID: unavailable',
+        operationId ? `Operation ID: ${escape(operationId)}` : null,
+        releaseOperation ? `Recorded operation status: ${escape(releaseOperation.status)}` : null,
         'This screen only refreshes provider state. It never repeats the live operation.',
       ].join('\n');
       if (confirmed && !readError) {
@@ -2261,6 +2280,8 @@ function createAgentFlowsMenu({
         context,
         [
           { id: 'refresh', label: '🔄 Refresh live version' },
+          ...(releaseId && operationId && releaseOperation?.status !== 'succeeded'
+            ? [{ id: 'reconcile', label: '🧭 Reconcile recorded operation' }] : []),
           { id: 'back', label: '⬅️ Back' },
         ],
         { prefix: `agent-flow-${operation}-outcome`, columns: 1, ensureActive },
@@ -2268,6 +2289,18 @@ function createAgentFlowsMenu({
       ensureActive();
       if (!action?.id || action.id === 'back') return;
       if (action.id === 'refresh') await refresh();
+      if (action.id === 'reconcile') {
+        try {
+          const result = await reconcileReleaseOperation(agentId, releaseId, operationId);
+          ensureActive();
+          releaseOperation = result?.operation || null;
+          await ctx.reply(`Release operation reconciliation: ${escape(releaseOperation?.reconciliation_outcome || releaseOperation?.status || 'unresolved')}.`);
+          await refresh();
+        } catch (error) {
+          rethrowIfCancelled(error);
+          await ctx.reply(formatApiError(error, 'Could not reconcile the release operation'));
+        }
+      }
     }
   }
 
@@ -2464,6 +2497,37 @@ function createAgentFlowsMenu({
       return;
     }
 
+    let releasePreview;
+    try {
+      releasePreview = await previewAgentRelease(agentId);
+      ensureActive();
+      if (!releasePreview?.release_id || releasePreview.preview?.risk === 'blocking') {
+        await ctx.reply(`Deployment blocked by release preview: ${escape(releasePreview?.preview?.issues?.map((issue) => issue.code).join(', ') || 'release is not ready')}.`);
+        return;
+      }
+      const notableChanges = Array.isArray(releasePreview.preview?.changes)
+        ? releasePreview.preview.changes.filter((change) => change.risk !== 'low') : [];
+      await ctx.reply([
+        `Release preview · ${escape(releasePreview.release_id)} · risk ${escape(releasePreview.preview?.risk || 'unknown')}`,
+        ...notableChanges.slice(0, 12).map((change) => `• ${escape(change.risk)} ${escape(change.category)}: ${escape(change.path)}`),
+        `Dependencies: ${escape(releasePreview.dependency_versioning || 'unverified')} versioning; drift will be rechecked before deployment.`,
+        `Evaluation evidence: ${Array.isArray(releasePreview.verified_evaluations) ? releasePreview.verified_evaluations.filter((item) => item.verification_status === 'provider_verified').length : 0} provider-verified case run(s); operator reports remain separate.`,
+        `Approval: ${escape(releasePreview.approval?.status || 'not approved')}${releasePreview.approval?.approver_id ? ` by ${escape(releasePreview.approval.approver_id)}` : ''}`,
+      ].join('\n'));
+      const approvalAgeMs = Date.now() - Date.parse(releasePreview.approval?.created_at || '');
+      const releaseApprovalCurrent = releasePreview.approval?.status === 'approved'
+        && releasePreview.approval.manifest_digest === releasePreview.digest
+        && Number.isFinite(approvalAgeMs) && approvalAgeMs >= 0 && approvalAgeMs <= 24 * 60 * 60 * 1000;
+      if (!releaseApprovalCurrent) {
+        await ctx.reply('Deployment is blocked until this exact manifest has a current approval from a named administrator. Approve it through the authorized admin client, then reopen Agent Flows and review the release again.');
+        return;
+      }
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await ctx.reply(formatApiError(error, 'Could not create a release preview'));
+      return;
+    }
+
     let bindingSnapshot;
     try {
       bindingSnapshot = getBindingSnapshot(await fetchCallScripts(), agentId);
@@ -2528,6 +2592,7 @@ function createAgentFlowsMenu({
       releaseGate[key] = true;
     }
     releaseGate.reviewed_draft_version_number = version;
+    releaseGate.release_id = releasePreview.release_id;
     releaseGate.evaluation_report_id = evaluationReport.report_id;
     releaseGate.script_bindings = bindingSnapshot.map((binding) => ({
       script_id: binding.id,
@@ -2573,17 +2638,31 @@ function createAgentFlowsMenu({
         await ctx.reply('Script bindings changed during review. No deployment was made; review the impact and confirm again.');
         return;
       }
-      const deployment = await deployAgentDraft(agentId, {
+      const currentReleaseReview = await revalidateAgentRelease(agentId, releasePreview.release_id);
+      ensureActive();
+      if (currentReleaseReview?.review_valid !== true) {
+        await ctx.reply('Release dependencies or draft changed during review. Deployment was blocked; create a fresh preview and review the changes again.');
+        return;
+      }
+      // GrammY replays conversation code after an update. Keep the non-idempotent
+      // provider mutation outside that replay so a resumed conversation cannot
+      // submit the same deployment twice.
+      const deploymentTask = () => deployAgentDraft(agentId, {
         confirm_live_deploy: agentId,
         confirmed_draft_version_number: version,
         release_gate: releaseGate,
       });
+      const deployment = await (typeof conversation.external === 'function'
+        ? conversation.external(deploymentTask)
+        : deploymentTask());
       const deployedVersion = Number(deployment?.version_number);
       await showLiveOutcomeTracker(conversation, ctx, ensureActive, {
         agentId,
         operation: 'deploy',
         requestedVersion: version,
         requestId: getRequestId(deployment),
+        operationId: deployment?.operation_id || null,
+        releaseId: releasePreview.release_id,
         returnedVersion: Number.isSafeInteger(deployedVersion) ? deployedVersion : null,
       });
     } catch (error) {
@@ -2629,6 +2708,38 @@ function createAgentFlowsMenu({
     ensureActive();
     if (!selection?.item) return;
     const targetVersion = selection.item.version;
+    let currentAgent = null;
+    try {
+      currentAgent = await fetchAgentDetails(agentId);
+      ensureActive();
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await ctx.reply(formatApiError(error, 'Could not inspect the current live agent before rollback'));
+      return;
+    }
+    const currentVersion = Number(currentAgent?.version_number ?? currentAgent?.version);
+    const targetConfig = selection.item.session_config || selection.item.config || null;
+    const currentConfig = currentAgent?.session_config || currentAgent?.config || null;
+    let changedFields = [];
+    if (targetConfig && currentConfig && typeof targetConfig === 'object' && typeof currentConfig === 'object') {
+      const keys = [...new Set([...Object.keys(targetConfig), ...Object.keys(currentConfig)])].sort();
+      changedFields = keys.filter((key) => JSON.stringify(targetConfig[key]) !== JSON.stringify(currentConfig[key]));
+    }
+    const currentDependencies = [
+      ['tools', currentAgent?.tools],
+      ['knowledge bases', currentAgent?.knowledgeBases ?? currentAgent?.knowledge_bases],
+      ['workflows', currentAgent?.workflows],
+      ['webhooks', currentAgent?.webhooks],
+    ].filter(([, values]) => Array.isArray(values))
+      .map(([label, values]) => `${label} ${values.length}`);
+    await ctx.reply([
+      `Rollback preview · ${escape(agent.label || agentId)}`,
+      `Target: v${targetVersion} · current live: ${Number.isSafeInteger(currentVersion) ? `v${currentVersion}` : 'unconfirmed'}`,
+      changedFields.length ? `Visible configuration fields changing: ${escape(changedFields.slice(0, 12).join(', '))}${changedFields.length > 12 ? '…' : ''}` : 'Configuration diff is unavailable from the provider version records.',
+      currentDependencies.length ? `Current observed dependencies: ${currentDependencies.join(' · ')}` : 'Current dependency details are not included in the provider response.',
+      'Tools and some knowledge/webhook settings are not frozen with agent versions and will use their current provider configuration.',
+      'Restore creates a new live version; previous versions remain available.',
+    ].join('\n'));
     const approved = await confirm(
       conversation,
       ctx,
@@ -2650,16 +2761,22 @@ function createAgentFlowsMenu({
     ensureActive();
     if (!confirmation) return;
     try {
-      const rollback = await rollbackAgent(agentId, {
+      // Rollback changes live provider state and must run once per confirmed
+      // conversation step, even when grammY replays the surrounding flow.
+      const rollbackTask = () => rollbackAgent(agentId, {
         confirm_live_rollback: phrase,
         target_version_number: targetVersion,
       });
+      const rollback = await (typeof conversation.external === 'function'
+        ? conversation.external(rollbackTask)
+        : rollbackTask());
       const rollbackVersion = Number(rollback?.version_number);
       await showLiveOutcomeTracker(conversation, ctx, ensureActive, {
         agentId,
         operation: 'rollback',
         requestedVersion: Number(targetVersion),
         requestId: getRequestId(rollback),
+        operationId: rollback?.operation_id || null,
         returnedVersion: Number.isSafeInteger(rollbackVersion) ? rollbackVersion : null,
       });
     } catch (error) {
@@ -2672,6 +2789,7 @@ function createAgentFlowsMenu({
           operation: 'rollback',
           requestedVersion: Number(targetVersion),
           requestId: getRequestId(error),
+          operationId: error?.response?.data?.operation_id || null,
           returnedVersion: null,
         });
       }

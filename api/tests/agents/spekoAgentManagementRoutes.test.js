@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const sqlite3 = require("sqlite3").verbose();
 const request = require("supertest");
 const config = require("../../config");
 const { app, __testables } = require("../../app");
@@ -27,6 +28,7 @@ describe("Speko agent management routes", () => {
 
   beforeEach(() => {
     adapter = {
+      getAgent: async () => ({ version_number: 5 }),
       getAgentDraft: async () => ({
         has_draft: true,
         stale: false,
@@ -1694,7 +1696,7 @@ describe("Speko agent management routes", () => {
       const persistedDetails = JSON.parse(evaluationRow.details);
       assert.deepEqual(
         Object.keys(persistedDetails).sort(),
-        ["actor_id", "actor_source", "agent_id", "report_id", "source", "target", "version_number"].sort(),
+        ["actor_id", "actor_source", "agent_id", "provenance", "report_id", "run_id", "source", "suite_id", "target", "test_case_ids", "verification_status", "version_number"].sort(),
       );
       assert.equal(persistedDetails.version_number, 4);
 
@@ -1825,6 +1827,8 @@ describe("Speko agent management routes", () => {
 
   it("requires a version-specific confirmation before rollback", async () => {
     let rollbacks = 0;
+    adapter.getAgent = async () => ({ version_number: 6 });
+    adapter.listAgentVersions = async () => [{ version_number: 2 }];
     adapter.rollbackAgent = async (_agentId, version) => {
       rollbacks += 1;
       return { version_number: 6, restored: version };
@@ -1836,12 +1840,26 @@ describe("Speko agent management routes", () => {
     assert.equal(rejected.status, 400);
     assert.equal(rollbacks, 0);
 
-    const accepted = await request(app)
-      .post("/admin/speko/agents/agent_1/rollback")
-      .set("x-admin-token", adminToken)
-      .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
-    assert.equal(accepted.status, 200);
-    assert.equal(rollbacks, 1);
+    const database = new sqlite3.Database(":memory:");
+    await new Promise((resolve, reject) => database.exec(`CREATE TABLE speko_agent_release_operations (
+      id TEXT PRIMARY KEY, release_id TEXT, agent_id TEXT NOT NULL, manifest_digest TEXT,
+      draft_version INTEGER NOT NULL, actor_id TEXT, operation_type TEXT NOT NULL, status TEXT NOT NULL,
+      provider_version INTEGER, observed_live_version INTEGER, error_code TEXT,
+      requested_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME)`,
+    (error) => error ? reject(error) : resolve()));
+    __testables.setDbForTests({ db: database });
+
+    try {
+      const accepted = await request(app)
+        .post("/admin/speko/agents/agent_1/rollback")
+        .set("x-admin-token", adminToken)
+        .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
+      assert.equal(accepted.status, 200);
+      assert.equal(rollbacks, 1);
+    } finally {
+      __testables.setDbForTests(null);
+      await new Promise((resolve) => database.close(resolve));
+    }
   });
 
   it("requires version-bound release evidence before script review", async () => {

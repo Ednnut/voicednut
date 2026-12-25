@@ -97,6 +97,11 @@ async function scriptsApiRequest(options) {
       apiError.isScriptsApiError = true;
       apiError.reason = 'api_failure';
       apiError.endpoint = endpoint;
+      apiError.response = {
+        status: response.status,
+        data: response.data,
+        headers: response.headers,
+      };
       throw apiError;
     }
     if (options.includeRequestId === true) {
@@ -1699,7 +1704,33 @@ async function deploySpekoAgentDraft(agentId, payload) {
     includeRequestId: true,
     retry: { retries: 0 },
   });
-  return { ...data.deployment, request_id: data.request_id };
+  return { ...data.deployment, operation_id: data.operation_id || null, request_id: data.request_id };
+}
+
+async function previewSpekoAgentRelease(agentId) {
+  const data = await scriptsApiRequest({ method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases`, data: {},
+    includeRequestId: true, retry: { retries: 0 } });
+  return data;
+}
+
+async function revalidateSpekoAgentRelease(agentId, releaseId) {
+  return scriptsApiRequest({ method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/revalidate`,
+    data: {}, includeRequestId: true, retry: { retries: 0 } });
+}
+
+async function fetchSpekoReleaseOperations(agentId, releaseId) {
+  const data = await scriptsApiRequest({ method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/operations`,
+    retry: { retries: 0 } });
+  return data.operations;
+}
+
+async function reconcileSpekoReleaseOperation(agentId, releaseId, operationId) {
+  return scriptsApiRequest({ method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/operations/${encodeURIComponent(operationId)}/reconcile`,
+    data: {}, includeRequestId: true, retry: { retries: 0 } });
 }
 
 async function rollbackSpekoAgent(agentId, payload) {
@@ -1710,7 +1741,7 @@ async function rollbackSpekoAgent(agentId, payload) {
     includeRequestId: true,
     retry: { retries: 0 },
   });
-  return { ...data.rollback, request_id: data.request_id };
+  return { ...data.rollback, request_id: data.request_id, operation_id: data.operation_id };
 }
 
 async function createSpekoAgentFromScript(payload) {
@@ -4581,6 +4612,10 @@ const agentFlowsMenu = createAgentFlowsMenu({
   fetchAgentVersions: fetchSpekoAgentVersions,
   fetchAgentCalls: fetchSpekoAgentCalls,
   fetchDraftSummary: fetchSpekoAgentDraftSummary,
+  previewAgentRelease: previewSpekoAgentRelease,
+  revalidateAgentRelease: revalidateSpekoAgentRelease,
+  fetchReleaseOperations: fetchSpekoReleaseOperations,
+  reconcileReleaseOperation: reconcileSpekoReleaseOperation,
   fetchVoiceCatalog: fetchSpekoVoiceCatalog,
   fetchModelCatalog: fetchSpekoRouterModels,
   fetchCatalogValidation: fetchSpekoAgentCatalogValidation,

@@ -76,6 +76,21 @@ function createHarness(overrides = {}) {
     return overrides.reportPages?.[`${version}:${cursor ?? 'first'}`] || { reports: overrides.reports || [], nextCursor: null };
   };
   dependencies.fetchLifecycleEvents = async () => lifecycleEvents;
+  dependencies.previewAgentRelease = async (agentId) => {
+    calls.push({ type: 'release-preview', agentId });
+    return overrides.releasePreview || { release_id: 'release-1', dependency_versioning: 'unverified',
+      digest: 'sha256:test', approval: { status: 'approved', manifest_digest: 'sha256:test', approver_id: 'reviewer', created_at: new Date().toISOString() },
+      preview: { risk: 'low', issues: [], changes: [] } };
+  };
+  dependencies.revalidateAgentRelease = async (agentId, releaseId) => {
+    calls.push({ type: 'release-revalidate', agentId, releaseId });
+    return overrides.releaseRevalidation || { review_valid: true };
+  };
+  dependencies.fetchReleaseOperations = async (_agentId, _releaseId) => overrides.releaseOperations || [];
+  dependencies.reconcileReleaseOperation = async (_agentId, _releaseId, operationId) => {
+    calls.push({ type: 'release-reconcile', operationId });
+    return overrides.releaseReconciliation || { operation: { id: operationId, status: 'succeeded', reconciliation_outcome: 'confirmed_succeeded' } };
+  };
   dependencies.recordReadinessAcknowledgements = async (agentId, findingKeys, snapshotFingerprint, liveVersion) => {
     calls.push({ type: 'readiness-ack', agentId, findingKeys, snapshotFingerprint, liveVersion });
     if (overrides.acknowledgementError) throw overrides.acknowledgementError;
@@ -229,13 +244,30 @@ async function runTest(name, test) {
       profile: { version_number: 5 },
       deployment: { version_number: 5, request_id: 'req.deploy.1' },
     });
-    await harness.menu({}, harness.ctx);
+    let externalCalls = 0;
+    await harness.menu({ external: async (task) => { externalCalls += 1; return task(); } }, harness.ctx);
     assert.equal(harness.calls.filter((call) => call?.type === 'reports').length, 2);
     assert.equal(harness.calls.filter((call) => call === 'fetchDraftSummary').length, 2);
     const deployCall = harness.calls.find((call) => call?.type === 'deploy');
     assert.equal(deployCall.payload.confirmed_draft_version_number, 4);
+    assert.equal(externalCalls, 1, 'deployment mutation must execute through conversation.external');
     assert.ok(harness.replies.some((reply) => reply.includes('req.deploy.1')));
     assert.ok(harness.replies.some((reply) => reply.includes('confirmed')));
+  });
+
+  await runTest('deployment blocks until the exact release has current named-admin approval', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'deploy' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      draftSummary: { has_draft: true, draft_version_number: 4 },
+      reports: [{ report_id: 'pass-4', target: 'draft', version_number: 4, outcome: 'passed' }],
+      releasePreview: { release_id: 'release-1', digest: 'sha256:reviewed', approval: null,
+        dependency_versioning: 'unverified', preview: { risk: 'low', issues: [], changes: [] } },
+    });
+    await harness.menu({}, harness.ctx);
+    assert.ok(harness.replies.some((reply) => reply.includes('current approval from a named administrator')));
+    assert.equal(harness.calls.some((call) => call?.type === 'deploy'), false);
   });
 
   await runTest('deployment rejects a draft that changed during release review', async () => {
@@ -266,10 +298,13 @@ async function runTest(name, test) {
       ],
       catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
       versions: [{ version_number: 2, status: 'historical' }],
+      profile: { version_number: 3, tools: [{ id: 'tool-1' }], knowledge_bases: [], workflows: [{ id: 'flow-1' }] },
       prompts: [null],
     });
     await harness.menu({}, harness.ctx);
     assert.equal(harness.calls.some((call) => call?.type === 'rollback'), false);
+    assert.ok(harness.replies.some((reply) => reply.includes('Rollback preview')));
+    assert.ok(harness.replies.some((reply) => reply.includes('Current observed dependencies: tools 1 · knowledge bases 0 · workflows 1')));
   });
 
   await runTest('session listing exposes a clear next-page count and loaded date range', async () => {

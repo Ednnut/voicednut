@@ -26,6 +26,8 @@ describe("Speko agent lifecycle audit", () => {
         }
       },
       db: {
+        get(_sql, _params, callback) { callback(null, null); },
+        run(_sql, _params, callback) { callback.call({ changes: 1 }, null); },
         all(sql, params, callback) {
           if (params[0] === "speko_agent_evaluation") {
             callback(null, [{
@@ -72,9 +74,12 @@ describe("Speko agent lifecycle audit", () => {
       },
     });
     adapter = {
+      async getAgent() { return { version_number: 5 }; },
       async getAgentDraft() {
         return { has_draft: true, stale: false, draft_version_number: 4 };
       },
+      async listAgentVersions() { return [{ version_number: 2, status: "live" }]; },
+      async listAgentVersions() { return [{ version_number: 2 }]; },
       async deployAgentDraft() {
         return { version_number: 5 };
       },
@@ -201,7 +206,7 @@ describe("Speko agent lifecycle audit", () => {
       .set("x-admin-token", adminToken)
       .send({ target_version_number: 2, confirm_live_rollback: "agent_1:2" });
 
-    assert.equal(response.status, 503);
+    assert.equal(response.status, 503, JSON.stringify(response.body));
     assert.deepEqual(events.map((event) => event.status), ["started", "uncertain"]);
     assert.equal(events[1].details.operation, "rollback");
     assert.equal(events[1].details.target_version, 2);

@@ -348,6 +348,26 @@ class EnhancedDatabase {
                 FOREIGN KEY(release_id) REFERENCES customer_agent_release_manifests(id) ON DELETE RESTRICT,
                 FOREIGN KEY(actor_id) REFERENCES customer_users(id) ON DELETE RESTRICT
             )`,
+            `CREATE TABLE IF NOT EXISTS customer_agent_release_approvals (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                release_id TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL,
+                decision TEXT NOT NULL CHECK(decision IN ('requested', 'approved', 'rejected')),
+                actor_id TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE RESTRICT,
+                FOREIGN KEY(release_id) REFERENCES customer_agent_release_manifests(id) ON DELETE RESTRICT,
+                FOREIGN KEY(actor_id) REFERENCES customer_users(id) ON DELETE RESTRICT
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_customer_agent_release_approvals_latest
+                ON customer_agent_release_approvals(organization_id, release_id, created_at DESC, id DESC)`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_approvals_no_update
+                BEFORE UPDATE ON customer_agent_release_approvals
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_approvals_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_agent_release_approvals_no_delete
+                BEFORE DELETE ON customer_agent_release_approvals
+                BEGIN SELECT RAISE(ABORT, 'customer_agent_release_approvals_are_immutable'); END`,
             `CREATE TRIGGER IF NOT EXISTS customer_agent_release_events_no_update
                 BEFORE UPDATE ON customer_agent_release_events
                 BEGIN SELECT RAISE(ABORT, 'customer_agent_release_events_are_immutable'); END`,
@@ -969,6 +989,113 @@ class EnhancedDatabase {
                 processed_at DATETIME,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
+
+            `CREATE TABLE IF NOT EXISTS speko_agent_release_manifests (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                created_by TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(agent_id, manifest_digest)
+            )`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_manifests_no_update
+                BEFORE UPDATE ON speko_agent_release_manifests
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_manifests_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_manifests_no_delete
+                BEFORE DELETE ON speko_agent_release_manifests
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_manifests_are_immutable'); END`,
+            `CREATE TABLE IF NOT EXISTS speko_agent_release_events (
+                id TEXT PRIMARY KEY,
+                release_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                actor_id TEXT,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(release_id) REFERENCES speko_agent_release_manifests(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TABLE IF NOT EXISTS speko_agent_release_approvals (
+                id TEXT PRIMARY KEY,
+                release_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL,
+                draft_version INTEGER NOT NULL,
+                dependency_fingerprint TEXT NOT NULL,
+                evaluation_evidence_json TEXT NOT NULL DEFAULT '[]',
+                approver_id TEXT,
+                approver_source TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'invalidated', 'expired')),
+                rejection_reason TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(release_id) REFERENCES speko_agent_release_manifests(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TABLE IF NOT EXISTS speko_agent_release_operations (
+                id TEXT PRIMARY KEY,
+                release_id TEXT,
+                agent_id TEXT NOT NULL,
+                manifest_digest TEXT,
+                draft_version INTEGER NOT NULL,
+                actor_id TEXT,
+                operation_type TEXT NOT NULL CHECK(operation_type IN ('deploy', 'rollback')),
+                status TEXT NOT NULL CHECK(status IN ('requested', 'validating', 'in_progress', 'succeeded', 'failed', 'outcome_unknown', 'reconciliation_required')),
+                provider_version INTEGER,
+                observed_live_version INTEGER,
+                error_code TEXT,
+                requested_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at DATETIME,
+                FOREIGN KEY(release_id) REFERENCES speko_agent_release_manifests(id) ON DELETE RESTRICT
+            )`,
+            `CREATE TABLE IF NOT EXISTS speko_agent_release_evaluations (
+                id TEXT PRIMARY KEY,
+                release_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL,
+                evaluation_suite_id TEXT,
+                evaluation_run_id TEXT NOT NULL,
+                test_case_id TEXT NOT NULL,
+                tested_version INTEGER NOT NULL,
+                outcome TEXT NOT NULL CHECK(outcome IN ('passed', 'failed', 'incomplete', 'inconclusive', 'infrastructure_failure')),
+                source TEXT NOT NULL CHECK(source = 'speko_simulated'),
+                verification_status TEXT NOT NULL CHECK(verification_status IN ('provider_verified', 'incomplete')),
+                evidence_json TEXT NOT NULL,
+                actor_id TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(agent_id, manifest_digest, evaluation_run_id),
+                FOREIGN KEY(release_id) REFERENCES speko_agent_release_manifests(id) ON DELETE RESTRICT
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_release_evaluations
+                ON speko_agent_release_evaluations(agent_id, release_id, tested_version, outcome)`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_evaluations_no_update
+                BEFORE UPDATE ON speko_agent_release_evaluations
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_evaluations_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_evaluations_no_delete
+                BEFORE DELETE ON speko_agent_release_evaluations
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_evaluations_are_immutable'); END`,
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_speko_release_operation_once
+                ON speko_agent_release_operations(agent_id, release_id, operation_type)
+                WHERE release_id IS NOT NULL`,
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_speko_one_active_release_operation
+                ON speko_agent_release_operations(agent_id)
+                WHERE status IN ('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required')`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_release_operations_status
+                ON speko_agent_release_operations(agent_id, status, requested_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_release_approvals_latest
+                ON speko_agent_release_approvals(agent_id, release_id, created_at DESC)`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_approvals_no_update
+                BEFORE UPDATE ON speko_agent_release_approvals
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_approvals_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_approvals_no_delete
+                BEFORE DELETE ON speko_agent_release_approvals
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_approvals_are_immutable'); END`,
+            `CREATE INDEX IF NOT EXISTS idx_speko_agent_release_events
+                ON speko_agent_release_events(agent_id, release_id, created_at DESC)`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_events_no_update
+                BEFORE UPDATE ON speko_agent_release_events
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_events_are_immutable'); END`,
+            `CREATE TRIGGER IF NOT EXISTS speko_agent_release_events_no_delete
+                BEFORE DELETE ON speko_agent_release_events
+                BEGIN SELECT RAISE(ABORT, 'speko_agent_release_events_are_immutable'); END`,
             `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_pending
                 ON speko_webhook_inbox(status, next_attempt_at, received_at)`,
             `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_session_sequence
