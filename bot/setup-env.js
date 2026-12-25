@@ -24,6 +24,7 @@ const SECTIONS = [
     comments: ['# API secret (must match API_SECRET on server)'],
     fields: [
       { key: 'API_SECRET', prompt: 'API Secret', defaultValue: 'change-me' },
+      { key: 'TELEGRAM_ADMIN_API_USER_TOKENS', prompt: 'Optional named-admin token map for release approvals (JSON)', defaultValue: '{}' },
     ],
   },
 ];

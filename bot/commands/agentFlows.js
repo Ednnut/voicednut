@@ -96,6 +96,8 @@ function createAgentFlowsMenu({
   fetchAgentDetails,
   fetchAgentVersions,
   fetchAgentOperations,
+  hasNamedReleaseApprovalToken,
+  recordReleaseApproval,
   fetchAgentCalls,
   fetchDraftSummary,
   previewAgentRelease,
@@ -135,6 +137,8 @@ function createAgentFlowsMenu({
     fetchAgentDetails,
     fetchAgentVersions,
     fetchAgentOperations,
+    hasNamedReleaseApprovalToken,
+    recordReleaseApproval,
     fetchAgentCalls,
     fetchDraftSummary,
     previewAgentRelease,
@@ -1630,6 +1634,106 @@ function createAgentFlowsMenu({
     }
   }
 
+  async function showReleaseReview(conversation, ctx, ensureActive, agent) {
+    const agentId = safeAgentId(agent);
+    let releasePreview;
+    try {
+      releasePreview = await previewAgentRelease(agentId);
+      ensureActive();
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await ctx.reply(formatApiError(error, 'Could not load the release preview'));
+      return;
+    }
+    if (!releasePreview?.release_id || !/^sha256:[a-f0-9]{64}$/.test(String(releasePreview.digest || ''))) {
+      await ctx.reply('The release preview did not include a valid immutable release identity. No approval action was offered.');
+      return;
+    }
+    const approval = releasePreview.approval || null;
+    const approvalAgeMs = Date.now() - Date.parse(approval?.created_at || '');
+    const approvalCurrent = approval?.status === 'approved'
+      && approval.manifest_digest === releasePreview.digest
+      && Number.isFinite(approvalAgeMs) && approvalAgeMs >= 0 && approvalAgeMs <= 24 * 60 * 60 * 1000;
+    const draftVersion = Number(releasePreview.manifest?.draft_revision?.version_number);
+    const liveVersion = Number(releasePreview.manifest?.draft_revision?.live_version_number);
+    const changes = Array.isArray(releasePreview.preview?.changes) ? releasePreview.preview.changes : [];
+    const evidence = Array.isArray(releasePreview.manifest?.evaluation_evidence)
+      ? releasePreview.manifest.evaluation_evidence : [];
+    const tokenAvailable = hasNamedReleaseApprovalToken(ctx.from?.id);
+    await ctx.reply([
+      `Release review · ${escape(agent.label || agentId)}`,
+      `Release: ${escape(releasePreview.release_id)}`,
+      `Digest: ${escape(releasePreview.digest)}`,
+      `Draft v${Number.isSafeInteger(draftVersion) ? draftVersion : 'unknown'} · live v${Number.isSafeInteger(liveVersion) ? liveVersion : 'unknown'}`,
+      `Risk: ${escape(releasePreview.preview?.risk || 'unknown')} · ${changes.length} visible change(s)`,
+      ...changes.slice(0, 12).map((change) => `• ${escape(change.risk || 'unknown')} ${escape(change.category || 'configuration')}: ${escape(change.path || 'field')}`),
+      `Dependencies: ${escape(releasePreview.dependency_versioning || 'unverified')} versioning; current drift is checked again before deployment.`,
+      `Evaluation evidence: ${evidence.length} item(s); operator-attested evidence is not provider-verified.`,
+      `Approval: ${escape(approval?.status || 'not approved')}${approval?.approver_id ? ` by ${escape(approval.approver_id)}` : ''}${approvalCurrent ? ' · current' : ''}`,
+      ...(!tokenAvailable ? ['This Telegram account has no mapped named-admin token; approval must be recorded by an authorized named administrator.'] : []),
+    ].join('\n'));
+
+    const action = await askOptionWithButtons(
+      conversation,
+      ctx,
+      'Review the exact release identity above. Approval and deployment are separate actions; approving here never deploys.',
+      [
+        { id: 'refresh', label: '🔄 Refresh release review' },
+        ...(tokenAvailable && !approvalCurrent && releasePreview.preview?.risk !== 'blocking'
+          ? [{ id: 'approve', label: '✅ Approve this exact release' }]
+          : []),
+        ...(tokenAvailable && approval?.status !== 'rejected'
+          ? [{ id: 'reject', label: '🛑 Reject this exact release' }]
+          : []),
+        { id: 'back', label: '⬅️ Back' },
+      ],
+      { prefix: 'agent-flow-release-review', columns: 1, ensureActive },
+    );
+    ensureActive();
+    if (!action?.id || action.id === 'back') return;
+    if (action.id === 'refresh') return showReleaseReview(conversation, ctx, ensureActive, agent);
+    if (action.id !== 'approve' && action.id !== 'reject') return;
+    if (!tokenAvailable || typeof ctx.from?.id !== 'number' || !Number.isSafeInteger(ctx.from.id)) {
+      await ctx.reply('A verified Telegram user ID and mapped named-admin token are required. No approval was recorded.');
+      return;
+    }
+    let rejectionReason;
+    if (action.id === 'reject') {
+      rejectionReason = await promptText(conversation, ctx, 'Enter a brief reason for rejecting this release (up to 500 characters).', {
+        ensureActive,
+        parse: (value) => {
+          const reason = String(value || '').trim();
+          if (!reason || reason.length > 500) throw new Error('Enter a rejection reason from 1 to 500 characters.');
+          return reason;
+        },
+      });
+      ensureActive();
+      if (!rejectionReason) return;
+    }
+    const decision = action.id === 'approve' ? 'approved' : 'rejected';
+    const confirmed = await confirm(conversation, ctx,
+      `${decision === 'approved' ? 'Approve' : 'Reject'} release ${releasePreview.release_id} with digest ${releasePreview.digest}? This records an approval decision only and does not deploy.`,
+      ensureActive);
+    ensureActive();
+    if (!confirmed) return;
+    try {
+      const approvalTask = () => recordReleaseApproval(agentId, releasePreview.release_id, {
+        decision,
+        manifest_digest: releasePreview.digest,
+        ...(rejectionReason ? { rejection_reason: rejectionReason } : {}),
+      }, String(ctx.from.id));
+      const result = await (typeof conversation.external === 'function'
+        ? conversation.external(approvalTask)
+        : approvalTask());
+      ensureActive();
+      const approver = result?.approval?.approver_id;
+      await ctx.reply(`${decision === 'approved' ? '✅ Approval recorded' : '🛑 Release rejection recorded'}${approver ? ` by ${escape(approver)}` : ''} for ${escape(releasePreview.release_id)}. No deployment was started; reopen Deploy only after a separate review.`);
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await ctx.reply(formatApiError(error, `Could not ${decision === 'approved' ? 'approve' : 'reject'} the release`));
+    }
+  }
+
   async function showAgentSessions(conversation, ctx, ensureActive, agent) {
     let cursor = null;
     let nextCursor = null;
@@ -3095,6 +3199,7 @@ function createAgentFlowsMenu({
           { id: 'evaluations', label: '🧪 Evaluations & CLI commands' },
           { id: 'sessions', label: '📞 Recent sessions' },
           { id: 'version-health', label: '🧾 Version health comparison' },
+          { id: 'release-review', label: '🔎 Review or approve release' },
           { id: 'history', label: '🕘 Deployment history' },
           { id: 'workflow', label: '🧭 Edit workflow in Speko' },
           { id: 'monitoring', label: '📊 Monitoring & test cases' },
@@ -3134,6 +3239,8 @@ function createAgentFlowsMenu({
         await showAgentSessions(conversation, ctx, ensureActive, agent);
       } else if (action?.id === 'version-health') {
         await showVersionHealth(conversation, ctx, ensureActive, agent, linkedScripts);
+      } else if (action?.id === 'release-review') {
+        await showReleaseReview(conversation, ctx, ensureActive, agent);
       } else if (action?.id === 'history') {
         await showLifecycleHistory(conversation, ctx, ensureActive, agent);
       } else if (action?.id === 'workflow') {

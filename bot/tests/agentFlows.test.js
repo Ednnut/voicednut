@@ -8,6 +8,8 @@ const REQUIRED_FUNCTIONS = [
   'fetchAgentDetails',
   'fetchAgentVersions',
   'fetchAgentOperations',
+  'hasNamedReleaseApprovalToken',
+  'recordReleaseApproval',
   'fetchAgentCalls',
   'fetchDraftSummary',
   'fetchVoiceCatalog',
@@ -63,6 +65,13 @@ function createHarness(overrides = {}) {
   dependencies.fetchAgentOperations = async (_agentId, limit, offset) => {
     calls.push({ type: 'agent-operations', limit, offset });
     return overrides.agentOperations || [];
+  };
+  dependencies.hasNamedReleaseApprovalToken = (telegramUserId) =>
+    Boolean(overrides.namedApprovalToken) && Number(telegramUserId) === 123456789;
+  dependencies.recordReleaseApproval = async (agentId, releaseId, payload, telegramUserId) => {
+    calls.push({ type: 'release-approval', agentId, releaseId, payload, telegramUserId });
+    if (overrides.releaseApprovalError) throw overrides.releaseApprovalError;
+    return overrides.releaseApproval || { approval: { approver_id: 'reviewer' } };
   };
   dependencies.fetchDraftSummary = async () => {
     calls.push('fetchDraftSummary');
@@ -146,7 +155,7 @@ function createHarness(overrides = {}) {
   dependencies.getCallScriptLifecycleState = () => 'Draft';
 
   const menu = createAgentFlowsMenu(dependencies);
-  const ctx = { reply: async (message) => replies.push(message) };
+  const ctx = { from: { id: overrides.telegramUserId ?? 123456789 }, reply: async (message) => replies.push(message) };
   return { menu, ctx, calls, replies };
 }
 
@@ -400,6 +409,52 @@ async function runTest(name, test) {
     assert.ok(harness.replies.some((reply) => reply.includes('rollback from v2 · succeeded')));
     assert.ok(harness.replies.some((reply) => reply.includes('deployment · release release-42 · succeeded')));
     assert.ok(harness.calls.some((call) => call?.type === 'agent-operations' && call.limit === 100 && call.offset === 0));
+  });
+
+  await runTest('named approver can approve the exact release from Agent Flows without deploying', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'release-review' }, { id: 'approve' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      namedApprovalToken: true,
+      releasePreview: {
+        release_id: 'release-approval-42',
+        digest: `sha256:${'a'.repeat(64)}`,
+        dependency_versioning: 'unverified',
+        manifest: { draft_revision: { version_number: 4, live_version_number: 3 }, evaluation_evidence: [] },
+        preview: { risk: 'medium', changes: [{ risk: 'medium', category: 'voice', path: 'voice' }] },
+        approval: { status: 'pending' },
+      },
+    });
+    await harness.menu({ external: async (task) => task() }, harness.ctx);
+    const approval = harness.calls.find((call) => call?.type === 'release-approval');
+    assert.equal(approval.agentId, 'agent-1');
+    assert.equal(approval.releaseId, 'release-approval-42');
+    assert.equal(approval.payload.decision, 'approved');
+    assert.equal(approval.payload.manifest_digest, `sha256:${'a'.repeat(64)}`);
+    assert.equal(approval.telegramUserId, '123456789');
+    assert.equal(harness.calls.some((call) => call?.type === 'deploy'), false);
+    assert.ok(harness.replies.some((reply) => reply.includes('No deployment was started')));
+  });
+
+  await runTest('release review does not offer approval without a mapped named-admin token', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'release-review' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      releasePreview: {
+        release_id: 'release-no-named-token',
+        digest: `sha256:${'b'.repeat(64)}`,
+        manifest: { draft_revision: { version_number: 4, live_version_number: 3 }, evaluation_evidence: [] },
+        preview: { risk: 'low', changes: [] },
+        approval: { status: 'pending' },
+      },
+    });
+    await harness.menu({}, harness.ctx);
+    const reviewMenu = harness.calls.find((call) => call?.type === 'menu' && call.prefix === 'agent-flow-release-review');
+    assert.equal(reviewMenu.optionIds.includes('approve'), false);
+    assert.equal(harness.calls.some((call) => call?.type === 'release-approval'), false);
+    assert.ok(harness.replies.some((reply) => reply.includes('no mapped named-admin token')));
   });
 
   await runTest('linked script review pages evaluation history for an older pinned version', async () => {

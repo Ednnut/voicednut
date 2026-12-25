@@ -1515,6 +1515,30 @@ async function fetchSpekoAgentOperations(agentId, limit = 100, offset = 0) {
   return data.operations;
 }
 
+function hasNamedSpekoReleaseApprovalToken(telegramUserId) {
+  const normalizedUserId = String(telegramUserId || '');
+  return /^\d{1,20}$/.test(normalizedUserId)
+    && typeof config.admin.namedApiTokensByTelegramUserId?.[normalizedUserId] === 'string';
+}
+
+async function recordSpekoReleaseApproval(agentId, releaseId, payload, telegramUserId) {
+  const normalizedUserId = String(telegramUserId || '');
+  const token = config.admin.namedApiTokensByTelegramUserId?.[normalizedUserId];
+  if (!/^\d{1,20}$/.test(normalizedUserId) || typeof token !== 'string' || token.length < 32) {
+    const error = new Error('A named administrator token is not configured for this Telegram account.');
+    error.code = 'named_admin_approval_token_unavailable';
+    throw error;
+  }
+  return scriptsApiRequest({
+    method: 'post',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/approval`,
+    data: payload,
+    headers: { 'x-admin-token': token },
+    includeRequestId: true,
+    retry: { retries: 0 },
+  });
+}
+
 async function fetchSpekoAgentCalls(agentId, cursor, since) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -4623,6 +4647,8 @@ const agentFlowsMenu = createAgentFlowsMenu({
   fetchAgentDetails: fetchSpekoAgentDetails,
   fetchAgentVersions: fetchSpekoAgentVersions,
   fetchAgentOperations: fetchSpekoAgentOperations,
+  hasNamedReleaseApprovalToken: hasNamedSpekoReleaseApprovalToken,
+  recordReleaseApproval: recordSpekoReleaseApproval,
   fetchAgentCalls: fetchSpekoAgentCalls,
   fetchDraftSummary: fetchSpekoAgentDraftSummary,
   previewAgentRelease: previewSpekoAgentRelease,

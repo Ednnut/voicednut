@@ -24,6 +24,22 @@ if (!adminApiToken || !apiHmacSecret) {
 }
 
 const scriptsApiUrl = process.env.SCRIPTS_API_URL || process.env.TEMPLATES_API_URL || process.env.API_URL;
+function parseTelegramNamedAdminTokens(rawValue) {
+  if (!rawValue) return {};
+  try {
+    const parsed = JSON.parse(rawValue);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter(([telegramUserId, token]) =>
+      /^\d{1,20}$/.test(telegramUserId) && typeof token === 'string' && token.length >= 32,
+    ));
+  } catch (_error) {
+    console.warn('TELEGRAM_ADMIN_API_USER_TOKENS must be a JSON object mapping Telegram user IDs to named admin tokens');
+    return {};
+  }
+}
+const namedAdminTokensByTelegramUserId = parseTelegramNamedAdminTokens(
+  process.env.TELEGRAM_ADMIN_API_USER_TOKENS,
+);
 function resolveMiniAppUrl() {
   const explicit = String(process.env.MINI_APP_URL || '').trim();
   if (explicit) return explicit;
@@ -54,7 +70,8 @@ module.exports = {
   admin: {
     userId: process.env.ADMIN_TELEGRAM_ID,
     username: process.env.ADMIN_TELEGRAM_USERNAME,
-    apiToken: adminApiToken
+    apiToken: adminApiToken,
+    namedApiTokensByTelegramUserId: namedAdminTokensByTelegramUserId,
   },
   apiUrl: process.env.API_URL,
   botToken: process.env.BOT_TOKEN,
