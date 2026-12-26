@@ -427,6 +427,27 @@ async function runTest(name, test) {
     assert.equal(harness.calls.some((call) => call?.type === 'deploy' || call?.type === 'rollback'), false);
   });
 
+  await runTest('rollback reconciliation does not offer an unverifiable not-applied outcome', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'resume' }, { id: 'uncertain-0' }, { id: 'unresolved' }],
+      selectionResults: [{ item: { id: 'agent-1', label: 'Support agent' } }],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      lifecycleEvents: [{ status: 'uncertain', timestamp: '2026-12-20T10:00:00Z',
+        details: { agent_id: 'agent-1', operation: 'rollback', target_version: 2, request_id: 'rollback-req' } }],
+      profile: { version_number: 6 },
+      versions: [{ version_number: 6, status: 'live' }],
+      draftSummary: { has_draft: false },
+    });
+    await harness.menu({}, harness.ctx);
+    const outcomeMenu = harness.calls.find((call) => call?.prefix === 'agent-flow-reconcile-outcome');
+    assert.ok(outcomeMenu);
+    assert.ok(outcomeMenu.optionIds.includes('confirmed_succeeded'));
+    assert.ok(outcomeMenu.optionIds.includes('unresolved'));
+    assert.equal(outcomeMenu.optionIds.includes('confirmed_not_applied'), false);
+    assert.equal(harness.calls.filter((call) => call?.type === 'reconciliation-record').length, 1);
+    assert.equal(harness.calls.some((call) => call?.type === 'rollback'), false);
+  });
+
   await runTest('version health exports linked script impact without call or prompt data', async () => {
     const harness = createHarness({
       actions: [{ id: 'browse' }, { id: 'version-health' }, { id: 'export' }, { id: 'back' }, { id: 'back' }],
