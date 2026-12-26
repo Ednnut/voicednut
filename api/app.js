@@ -26304,12 +26304,15 @@ app.get("/admin/speko/agents/:agentId/rollback-preview/:targetVersion", requireA
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) || !Number.isSafeInteger(targetVersion) || targetVersion < 1) {
     return res.status(400).json({ success: false, error: "speko_invalid_rollback_preview" });
   }
+  if (typeof db?.db?.get !== "function") {
+    return res.status(503).json({ success: false, error: "speko_agent_operation_state_unavailable" });
+  }
   try {
     const adapter = getSpekoVoiceAdapter();
     const [versionsResult, liveAgent, activeOperation] = await Promise.all([
       adapter.listAgentVersions(agentId),
       adapter.getAgent(agentId),
-      typeof db?.db?.get === "function" ? getActiveSpekoReleaseOperation(agentId) : null,
+      getActiveSpekoReleaseOperation(agentId),
     ]);
     const versions = Array.isArray(versionsResult) ? versionsResult : versionsResult?.versions;
     if (!Array.isArray(versions)) return res.status(502).json({ success: false, error: "speko_agent_versions_invalid_response" });

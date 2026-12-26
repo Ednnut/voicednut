@@ -795,6 +795,19 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(invalid.status, 400);
   });
 
+  it("fails closed when rollback preview cannot inspect durable operation state", async () => {
+    const originalGet = database.get;
+    database.get = undefined;
+    try {
+      const response = await request(app).get("/admin/speko/agents/agent_1/rollback-preview/2")
+        .set("x-admin-token", token);
+      assert.equal(response.status, 503);
+      assert.equal(response.body.error, "speko_agent_operation_state_unavailable");
+    } finally {
+      database.get = originalGet;
+    }
+  });
+
   it("includes draft updates in operation history and blocks rollback preview while one is unresolved", async () => {
     const id = await addActiveDraftUpdateOperation("history-active-draft-update");
     try {
