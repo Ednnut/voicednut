@@ -25676,16 +25676,22 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
     return res.status(400).json({ success: false, error: "speko_invalid_reconciliation_version" });
   }
   let draftUpdateOperation = null;
+  let rollbackOperation = null;
   if (typeof db?.db?.get === "function") {
     try {
       draftUpdateOperation = await new Promise((resolve, reject) => db.db.get(`SELECT id, status, expected_draft_version
         FROM speko_agent_draft_update_operations WHERE id = ? AND agent_id = ?`, [requestId, agentId],
       (error, row) => error ? reject(error) : resolve(row || null)));
+      if (!draftUpdateOperation) {
+        rollbackOperation = await new Promise((resolve, reject) => db.db.get(`SELECT id, status, provider_version
+          FROM speko_agent_release_operations WHERE id = ? AND agent_id = ? AND operation_type = 'rollback'`,
+        [requestId, agentId], (error, row) => error ? reject(error) : resolve(row || null)));
+      }
     } catch (error) {
-      console.error("Failed to inspect draft update before reconciliation:", {
-        code: error?.code || "speko_agent_draft_operation_read_failed",
+      console.error("Failed to inspect operation before reconciliation:", {
+        code: error?.code || "speko_agent_operation_read_failed",
       });
-      return res.status(503).json({ success: false, error: "speko_agent_draft_operation_read_failed" });
+      return res.status(503).json({ success: false, error: "speko_agent_operation_read_failed" });
     }
   }
   if (draftUpdateOperation) {
@@ -25707,6 +25713,49 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
       }
     }
   }
+  let rollbackVersionHistoryVerified = false;
+  if (rollbackOperation) {
+    if (!new Set(["outcome_unknown", "reconciliation_required", "in_progress", "requested", "validating"])
+      .has(rollbackOperation.status)) {
+      return res.status(409).json({ success: false, error: "speko_agent_rollback_operation_not_reconcilable" });
+    }
+    if (outcome === "confirmed_not_applied") {
+      return res.status(409).json({ success: false, error: "speko_rollback_not_applied_unverifiable" });
+    }
+    if (outcome === "confirmed_succeeded") {
+      if (observedLiveVersion === undefined) {
+        return res.status(400).json({ success: false, error: "speko_reconciliation_live_version_required" });
+      }
+      const expectedVersion = Number(rollbackOperation.provider_version);
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+        return res.status(409).json({ success: false, error: "speko_rollback_expected_version_unavailable" });
+      }
+      let liveAgent;
+      let versionHistoryResult;
+      try {
+        const adapter = getSpekoVoiceAdapter();
+        [liveAgent, versionHistoryResult] = await Promise.all([
+          adapter.getAgent(agentId), adapter.listAgentVersions(agentId),
+        ]);
+      } catch (error) {
+        console.error("Failed to verify rollback before reconciliation:", {
+          code: error?.code || "speko_rollback_reconciliation_verification_failed",
+        });
+        return res.status(503).json({ success: false, error: "speko_rollback_reconciliation_verification_failed" });
+      }
+      const currentVersion = Number(liveAgent?.version_number ?? liveAgent?.live_version_number ?? liveAgent?.version?.number);
+      const versions = Array.isArray(versionHistoryResult)
+        ? versionHistoryResult
+        : Array.isArray(versionHistoryResult?.versions) ? versionHistoryResult.versions : null;
+      rollbackVersionHistoryVerified = Array.isArray(versions)
+        && versions.some((entry) => Number(entry?.version_number) === expectedVersion);
+      if (currentVersion !== expectedVersion || observedLiveVersion !== currentVersion || !rollbackVersionHistoryVerified) {
+        return res.status(409).json({ success: false, error: "speko_rollback_reconciliation_unverified",
+          observed_live_version: Number.isSafeInteger(currentVersion) ? currentVersion : null,
+          provider_version_history_verified: rollbackVersionHistoryVerified });
+      }
+    }
+  }
   const saved = await recordSpekoAgentLifecycleEvent(req, "reconciled", {
     operation: "reconcile",
     agentId,
@@ -25714,6 +25763,9 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
     reconciliationOutcome: outcome,
     observedLiveVersion,
     observedDraftVersion,
+    ...(rollbackOperation && outcome === "confirmed_succeeded"
+      ? { providerVersionHistoryVerified: rollbackVersionHistoryVerified }
+      : {}),
   });
   if (!saved) return res.status(503).json({ success: false, error: "speko_lifecycle_reconciliation_store_failed" });
   const operationStatus = outcome === "confirmed_succeeded" ? "succeeded"
@@ -25892,6 +25944,7 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
         "reconciliation_outcome",
         "observed_live_version",
         "observed_draft_version",
+        "provider_version_history_verified",
         "error_code",
       ]);
       const allowedDraftFields = new Set([
@@ -25936,6 +25989,8 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
           safeDetails[field] = details[field];
         } else if (field === "release_gate_passed" && details[field] === true) {
           safeDetails[field] = true;
+        } else if (field === "provider_version_history_verified" && typeof details[field] === "boolean") {
+          safeDetails[field] = details[field];
         } else if (field === "evaluation_report_id"
           && typeof details[field] === "string"
           && /^[A-Za-z0-9._:-]{1,128}$/.test(details[field])) {

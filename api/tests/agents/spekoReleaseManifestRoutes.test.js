@@ -754,6 +754,16 @@ describe("SPEKO release manifest routes", () => {
       .send({ target_version_number: 3, confirm_live_rollback: "agent_1:3" });
     assert.equal(blockedRetry.status, 409);
     assert.equal(__testables.getReleaseTestRollbackCalls(), rollbackCallsBefore + 1);
+    const unverified = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+      .set("x-admin-token", token)
+      .send({ related_request_id: "rollback-op-uncertain", outcome: "confirmed_succeeded", observed_live_version: 6 });
+    assert.equal(unverified.status, 409);
+    assert.equal(unverified.body.error, "speko_rollback_reconciliation_unverified");
+    const notApplied = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+      .set("x-admin-token", token)
+      .send({ related_request_id: "rollback-op-uncertain", outcome: "confirmed_not_applied", observed_live_version: 5 });
+    assert.equal(notApplied.status, 409);
+    assert.equal(notApplied.body.error, "speko_rollback_not_applied_unverifiable");
     __testables.setReleaseTestRollbackVerificationFails(false);
     const reconciled = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
       .set("x-admin-token", token)

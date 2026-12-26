@@ -60,6 +60,7 @@ describe("Speko agent lifecycle audit", () => {
                 release_id: "release_1",
                 operation_id: "deploy-op-1",
                 manifest_digest: `sha256:${"a".repeat(64)}`,
+                provider_version_history_verified: true,
                 evaluation_report_id: "eval-4",
                 release_checks: { draft_diff_reviewed: true, unexpected: true },
                 script_bindings: [
@@ -237,6 +238,7 @@ describe("Speko agent lifecycle audit", () => {
         release_id: "release_1",
         operation_id: "deploy-op-1",
         manifest_digest: `sha256:${"a".repeat(64)}`,
+        provider_version_history_verified: true,
         evaluation_report_id: "eval-4",
         release_checks: { draft_diff_reviewed: true },
         script_bindings: [{ script_id: "script_1", version: null, lifecycle_state: "live" }],
