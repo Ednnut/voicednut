@@ -795,6 +795,28 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(invalid.status, 400);
   });
 
+  it("includes draft updates in operation history and blocks rollback preview while one is unresolved", async () => {
+    const id = await addActiveDraftUpdateOperation("history-active-draft-update");
+    try {
+      const history = await request(app).get("/admin/speko/agents/agent_1/operations?limit=100")
+        .set("x-admin-token", token);
+      assert.equal(history.status, 200);
+      const draftOperation = history.body.operations.find((operation) => operation.id === id);
+      assert.ok(draftOperation);
+      assert.equal(draftOperation.operation_type, "draft_update");
+      assert.equal(draftOperation.status, "outcome_unknown");
+
+      const preview = await request(app).get("/admin/speko/agents/agent_1/rollback-preview/2")
+        .set("x-admin-token", token);
+      assert.equal(preview.status, 200);
+      assert.equal(preview.body.preview.blocked, true);
+      assert.equal(preview.body.preview.active_operation.id, id);
+      assert.equal(preview.body.preview.active_operation.operation_type, "draft_update");
+    } finally {
+      await finishDraftUpdateOperation(id);
+    }
+  });
+
   it("serializes concurrent rollback requests across distinct API request IDs", async () => {
     let rollbackCalls = 0;
     let markStarted;

@@ -24645,11 +24645,22 @@ app.get("/admin/speko/agents/:agentId/operations", requireAdminToken, async (req
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query.offset, 10) || 0));
   try {
     const operations = await new Promise((resolve, reject) => db.db.all(`SELECT id, release_id, agent_id,
-      manifest_digest, draft_version,
-      CASE WHEN operation_type = 'rollback' THEN draft_version ELSE NULL END AS target_version,
-      actor_id, operation_type, status, provider_version,
-      observed_live_version, error_code, requested_at, completed_at FROM speko_agent_release_operations
-      WHERE agent_id = ? ORDER BY requested_at DESC, rowid DESC LIMIT ? OFFSET ?`, [req.params.agentId, limit, offset],
+      manifest_digest, draft_version, target_version, actor_id, operation_type, status, provider_version,
+      observed_live_version, error_code, requested_at, completed_at FROM (
+        SELECT id, release_id, agent_id, manifest_digest, draft_version,
+          CASE WHEN operation_type = 'rollback' THEN draft_version ELSE NULL END AS target_version,
+          actor_id, operation_type, status, provider_version, observed_live_version, error_code,
+          requested_at, completed_at, rowid AS sort_rowid
+        FROM speko_agent_release_operations WHERE agent_id = ?
+        UNION ALL
+        SELECT id, NULL AS release_id, agent_id, NULL AS manifest_digest,
+          COALESCE(resulting_draft_version, expected_draft_version) AS draft_version,
+          NULL AS target_version, actor_id, 'draft_update' AS operation_type, status,
+          NULL AS provider_version, NULL AS observed_live_version, error_code,
+          requested_at, completed_at, rowid AS sort_rowid
+        FROM speko_agent_draft_update_operations WHERE agent_id = ?
+      ) ORDER BY requested_at DESC, sort_rowid DESC LIMIT ? OFFSET ?`,
+    [req.params.agentId, req.params.agentId, limit, offset],
     (error, rows) => error ? reject(error) : resolve(rows || [])));
     return res.set("Cache-Control", "no-store").json({ success: true, operations, pagination: { limit, offset } });
   } catch (_error) {
@@ -26289,9 +26300,10 @@ app.get("/admin/speko/agents/:agentId/rollback-preview/:targetVersion", requireA
   }
   try {
     const adapter = getSpekoVoiceAdapter();
-    const [versionsResult, liveAgent] = await Promise.all([
+    const [versionsResult, liveAgent, activeOperation] = await Promise.all([
       adapter.listAgentVersions(agentId),
       adapter.getAgent(agentId),
+      typeof db?.db?.get === "function" ? getActiveSpekoReleaseOperation(agentId) : null,
     ]);
     const versions = Array.isArray(versionsResult) ? versionsResult : versionsResult?.versions;
     if (!Array.isArray(versions)) return res.status(502).json({ success: false, error: "speko_agent_versions_invalid_response" });
@@ -26305,6 +26317,8 @@ app.get("/admin/speko/agents/:agentId/rollback-preview/:targetVersion", requireA
       target_status: targetStatus,
       target_created_at: target.created_at || target.createdAt || null,
       current_live_version: liveVersion,
+      active_operation: activeOperation,
+      blocked: Boolean(activeOperation),
       expected_result: "Rollback creates a new live provider version; historical versions and current unversioned dependencies are not reverted.",
       dependencies: {
         tools: Array.isArray(liveAgent?.tools) ? liveAgent.tools.map((item) => String(item?.name || item?.id || "tool").slice(0, 100)) : [],
@@ -26488,21 +26502,6 @@ app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req,
       operation_id: operationId,
       request_id: operationId,
     });
-  }
-});
-
-app.get("/admin/speko/agents/:agentId/operations", requireAdminToken, async (req, res) => {
-  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
-  const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query.offset, 10) || 0));
-  try {
-    const operations = await new Promise((resolve, reject) => db.db.all(`SELECT id, release_id, agent_id,
-      manifest_digest, draft_version AS target_version, actor_id, operation_type, status, provider_version,
-      observed_live_version, error_code, requested_at, completed_at
-      FROM speko_agent_release_operations WHERE agent_id = ? ORDER BY requested_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-    [req.params.agentId, limit, offset], (error, rows) => error ? reject(error) : resolve(rows || [])));
-    return res.set("Cache-Control", "no-store").json({ success: true, operations, pagination: { limit, offset } });
-  } catch (_error) {
-    return res.status(500).json({ success: false, error: "speko_agent_operations_read_failed" });
   }
 });
 

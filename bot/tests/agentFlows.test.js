@@ -355,6 +355,25 @@ async function runTest(name, test) {
     assert.ok(harness.replies.some((reply) => reply.includes('Current observed dependencies: tools 1 · knowledge bases 0 · workflows 1')));
   });
 
+  await runTest('rollback stops before confirmation when operation history contains an unresolved operation', async () => {
+    const harness = createHarness({
+      actions: [{ id: 'browse' }, { id: 'rollback' }, { id: 'back' }, { id: 'back' }],
+      selectionResults: [
+        { item: { id: 'agent-1', label: 'Support agent' } },
+        { item: { version: 2, status: 'historical' } },
+      ],
+      catalog: { agents: [{ id: 'agent-1', label: 'Support agent' }] },
+      versions: [{ version_number: 2, status: 'historical' }],
+      agentOperations: [{ id: 'draft-op-1', operation_type: 'draft_update', status: 'outcome_unknown' }],
+      profile: { version_number: 3, tools: [] },
+    });
+    await harness.menu({}, harness.ctx);
+    assert.equal(harness.calls.some((call) => call?.type === 'rollback'), false);
+    assert.equal(harness.calls.some((call) => call?.type === 'agent-operations' && call.limit === 100), true);
+    assert.ok(harness.replies.some((reply) => reply.includes('draft_update · outcome_unknown · draft-op-1')));
+    assert.ok(harness.replies.some((reply) => reply.includes('Rollback is blocked until the unresolved operation is reconciled')));
+  });
+
   await runTest('session listing exposes a clear next-page count and loaded date range', async () => {
     const harness = createHarness({
       actions: [

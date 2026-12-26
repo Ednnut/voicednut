@@ -2931,6 +2931,18 @@ function createAgentFlowsMenu({
     ensureActive();
     if (!selection?.item) return;
     const targetVersion = selection.item.version;
+    let operationHistory;
+    try {
+      operationHistory = await fetchAgentOperations(agentId, 100, 0);
+      ensureActive();
+      if (!Array.isArray(operationHistory)) throw new Error('Speko returned an invalid operation history list.');
+    } catch (error) {
+      rethrowIfCancelled(error);
+      await ctx.reply(formatApiError(error, 'Could not verify current operation state before rollback'));
+      return;
+    }
+    const activeStatuses = new Set(['requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required']);
+    const activeOperation = operationHistory.find((operation) => activeStatuses.has(String(operation?.status || '')));
     let currentAgent = null;
     try {
       currentAgent = await fetchAgentDetails(agentId);
@@ -2958,11 +2970,14 @@ function createAgentFlowsMenu({
     await ctx.reply([
       `Rollback preview · ${escape(agent.label || agentId)}`,
       `Target: v${targetVersion} · current live: ${Number.isSafeInteger(currentVersion) ? `v${currentVersion}` : 'unconfirmed'}`,
+      ...(activeOperation ? [`Current operation: ${escape(activeOperation.operation_type || 'operation')} · ${escape(activeOperation.status)} · ${escape(activeOperation.id || 'ID unavailable')}`] : ['Current operation state: no unresolved SPEKO operation observed.']),
       changedFields.length ? `Visible configuration fields changing: ${escape(changedFields.slice(0, 12).join(', '))}${changedFields.length > 12 ? '…' : ''}` : 'Configuration diff is unavailable from the provider version records.',
       currentDependencies.length ? `Current observed dependencies: ${currentDependencies.join(' · ')}` : 'Current dependency details are not included in the provider response.',
       'Tools and some knowledge/webhook settings are not frozen with agent versions and will use their current provider configuration.',
       'Restore creates a new live version; previous versions remain available.',
+      ...(activeOperation ? ['Rollback is blocked until the unresolved operation is reconciled. No confirmation or provider request was made.'] : []),
     ].join('\n'));
+    if (activeOperation) return;
     const approved = await confirm(
       conversation,
       ctx,
