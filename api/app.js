@@ -25756,40 +25756,51 @@ app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminTo
       }
     }
   }
-  const saved = await recordSpekoAgentLifecycleEvent(req, "reconciled", {
-    operation: "reconcile",
-    agentId,
-    relatedRequestId: requestId,
-    reconciliationOutcome: outcome,
-    observedLiveVersion,
-    observedDraftVersion,
-    ...(rollbackOperation && outcome === "confirmed_succeeded"
-      ? { providerVersionHistoryVerified: rollbackVersionHistoryVerified }
-      : {}),
-  });
-  if (!saved) return res.status(503).json({ success: false, error: "speko_lifecycle_reconciliation_store_failed" });
   const operationStatus = outcome === "confirmed_succeeded" ? "succeeded"
     : outcome === "confirmed_not_applied" ? "failed" : "reconciliation_required";
-  if (draftUpdateOperation) {
-    const changed = await updateDraftUpdateOperation(db.db, requestId, agentId, operationStatus, {
-      resultingDraftVersion: observedDraftVersion ?? null,
-      errorCode: outcome === "confirmed_not_applied" ? "speko_agent_draft_update_not_applied" : null,
-    }).catch((error) => {
-      console.error("Failed to persist draft update reconciliation:", {
-        code: error?.code || "speko_agent_draft_reconciliation_failed",
+  const transactionDb = (draftUpdateOperation || rollbackOperation) && typeof db?.db?.run === "function" ? db.db : null;
+  if (transactionDb) {
+    try {
+      await new Promise((resolve, reject) => transactionDb.run("BEGIN IMMEDIATE", (error) => error ? reject(error) : resolve()));
+      const saved = await recordSpekoAgentLifecycleEvent(req, "reconciled", {
+        operation: "reconcile", agentId, relatedRequestId: requestId,
+        reconciliationOutcome: outcome, observedLiveVersion, observedDraftVersion,
+        ...(rollbackOperation && outcome === "confirmed_succeeded"
+          ? { providerVersionHistoryVerified: rollbackVersionHistoryVerified } : {}),
       });
-      return false;
+      if (!saved) throw Object.assign(new Error("lifecycle audit store failed"), { code: "speko_lifecycle_reconciliation_store_failed" });
+      if (draftUpdateOperation) {
+        const changed = await updateDraftUpdateOperation(transactionDb, requestId, agentId, operationStatus, {
+          resultingDraftVersion: observedDraftVersion ?? null,
+          errorCode: outcome === "confirmed_not_applied" ? "speko_agent_draft_update_not_applied" : null,
+        });
+        if (!changed) throw Object.assign(new Error("draft operation changed during reconciliation"), { code: "speko_agent_draft_reconciliation_failed" });
+      }
+      if (rollbackOperation) {
+        const changed = await new Promise((resolve, reject) => transactionDb.run(`UPDATE speko_agent_release_operations
+          SET status = ?, observed_live_version = COALESCE(?, observed_live_version),
+              completed_at = CASE WHEN ? IN ('succeeded', 'failed') THEN CURRENT_TIMESTAMP ELSE completed_at END
+          WHERE id = ? AND agent_id = ? AND operation_type = 'rollback'
+            AND status IN ('outcome_unknown', 'reconciliation_required', 'in_progress')`,
+        [operationStatus, observedLiveVersion ?? null, operationStatus, requestId, agentId],
+        function onRun(error) { error ? reject(error) : resolve(this.changes > 0); }));
+        if (!changed) throw Object.assign(new Error("rollback operation changed during reconciliation"), { code: "speko_agent_rollback_reconciliation_failed" });
+      }
+      await new Promise((resolve, reject) => transactionDb.run("COMMIT", (error) => error ? reject(error) : resolve()));
+    } catch (error) {
+      await new Promise((resolve) => transactionDb.run("ROLLBACK", () => resolve())).catch(() => {});
+      console.error("Failed to persist lifecycle reconciliation atomically:", {
+        code: error?.code || "speko_lifecycle_reconciliation_store_failed",
+      });
+      return res.status(503).json({ success: false,
+        error: error?.code || "speko_lifecycle_reconciliation_store_failed" });
+    }
+  } else {
+    const saved = await recordSpekoAgentLifecycleEvent(req, "reconciled", {
+      operation: "reconcile", agentId, relatedRequestId: requestId,
+      reconciliationOutcome: outcome, observedLiveVersion, observedDraftVersion,
     });
-    if (!changed) return res.status(503).json({ success: false, error: "speko_agent_draft_reconciliation_failed" });
-  }
-  if (typeof db?.db?.run === "function") {
-    await new Promise((resolve, reject) => db.db.run(`UPDATE speko_agent_release_operations
-      SET status = ?, observed_live_version = COALESCE(?, observed_live_version),
-          completed_at = CASE WHEN ? IN ('succeeded', 'failed') THEN CURRENT_TIMESTAMP ELSE completed_at END
-      WHERE id = ? AND agent_id = ? AND operation_type = 'rollback'
-        AND status IN ('outcome_unknown', 'reconciliation_required', 'in_progress')`,
-    [operationStatus, observedLiveVersion ?? null, operationStatus, requestId, agentId],
-    (error) => error ? reject(error) : resolve()));
+    if (!saved) return res.status(503).json({ success: false, error: "speko_lifecycle_reconciliation_store_failed" });
   }
   res.set("Cache-Control", "no-store");
   return res.status(201).json({ success: true, outcome,

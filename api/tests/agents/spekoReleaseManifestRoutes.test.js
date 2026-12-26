@@ -774,6 +774,28 @@ describe("SPEKO release manifest routes", () => {
     assert.equal(after.body.operations[0].observed_live_version, 6);
   });
 
+  it("keeps rollback operation unresolved when reconciliation audit persistence fails", async () => {
+    __testables.setReleaseTestRollbackVerificationFails(true);
+    const started = await request(app).post("/admin/speko/agents/agent_1/rollback")
+      .set("x-admin-token", token).set("x-request-id", "rollback-reconcile-audit-failure")
+      .send({ target_version_number: 3, confirm_live_rollback: "agent_1:3" });
+    assert.equal(started.status, 202);
+    __testables.setReleaseTestRollbackVerificationFails(false);
+    __testables.setReleaseTestLifecycleAuditFailureStatus("reconciled");
+    const failedReconciliation = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+      .set("x-admin-token", token)
+      .send({ related_request_id: "rollback-reconcile-audit-failure", outcome: "confirmed_succeeded", observed_live_version: 6 });
+    __testables.setReleaseTestLifecycleAuditFailureStatus(null);
+    assert.equal(failedReconciliation.status, 503);
+    const operations = await request(app).get("/admin/speko/agents/agent_1/operations").set("x-admin-token", token);
+    assert.equal(operations.body.operations.find((operation) => operation.id === "rollback-reconcile-audit-failure").status,
+      "outcome_unknown");
+    const recovered = await request(app).post("/admin/speko/agents/agent_1/lifecycle-reconciliation")
+      .set("x-admin-token", token)
+      .send({ related_request_id: "rollback-reconcile-audit-failure", outcome: "confirmed_succeeded", observed_live_version: 6 });
+    assert.equal(recovered.status, 201);
+  });
+
   it("rejects a rollback target absent from provider version history before the provider write", async () => {
     const beforeCalls = __testables.getReleaseTestRollbackCalls();
     const response = await request(app).post("/admin/speko/agents/agent_1/rollback")
