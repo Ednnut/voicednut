@@ -2601,16 +2601,20 @@ function createAgentFlowsMenu({
       await ctx.reply('This uncertain event has no valid request ID, so it cannot be reconciled safely. Contact an administrator and do not retry.');
       return;
     }
+    const selectedOperation = selectedEvent?.details?.operation;
+    const outcomeOptions = [
+      { id: 'confirmed_succeeded', label: '✅ Confirmed operation succeeded' },
+      ...(selectedOperation === 'rollback' ? [] : [
+        { id: 'confirmed_not_applied', label: '🛑 Confirmed no provider change' },
+      ]),
+      { id: 'unresolved', label: '❔ Still unresolved' },
+      { id: 'back', label: '⬅️ Back' },
+    ];
     const outcome = await askOptionWithButtons(
       conversation,
       ctx,
       `Choose the reconciliation result for request ${escape(relatedRequestId)} based on the refreshed provider state above. Your selection is an operator attestation.`,
-      [
-        { id: 'confirmed_succeeded', label: '✅ Confirmed operation succeeded' },
-        { id: 'confirmed_not_applied', label: '🛑 Confirmed no provider change' },
-        { id: 'unresolved', label: '❔ Still unresolved' },
-        { id: 'back', label: '⬅️ Back' },
-      ],
+      outcomeOptions,
       { prefix: 'agent-flow-reconcile-outcome', columns: 1, ensureActive },
     );
     ensureActive();
