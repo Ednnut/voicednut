@@ -2933,7 +2933,7 @@ function createAgentFlowsMenu({
     const targetVersion = selection.item.version;
     let operationHistory;
     try {
-      operationHistory = await fetchAgentOperations(agentId, 100, 0);
+      operationHistory = await fetchAgentOperations(agentId, 100, 0, true);
       ensureActive();
       if (!Array.isArray(operationHistory)) throw new Error('Speko returned an invalid operation history list.');
     } catch (error) {

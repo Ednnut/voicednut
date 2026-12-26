@@ -806,6 +806,16 @@ describe("SPEKO release manifest routes", () => {
       assert.equal(draftOperation.operation_type, "draft_update");
       assert.equal(draftOperation.status, "outcome_unknown");
 
+      const activeHistory = await request(app).get("/admin/speko/agents/agent_1/operations?active_only=1&limit=100")
+        .set("x-admin-token", token);
+      assert.equal(activeHistory.status, 200);
+      assert.ok(activeHistory.body.operations.some((operation) => operation.id === id));
+      assert.ok(activeHistory.body.operations.every((operation) =>
+        ["requested", "validating", "in_progress", "outcome_unknown", "reconciliation_required"].includes(operation.status)));
+      const invalidFilter = await request(app).get("/admin/speko/agents/agent_1/operations?active_only=yes")
+        .set("x-admin-token", token);
+      assert.equal(invalidFilter.status, 400);
+
       const preview = await request(app).get("/admin/speko/agents/agent_1/rollback-preview/2")
         .set("x-admin-token", token);
       assert.equal(preview.status, 200);

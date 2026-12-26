@@ -1504,11 +1504,11 @@ async function fetchSpekoAgentVersions(agentId) {
   return data.versions;
 }
 
-async function fetchSpekoAgentOperations(agentId, limit = 100, offset = 0) {
+async function fetchSpekoAgentOperations(agentId, limit = 100, offset = 0, activeOnly = false) {
   const data = await scriptsApiRequest({
     method: 'get',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/operations`,
-    params: { limit, offset },
+    params: { limit, offset, ...(activeOnly ? { active_only: 1 } : {}) },
   });
   if (!Array.isArray(data?.operations)) {
     throw new Error('Speko returned an invalid agent operation list.');

@@ -24643,6 +24643,12 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/operations/:operation
 app.get("/admin/speko/agents/:agentId/operations", requireAdminToken, async (req, res) => {
   const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query.offset, 10) || 0));
+  if (req.query.active_only !== undefined && !["0", "1"].includes(String(req.query.active_only))) {
+    return res.status(400).json({ success: false, error: "speko_invalid_operation_history_filter" });
+  }
+  const activeFilter = String(req.query.active_only || "0") === "1"
+    ? " AND status IN ('requested', 'validating', 'in_progress', 'outcome_unknown', 'reconciliation_required')"
+    : "";
   try {
     const operations = await new Promise((resolve, reject) => db.db.all(`SELECT id, release_id, agent_id,
       manifest_digest, draft_version, target_version, actor_id, operation_type, status, provider_version,
@@ -24651,15 +24657,15 @@ app.get("/admin/speko/agents/:agentId/operations", requireAdminToken, async (req
           CASE WHEN operation_type = 'rollback' THEN draft_version ELSE NULL END AS target_version,
           actor_id, operation_type, status, provider_version, observed_live_version, error_code,
           requested_at, completed_at, rowid AS sort_rowid
-        FROM speko_agent_release_operations WHERE agent_id = ?
+        FROM speko_agent_release_operations WHERE agent_id = ?${activeFilter}
         UNION ALL
         SELECT id, NULL AS release_id, agent_id, NULL AS manifest_digest,
           COALESCE(resulting_draft_version, expected_draft_version) AS draft_version,
           NULL AS target_version, actor_id, 'draft_update' AS operation_type, status,
           NULL AS provider_version, NULL AS observed_live_version, error_code,
           requested_at, completed_at, rowid AS sort_rowid
-        FROM speko_agent_draft_update_operations WHERE agent_id = ?
-      ) ORDER BY requested_at DESC, sort_rowid DESC LIMIT ? OFFSET ?`,
+        FROM speko_agent_draft_update_operations WHERE agent_id = ?${activeFilter}
+      ) ORDER BY requested_at DESC, sort_rowid DESC, operation_type ASC, id DESC LIMIT ? OFFSET ?`,
     [req.params.agentId, req.params.agentId, limit, offset],
     (error, rows) => error ? reject(error) : resolve(rows || [])));
     return res.set("Cache-Control", "no-store").json({ success: true, operations, pagination: { limit, offset } });

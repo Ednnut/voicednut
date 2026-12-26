@@ -65,8 +65,8 @@ function createHarness(overrides = {}) {
     return overrides.scripts || [];
   };
   dependencies.fetchAgentVersions = async () => overrides.versions || [];
-  dependencies.fetchAgentOperations = async (_agentId, limit, offset) => {
-    calls.push({ type: 'agent-operations', limit, offset });
+  dependencies.fetchAgentOperations = async (_agentId, limit, offset, activeOnly) => {
+    calls.push({ type: 'agent-operations', limit, offset, activeOnly });
     return overrides.agentOperations || [];
   };
   dependencies.hasNamedReleaseApprovalToken = (telegramUserId) =>
@@ -369,7 +369,7 @@ async function runTest(name, test) {
     });
     await harness.menu({}, harness.ctx);
     assert.equal(harness.calls.some((call) => call?.type === 'rollback'), false);
-    assert.equal(harness.calls.some((call) => call?.type === 'agent-operations' && call.limit === 100), true);
+    assert.equal(harness.calls.some((call) => call?.type === 'agent-operations' && call.limit === 100 && call.activeOnly === true), true);
     assert.ok(harness.replies.some((reply) => reply.includes('draft_update · outcome_unknown · draft-op-1')));
     assert.ok(harness.replies.some((reply) => reply.includes('Rollback is blocked until the unresolved operation is reconciled')));
   });
