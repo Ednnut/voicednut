@@ -24801,15 +24801,124 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
 });
 
 app.post("/admin/speko/agents/:agentId/releases/:releaseId/evaluation-evidence", requireAdminToken, async (req, res) => {
-  const runId = String(req.body?.run_id || "").trim();
-  const digest = String(req.body?.manifest_digest || "");
-  if (!/^[A-Za-z0-9_-]{1,160}$/.test(runId) || !/^sha256:[a-f0-9]{64}$/.test(digest) ||
-      Object.keys(req.body || {}).some((key) => !["run_id", "manifest_digest"].includes(key))) {
+  res.set("Cache-Control", "no-store");
+  const agentId = String(req.params.agentId || "").trim();
+  const releaseId = String(req.params.releaseId || "").trim();
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  const allowedFields = new Set(["manifest_digest", "runs", "unfinished", "never_claimed"]);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) || !/^[A-Za-z0-9_-]{1,128}$/.test(releaseId) ||
+      Object.keys(body).some((key) => !allowedFields.has(key)) ||
+      !/^sha256:[a-f0-9]{64}$/.test(String(body.manifest_digest || "")) ||
+      !Array.isArray(body.runs) || body.runs.length < 1 || body.runs.length > 100 ||
+      (body.unfinished !== undefined && (!Array.isArray(body.unfinished) || body.unfinished.length > 100)) ||
+      (body.never_claimed !== undefined && typeof body.never_claimed !== "boolean")) {
     return res.status(400).json({ success: false, error: "speko_invalid_release_evaluation_evidence" });
   }
-  return res.status(501).json({ success: false,
-    error: "speko_evaluation_provider_verification_unavailable",
-    verification_status: "unverified" });
+  const allowedRunFields = new Set(["id", "eval_id", "status", "version_number", "result", "created_at", "updated_at"]);
+  const outcomeForStatus = new Map([
+    ["passed", "passed"], ["failed", "failed"], ["error", "infrastructure_failure"],
+    ["complete", "inconclusive"], ["queued", "incomplete"], ["claimed", "incomplete"], ["running", "incomplete"],
+  ]);
+  const runIds = new Set();
+  const runs = [];
+  for (const candidate of body.runs) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) ||
+        Object.keys(candidate).some((key) => !allowedRunFields.has(key))) {
+      return res.status(400).json({ success: false, error: "speko_invalid_release_evaluation_run" });
+    }
+    const runId = String(candidate.id || "").trim();
+    const testCaseId = String(candidate.eval_id || "").trim();
+    const status = String(candidate.status || "").trim().toLowerCase();
+    const testedVersion = candidate.version_number;
+    if (!/^[A-Za-z0-9._:-]{1,160}$/.test(runId) || !/^[A-Za-z0-9._:-]{1,160}$/.test(testCaseId) ||
+        !outcomeForStatus.has(status) || !Number.isSafeInteger(testedVersion) || testedVersion < 1 || runIds.has(runId)) {
+      return res.status(400).json({ success: false, error: "speko_invalid_release_evaluation_run" });
+    }
+    runIds.add(runId);
+    runs.push({ runId, testCaseId, status, testedVersion, outcome: outcomeForStatus.get(status) });
+  }
+  if (!db?.db) return res.status(503).json({ success: false, error: "speko_release_store_unavailable" });
+  const database = db.db;
+  const runSql = (sql, values = []) => new Promise((resolve, reject) => database.run(sql, values,
+    function onRun(error) { if (error) return reject(error); resolve(this.changes); }));
+  const readRow = (sql, values = []) => new Promise((resolve, reject) => database.get(sql, values,
+    (error, row) => error ? reject(error) : resolve(row || null)));
+  try {
+    const release = await readRow(`SELECT id, manifest_digest, manifest_json FROM speko_agent_release_manifests
+      WHERE id = ? AND agent_id = ?`, [releaseId, agentId]);
+    if (!release) return res.status(404).json({ success: false, error: "speko_release_not_found" });
+    if (release.manifest_digest !== body.manifest_digest) {
+      return res.status(409).json({ success: false, error: "speko_release_manifest_mismatch" });
+    }
+    const manifest = JSON.parse(release.manifest_json);
+    if (!verifyReleaseManifest(manifest, release.manifest_digest)) {
+      return res.status(409).json({ success: false, error: "speko_release_integrity_failed" });
+    }
+    const reviewedVersion = Number(manifest?.draft_revision?.version_number);
+    if (!Number.isSafeInteger(reviewedVersion) || runs.some((run) => run.testedVersion !== reviewedVersion)) {
+      return res.status(409).json({ success: false, error: "speko_release_evaluation_version_mismatch",
+        reviewed_version: Number.isSafeInteger(reviewedVersion) ? reviewedVersion : null });
+    }
+
+    await runSql("BEGIN IMMEDIATE");
+    try {
+      const imported = [];
+      const replayed = [];
+      for (const run of runs) {
+        const existing = await readRow(`SELECT id, test_case_id, tested_version, outcome, evidence_json
+          FROM speko_agent_release_evaluations WHERE agent_id = ? AND manifest_digest = ? AND evaluation_run_id = ?`,
+        [agentId, release.manifest_digest, run.runId]);
+        const safeEvidence = {
+          ingestion_source: "operator_supplied_speko_cli_json",
+          reported_status: run.status,
+          never_claimed: body.never_claimed === true,
+          result_payload_stored: false,
+        };
+        const evidenceJson = JSON.stringify(safeEvidence);
+        if (existing) {
+          if (existing.test_case_id !== run.testCaseId || Number(existing.tested_version) !== run.testedVersion ||
+              existing.outcome !== run.outcome || existing.evidence_json !== evidenceJson) {
+            await runSql("ROLLBACK");
+            return res.status(409).json({ success: false, error: "speko_release_evaluation_run_id_reused",
+              evaluation_run_id: run.runId });
+          }
+          replayed.push({ evaluation_run_id: run.runId, test_case_id: run.testCaseId, outcome: run.outcome });
+          continue;
+        }
+        const evaluationId = crypto.randomUUID();
+        await runSql(`INSERT INTO speko_agent_release_evaluations
+          (id, release_id, agent_id, manifest_digest, evaluation_run_id, test_case_id, tested_version,
+           outcome, source, verification_status, evidence_json, actor_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'speko_simulated', 'incomplete', ?, ?)`,
+        [evaluationId, release.id, agentId, release.manifest_digest, run.runId, run.testCaseId,
+          run.testedVersion, run.outcome, evidenceJson, req.adminIdentity?.actorId || null]);
+        imported.push({ evaluation_run_id: run.runId, test_case_id: run.testCaseId, outcome: run.outcome });
+      }
+      if (imported.length) {
+        const importedRunIds = new Set(imported.map((run) => run.evaluation_run_id));
+        const counts = runs.filter((run) => importedRunIds.has(run.runId)).reduce((result, run) => {
+          result[run.outcome] = (result[run.outcome] || 0) + 1;
+          return result;
+        }, {});
+        await runSql(`INSERT INTO speko_agent_release_events
+          (id, release_id, agent_id, event_type, actor_id, details_json)
+          VALUES (?, ?, ?, 'evaluation_evidence_imported', ?, ?)`,
+        [crypto.randomUUID(), release.id, agentId, req.adminIdentity?.actorId || null,
+          JSON.stringify({ source: "operator_supplied_speko_cli_json", manifest_digest: release.manifest_digest,
+            imported_count: imported.length, counts, provider_verified: false })]);
+      }
+      await runSql("COMMIT");
+      return res.status(imported.length ? 201 : 200).json({ success: true, release_id: release.id,
+        manifest_digest: release.manifest_digest, imported, replayed, verification_status: "incomplete",
+        verified_by_speko: false, accepted_for_release_gate: false });
+    } catch (error) {
+      await runSql("ROLLBACK").catch(() => {});
+      throw error;
+    }
+  } catch (error) {
+    console.error("SPEKO release evaluation evidence import failed:", { code: error?.code || "speko_release_evaluation_import_failed" });
+    return res.status(500).json({ success: false, error: "speko_release_evaluation_import_failed" });
+  }
 });
 
 app.get("/admin/speko/agents/:agentId/releases/:releaseId/evaluations", requireAdminToken, async (req, res) => {

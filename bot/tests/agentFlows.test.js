@@ -511,6 +511,8 @@ async function runTest(name, test) {
         digest: `sha256:${'c'.repeat(64)}`,
         dependency_versioning: 'unverified',
         manifest: { draft_revision: { version_number: 4, live_version_number: 3 }, evaluation_evidence: [] },
+        verified_evaluations: [{ evaluation_run_id: 'run-1', test_case_id: 'case-1', tested_version: 4,
+          outcome: 'passed', verification_status: 'incomplete' }],
         preview: {
           risk: 'blocking',
           changes: [],
@@ -525,6 +527,7 @@ async function runTest(name, test) {
     assert.equal(reviewMenu.optionIds.includes('approve'), false);
     assert.ok(harness.replies.some((reply) => reply.includes('tools lookup: configuration_changed')));
     assert.ok(harness.replies.some((reply) => reply.includes('evaluation_evidence_missing')));
+    assert.ok(harness.replies.some((reply) => reply.includes('Imported CLI case records: 1 · unverified and not release-gate eligible.')));
   });
 
   await runTest('release review pages immutable approval history through the existing Agent Flows menu', async () => {

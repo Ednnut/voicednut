@@ -1705,6 +1705,7 @@ function createAgentFlowsMenu({
       ? releasePreview.manifest.evaluation_evidence : [];
     const verifiedEvaluations = Array.isArray(releasePreview.verified_evaluations)
       ? releasePreview.verified_evaluations : [];
+    const unverifiedEvaluations = verifiedEvaluations.filter((item) => item?.verification_status !== 'provider_verified');
     const tokenAvailable = hasNamedReleaseApprovalToken(ctx.from?.id);
     const approvalAllowed = tokenAvailable && !approvalCurrent
       && releasePreview.preview?.risk !== 'blocking' && blockingIssues.length === 0;
@@ -1723,6 +1724,7 @@ function createAgentFlowsMenu({
       `Evaluation evidence: ${evidence.length} operator-attested item(s); these are not provider-verified.`,
       ...evidence.slice(0, 8).map((item) => `• ${escape(item.outcome || 'unknown')} · v${escape(item.version_number ?? 'unknown')} · ${escape(item.source || item.provenance || 'operator-attested')}${item.run_id ? ` · run ${escape(item.run_id)}` : ''}`),
       ...(verifiedEvaluations.length ? [`Provider-verified evaluation records: ${verifiedEvaluations.length}.`] : []),
+      ...(unverifiedEvaluations.length ? [`Imported CLI case records: ${unverifiedEvaluations.length} · unverified and not release-gate eligible.`] : []),
       ...(blockingIssues.length
         ? [`Blocking requirements (${blockingIssues.length}):`, ...blockingIssues.slice(0, 8).map((issue) => `• ${escape(issue.code || 'release_blocked')}${issue.path ? ` · ${escape(issue.path)}` : ''}`)]
         : ['Blocking requirements: none reported by the preview.']),

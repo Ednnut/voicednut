@@ -524,26 +524,59 @@ describe("SPEKO release manifest routes", () => {
       [deployment.body.operation_id], (error) => error ? reject(error) : resolve()));
   });
 
-  it("does not promote client-supplied provider run IDs to verified evaluation evidence", async () => {
+  it("imports documented CLI eval runs as unverified case evidence without promoting them to release-gate evidence", async () => {
     await new Promise((resolve, reject) => database.run(
       "DELETE FROM service_health_logs WHERE service_name = 'speko_agent_evaluation'",
       (error) => error ? reject(error) : resolve()));
     const preview = await request(app).post("/admin/speko/agents/agent_1/releases")
       .set("x-admin-token", token).send({});
     const base = `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/evaluation-evidence`;
-    const unavailable = await request(app).post(base).set("x-admin-token", reviewerToken).send({
-      run_id: "run-client-claim", manifest_digest: preview.body.digest,
+    const cliOutput = {
+      runs: [
+        { id: "run-client-claim", eval_id: "case-client-claim", status: "passed", version_number: 4,
+          result: { reason: "do not persist this provider response" } },
+        { id: "run-client-queued", eval_id: "case-queued", status: "queued", version_number: 4 },
+        { id: "run-client-complete", eval_id: "case-complete", status: "complete", version_number: 4 },
+      ],
+      unfinished: [], never_claimed: false,
+    };
+    const imported = await request(app).post(base).set("x-admin-token", reviewerToken).send({
+      manifest_digest: preview.body.digest, ...cliOutput,
     });
-    assert.equal(unavailable.status, 501);
-    assert.equal(unavailable.body.verification_status, "unverified");
+    assert.equal(imported.status, 201, JSON.stringify(imported.body));
+    assert.equal(imported.body.verification_status, "incomplete");
+    assert.equal(imported.body.verified_by_speko, false);
+    assert.equal(imported.body.accepted_for_release_gate, false);
+    assert.deepEqual(imported.body.imported, [
+      { evaluation_run_id: "run-client-claim", test_case_id: "case-client-claim", outcome: "passed" },
+      { evaluation_run_id: "run-client-queued", test_case_id: "case-queued", outcome: "incomplete" },
+      { evaluation_run_id: "run-client-complete", test_case_id: "case-complete", outcome: "inconclusive" },
+    ]);
+    const replayed = await request(app).post(base).set("x-admin-token", reviewerToken).send({
+      manifest_digest: preview.body.digest, ...cliOutput,
+    });
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.body.replayed.length, 3);
+    const importedEvents = await new Promise((resolve, reject) => database.get(`SELECT COUNT(*) AS total
+      FROM speko_agent_release_events WHERE release_id = ? AND event_type = 'evaluation_evidence_imported'`,
+    [preview.body.release_id], (error, row) => error ? reject(error) : resolve(Number(row?.total || 0))));
+    assert.equal(importedEvents, 1);
+    const wrongVersion = await request(app).post(base).set("x-admin-token", reviewerToken).send({
+      manifest_digest: preview.body.digest,
+      runs: [{ id: "run-wrong-version", eval_id: "case-client-claim", status: "passed", version_number: 3 }],
+    });
+    assert.equal(wrongVersion.status, 409);
+    assert.equal(wrongVersion.body.error, "speko_release_evaluation_version_mismatch");
     const unverifiedApproval = await request(app).post(`/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`)
       .set("x-admin-token", reviewerToken).send({ decision: "approved", manifest_digest: preview.body.digest });
     assert.equal(unverifiedApproval.status, 422);
     assert.equal(unverifiedApproval.body.error, "speko_release_operator_attestation_required");
     const row = await new Promise((resolve, reject) => database.get(
-      "SELECT id FROM speko_agent_release_evaluations WHERE evaluation_run_id = 'run-client-claim'",
+      "SELECT verification_status, outcome, evidence_json FROM speko_agent_release_evaluations WHERE evaluation_run_id = 'run-client-claim'",
       (error, result) => error ? reject(error) : resolve(result || null)));
-    assert.equal(row, null);
+    assert.equal(row.verification_status, "incomplete");
+    assert.equal(row.outcome, "passed");
+    assert.equal(row.evidence_json.includes("do not persist this provider response"), false);
   });
 
   it("reconciles an uncertain operation only when the provider reports the expected live version", async () => {
