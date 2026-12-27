@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@telegram-apps/telegram-ui": "^2.1.9",
-    "@tma.js/sdk-react": "^3.0.8",
+    "@tma.js/sdk-react": "^4.0.0",
     "@tonconnect/ui-react": "^2.2.0",
     "eruda": "^3.4.3",
     "livekit-client": "^2.25.0",
