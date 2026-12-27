@@ -1,0 +1,58 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO agent operations API",
+    "version": "1.0.0",
+    "description": "Read-only paged history combining release operations and draft updates for one SPEKO agent."
+  },
+  "paths": {
+    "/admin/speko/agents/{agentId}/operations": {
+      "get": {
+        "operationId": "listSpekoAgentOperations",
+        "summary": "List persisted operations for one SPEKO agent",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 0 } },
+          { "name": "active_only", "in": "query", "required": false, "schema": { "type": "string", "enum": ["0", "1"] } }
+        ],
+        "responses": {
+          "200": { "description": "Bounded operation history", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentOperationsResponse" } } } },
+          "400": { "description": "Invalid active-only filter", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Operation history could not be read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoAgentOperation": {
+        "type": "object",
+        "required": ["id", "release_id", "agent_id", "manifest_digest", "draft_version", "target_version", "actor_id", "operation_type", "status", "provider_version", "observed_live_version", "error_code", "requested_at", "completed_at"],
+        "properties": {
+          "id": { "type": "string" }, "release_id": { "type": ["string", "null"] }, "agent_id": { "type": "string" },
+          "manifest_digest": { "type": ["string", "null"] }, "draft_version": { "type": ["integer", "null"] },
+          "target_version": { "type": ["integer", "null"] }, "actor_id": { "type": ["string", "null"] },
+          "operation_type": { "type": "string", "enum": ["deploy", "rollback", "draft_update"] },
+          "status": { "type": "string" }, "provider_version": { "type": ["string", "null"] },
+          "observed_live_version": { "type": ["integer", "null"] }, "error_code": { "type": ["string", "null"] },
+          "requested_at": { "type": "string" }, "completed_at": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "SpekoAgentOperationsResponse": {
+        "type": "object", "required": ["success", "operations", "pagination"],
+        "properties": {
+          "success": { "const": true },
+          "operations": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/SpekoAgentOperation" } },
+          "pagination": { "type": "object", "required": ["limit", "offset"], "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 100 }, "offset": { "type": "integer", "minimum": 0, "maximum": 1000000 } }, "additionalProperties": false }
+        },
+        "additionalProperties": false
+      },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}
