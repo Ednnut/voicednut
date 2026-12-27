@@ -1,0 +1,73 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO agent tools API",
+    "version": "1.0.0",
+    "description": "Read-only agent tool catalog matching the installed @spekoai/sdk 0.5.7 serialized AgentToolRow contract. Webhook secret values are represented by references."
+  },
+  "paths": {
+    "/admin/speko/agents/{agentId}/tools": {
+      "get": {
+        "operationId": "listSpekoAgentTools",
+        "summary": "List configured or currently available tools for one SPEKO agent",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "available", "in": "query", "required": false, "description": "Only the exact value 1 filters to tools currently available to execute; omitted or other values return the configured list.", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Agent tool catalog", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentToolsResponse" } } } },
+          "400": { "description": "Invalid agent ID", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "502": { "description": "Provider tool catalog could not be read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoAgentToolsResponse": {
+        "type": "object", "required": ["success", "tools"],
+        "properties": { "success": { "const": true }, "tools": { "type": "array", "items": { "$ref": "#/components/schemas/SpekoAgentTool" } } },
+        "additionalProperties": false
+      },
+      "SpekoAgentTool": {
+        "type": "object", "required": ["id", "agentId", "name", "description", "parameters", "source", "preToolSpeech", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string" }, "agentId": { "type": "string" }, "name": { "type": "string" },
+          "description": { "type": "string" }, "parameters": { "type": "object", "additionalProperties": true },
+          "source": { "oneOf": [
+            { "$ref": "#/components/schemas/InlineToolSource" },
+            { "$ref": "#/components/schemas/WebhookToolSource" },
+            { "$ref": "#/components/schemas/BuiltinToolSource" },
+            { "$ref": "#/components/schemas/IntegrationToolSource" }
+          ] },
+          "preToolSpeech": { "type": "string", "enum": ["auto", "always", "never"] },
+          "toolSound": { "type": "object", "required": ["enabled"], "properties": { "enabled": { "type": "boolean" }, "volume": { "type": "number" }, "soundId": { "type": "string" }, "clip": { "type": "string", "enum": ["office-ambience", "city-ambience", "forest-ambience", "crowded-room", "keyboard-typing", "keyboard-typing2"] } }, "additionalProperties": true },
+          "simulation": { "oneOf": [
+            { "type": "object", "required": ["mode"], "properties": { "mode": { "const": "live" } }, "additionalProperties": true },
+            { "type": "object", "required": ["mode"], "properties": { "mode": { "const": "mock" }, "response": {} }, "additionalProperties": true }
+          ] },
+          "createdAt": { "type": "string" }, "updatedAt": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "InlineToolSource": { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "inline" } }, "additionalProperties": false },
+      "WebhookToolSource": {
+        "type": "object", "required": ["kind", "url", "secretRef"],
+        "properties": {
+          "kind": { "const": "webhook" }, "url": { "type": "string" }, "secretRef": { "type": "string" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "authHeaders": { "type": "array", "items": { "type": "object", "required": ["name", "secretRef"], "properties": { "name": { "type": "string" }, "secretRef": { "type": "string" } }, "additionalProperties": false } },
+          "method": { "type": "string", "enum": ["POST", "PUT", "PATCH", "DELETE", "GET"] },
+          "body": {}, "timeoutMs": { "type": "number" }
+        },
+        "additionalProperties": false
+      },
+      "BuiltinToolSource": { "type": "object", "required": ["kind", "name"], "properties": { "kind": { "const": "builtin" }, "name": { "type": "string" }, "config": {} }, "additionalProperties": false },
+      "IntegrationToolSource": { "type": "object", "required": ["kind", "installationId", "appKey", "actionKey"], "properties": { "kind": { "const": "integration" }, "installationId": { "type": "string" }, "appKey": { "type": "string" }, "actionKey": { "type": "string" }, "config": {} }, "additionalProperties": false },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}

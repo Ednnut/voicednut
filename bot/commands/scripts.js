@@ -42,6 +42,7 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 /** @typedef {import('../contracts/generated/spekoAgentLifecycleAudit').components['schemas']['SpekoAgentLifecycleAuditResponse']} SpekoAgentLifecycleAuditResponse */
 /** @typedef {import('../contracts/generated/spekoAgentWorkflow').components['schemas']['SpekoAgentWorkflowResponse']} SpekoAgentWorkflowResponse */
 /** @typedef {import('../contracts/generated/spekoAgentEvaluationReports').components['schemas']['SpekoAgentEvaluationReportsResponse']} SpekoAgentEvaluationReportsResponse */
+/** @typedef {import('../contracts/generated/spekoAgentTools').components['schemas']['SpekoAgentToolsResponse']} SpekoAgentToolsResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1638,11 +1639,14 @@ async function fetchSpekoAgentCatalogValidation(agentId, phoneCall = true) {
 }
 
 async function fetchSpekoAgentTools(agentId, available = true) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoAgentToolsResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/tools`,
     params: available ? { available: '1' } : undefined,
-  });
+  }));
+  if (!Array.isArray(data?.tools)) {
+    throw new Error('Speko returned an invalid agent tool list.');
+  }
   return data.tools;
 }
 
