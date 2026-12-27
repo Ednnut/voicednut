@@ -1,0 +1,94 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot email templates API",
+    "version": "snapshot",
+    "description": "Contract snapshot for existing Bot email template list, detail, create, update, and delete operations. Routes remain unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/email/templates": {
+      "get": {
+        "operationId": "listEmailTemplates",
+        "summary": "List email templates",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } }],
+        "responses": {
+          "200": { "description": "Email templates.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailTemplateListResponse" } } } },
+          "403": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      },
+      "post": {
+        "operationId": "createEmailTemplate",
+        "summary": "Create an email template",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateEmailTemplateRequest" } } } },
+        "responses": {
+          "200": { "description": "Created email template.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailTemplateResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/email/templates/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/TemplateId" }],
+      "get": {
+        "operationId": "getEmailTemplate",
+        "summary": "Get an email template by identifier",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "responses": {
+          "200": { "description": "Email template details.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailTemplateResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "operationId": "updateEmailTemplate",
+        "summary": "Update an email template",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateEmailTemplateRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated email template.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailTemplateResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteEmailTemplate",
+        "summary": "Delete an email template",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "responses": {
+          "200": { "description": "Email template deleted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeleteEmailTemplateResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiHmac": { "type": "apiKey", "in": "header", "name": "x-api-signature", "description": "HMAC signature; the x-api-timestamp header must also be sent." },
+      "ApiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "parameters": { "TemplateId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } } },
+    "responses": {
+      "BadRequest": { "description": "Invalid request.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Unauthorized": { "description": "Outbound authorization is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "NotFound": { "description": "Email template does not exist.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServerError": { "description": "Email template operation failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "EmailTemplate": { "type": "object", "required": ["template_id", "subject"], "properties": { "template_id": { "type": "string" }, "subject": { "type": "string" }, "html": { "type": ["string", "null"] }, "text": { "type": ["string", "null"] }, "required_vars": { "type": "array", "items": { "type": "string" } }, "lifecycle": { "type": "object", "additionalProperties": true } }, "additionalProperties": true },
+      "EmailTemplateListResponse": { "type": "object", "required": ["success", "templates"], "properties": { "success": { "const": true }, "templates": { "type": "array", "items": { "$ref": "#/components/schemas/EmailTemplate" } } }, "additionalProperties": false },
+      "EmailTemplateResponse": { "type": "object", "required": ["success", "template"], "properties": { "success": { "const": true }, "template": { "$ref": "#/components/schemas/EmailTemplate" } }, "additionalProperties": false },
+      "DeleteEmailTemplateResponse": { "type": "object", "required": ["success"], "properties": { "success": { "const": true } }, "additionalProperties": false },
+      "CreateEmailTemplateRequest": { "type": "object", "required": ["template_id", "subject"], "properties": { "template_id": { "type": "string", "minLength": 1, "maxLength": 128 }, "subject": { "type": "string", "minLength": 1 }, "html": { "type": "string" }, "text": { "type": "string" } }, "anyOf": [{ "required": ["html"] }, { "required": ["text"] }], "additionalProperties": true },
+      "UpdateEmailTemplateRequest": { "type": "object", "minProperties": 1, "properties": { "subject": { "type": "string", "minLength": 1 }, "html": { "type": "string" }, "text": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}

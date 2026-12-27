@@ -208,26 +208,36 @@ function parseRecipientsInput(text) {
   return { recipients, invalid, mode: 'list' };
 }
 
+/** @typedef {import('../contracts/generated/botEmailTemplates').components['schemas']['EmailTemplate']} EmailTemplate */
+/** @typedef {import('../contracts/generated/botEmailTemplates').components['schemas']['EmailTemplateListResponse']} EmailTemplateListResponse */
+/** @typedef {import('../contracts/generated/botEmailTemplates').components['schemas']['CreateEmailTemplateRequest']} CreateEmailTemplateRequest */
+/** @typedef {import('../contracts/generated/botEmailTemplates').components['schemas']['UpdateEmailTemplateRequest']} UpdateEmailTemplateRequest */
+
+/** @param {object} ctx @returns {Promise<EmailTemplate[]>} */
 async function fetchEmailTemplates(ctx) {
   const response = await guardedGet(ctx, `${config.apiUrl}/email/templates`);
   return response.data?.templates || [];
 }
 
+/** @param {object} ctx @param {string} templateId @returns {Promise<EmailTemplate|undefined>} */
 async function fetchEmailTemplate(ctx, templateId) {
   const response = await guardedGet(ctx, `${config.apiUrl}/email/templates/${encodeURIComponent(templateId)}`);
   return response.data?.template;
 }
 
+/** @param {object} ctx @param {CreateEmailTemplateRequest} payload @returns {Promise<EmailTemplate|undefined>} */
 async function createEmailTemplate(ctx, payload) {
   const response = await guardedPost(ctx, `${config.apiUrl}/email/templates`, payload);
   return response.data?.template;
 }
 
+/** @param {object} ctx @param {string} templateId @param {UpdateEmailTemplateRequest} payload @returns {Promise<EmailTemplate|undefined>} */
 async function updateEmailTemplate(ctx, templateId, payload) {
   const response = await guardedPut(ctx, `${config.apiUrl}/email/templates/${encodeURIComponent(templateId)}`, payload);
   return response.data?.template;
 }
 
+/** @param {object} ctx @param {string} templateId @returns {Promise<void>} */
 async function deleteEmailTemplate(ctx, templateId) {
   await httpClient.del(ctx, `${config.apiUrl}/email/templates/${encodeURIComponent(templateId)}`, { timeout: 20000 });
 }
