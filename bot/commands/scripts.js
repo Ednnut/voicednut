@@ -40,6 +40,7 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 /** @typedef {import('../contracts/generated/spekoAgentCalls').components['schemas']['SpekoAgentCallsResponse']} SpekoAgentCallsResponse */
 /** @typedef {import('../contracts/generated/spekoAgentOperations').components['schemas']['SpekoAgentOperationsResponse']} SpekoAgentOperationsResponse */
 /** @typedef {import('../contracts/generated/spekoAgentLifecycleAudit').components['schemas']['SpekoAgentLifecycleAuditResponse']} SpekoAgentLifecycleAuditResponse */
+/** @typedef {import('../contracts/generated/spekoAgentWorkflow').components['schemas']['SpekoAgentWorkflowResponse']} SpekoAgentWorkflowResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1597,11 +1598,18 @@ async function fetchSpekoAgentCalls(agentId, cursor, since) {
 }
 
 async function fetchSpekoAgentWorkflowGraph(agentId) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoAgentWorkflowResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/workflow`,
-  });
-  return data.workflow;
+  }));
+  const workflow = data?.workflow;
+  if (!workflow?.graph || !Array.isArray(workflow.graph.nodes) || !Array.isArray(workflow.graph.edges)
+    || typeof workflow.graph.entryNodeId !== 'string' || !Number.isSafeInteger(workflow.version)
+    || workflow.version < 1 || !((Number.isSafeInteger(workflow.revision) && workflow.revision >= 0)
+      || (typeof workflow.revision === 'string' && workflow.revision.trim()))) {
+    throw new Error('Speko returned an invalid agent workflow graph.');
+  }
+  return workflow;
 }
 
 async function fetchSpekoAgentDraftSummary(agentId) {

@@ -33,9 +33,16 @@ function assert(condition, message) {
 }
 
 function redactError(error) {
-  const message = String(error?.message || error || "unknown_error").trim();
-  if (!message) return "unknown_error";
-  return message.length > 220 ? `${message.slice(0, 217)}...` : message;
+  const safeErrorCodes = new Set([
+    "assertion_failed",
+    "smoke_timeout",
+    "live_vonage_auth_timeout",
+  ]);
+  return safeErrorCodes.has(error?.code) ? error.code : "provider_check_failed";
+}
+
+function formatFatalError(error) {
+  return `Provider smoke runner failed: ${redactError(error)}`;
 }
 
 function withTimeout(promise, timeoutMs = 7000, timeoutCode = "smoke_timeout") {
@@ -600,7 +607,11 @@ async function main() {
   process.exit(0);
 }
 
-main().catch((error) => {
-  console.error(`Provider smoke runner failed: ${redactError(error)}`);
-  process.exit(2);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(formatFatalError(error));
+    process.exit(2);
+  });
+}
+
+module.exports = { createRunner, redactError, formatFatalError };

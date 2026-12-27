@@ -1,0 +1,55 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO agent workflow API",
+    "version": "1.0.0",
+    "description": "Read-only SPEKO workflow graph envelope. Provider-specific node and edge payloads remain opaque."
+  },
+  "paths": {
+    "/admin/speko/agents/{agentId}/workflow": {
+      "get": {
+        "operationId": "getSpekoAgentWorkflow",
+        "summary": "Read the workflow graph for one SPEKO agent",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Validated workflow graph envelope, capped at 128 KiB", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentWorkflowResponse" } } } },
+          "400": { "description": "Invalid agent ID", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "502": { "description": "Provider workflow graph is invalid or unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoAgentWorkflowResponse": {
+        "type": "object", "required": ["success", "workflow"],
+        "properties": { "success": { "const": true }, "workflow": { "$ref": "#/components/schemas/SpekoAgentWorkflow" } },
+        "additionalProperties": false
+      },
+      "SpekoAgentWorkflow": {
+        "type": "object", "required": ["graph", "version", "revision"],
+        "properties": {
+          "graph": { "$ref": "#/components/schemas/SpekoWorkflowGraph" },
+          "version": { "type": "integer", "minimum": 1 },
+          "revision": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string", "minLength": 1 }] }
+        },
+        "additionalProperties": true
+      },
+      "SpekoWorkflowGraph": {
+        "type": "object", "required": ["nodes", "edges", "entryNodeId"],
+        "properties": {
+          "nodes": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "edges": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "entryNodeId": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}
