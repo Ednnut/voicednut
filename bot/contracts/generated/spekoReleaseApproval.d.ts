@@ -21,6 +21,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/speko/agents/{agentId}/releases/{releaseId}/approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List immutable decisions for a release */
+        get: operations["listSpekoReleaseApprovals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -52,6 +69,30 @@ export interface components {
             /** @constant */
             replayed: true;
             approval: components["schemas"]["ReleaseApproval"];
+        };
+        ReleaseApprovalHistoryItem: {
+            id: string;
+            /** @enum {string} */
+            status: "pending" | "approved" | "rejected" | "invalidated" | "expired";
+            manifest_digest: string;
+            draft_version: number;
+            dependency_fingerprint: string;
+            approver_id: string;
+            approver_source: string;
+            rejection_reason: string | null;
+            created_at: string;
+        };
+        ReleaseApprovalHistoryResponse: {
+            /** @constant */
+            success: true;
+            release_id: string;
+            approvals: components["schemas"]["ReleaseApprovalHistoryItem"][];
+            pagination: {
+                limit: number;
+                offset: number;
+                total: number;
+                has_more: boolean;
+            };
         };
         ErrorResponse: {
             /** @constant */
@@ -144,6 +185,59 @@ export interface operations {
             };
             /** @description Request correlation or idempotent replay unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listSpekoReleaseApprovals: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                agentId: string;
+                releaseId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paged release approval history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseApprovalHistoryResponse"];
+                };
+            };
+            /** @description Invalid identifiers */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid administrator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Release not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

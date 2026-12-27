@@ -35,6 +35,7 @@ const {
   selectionExpiredMessage
 } = require('../utils/ui');
 const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require('../utils/actions');
+/** @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseApprovalHistoryResponse']} SpekoReleaseApprovalHistoryResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1561,6 +1562,7 @@ async function recordSpekoReleaseApproval(agentId, releaseId, payload, telegramU
   }));
 }
 
+/** @returns {Promise<SpekoReleaseApprovalHistoryResponse>} */
 async function fetchSpekoReleaseApprovalHistory(agentId, releaseId, limit = 20, offset = 0) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -1570,7 +1572,7 @@ async function fetchSpekoReleaseApprovalHistory(agentId, releaseId, limit = 20, 
   if (!Array.isArray(data?.approvals) || !data?.pagination || !Number.isSafeInteger(data.pagination.total)) {
     throw new Error('Speko returned an invalid release approval history.');
   }
-  return data;
+  return /** @type {SpekoReleaseApprovalHistoryResponse} */ (data);
 }
 
 async function fetchSpekoAgentCalls(agentId, cursor, since) {

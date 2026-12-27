@@ -36,6 +36,25 @@
           "503": { "description": "Request correlation or idempotent replay unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
+    },
+    "/admin/speko/agents/{agentId}/releases/{releaseId}/approvals": {
+      "get": {
+        "operationId": "listSpekoReleaseApprovals",
+        "summary": "List immutable decisions for a release",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "releaseId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Paged release approval history", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseApprovalHistoryResponse" } } } },
+          "400": { "description": "Invalid identifiers", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "Release not found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
     }
   },
   "components": {
@@ -67,6 +86,38 @@
       },
       "ReleaseApprovalResponse": { "type": "object", "required": ["success", "approval"], "properties": { "success": { "const": true }, "approval": { "$ref": "#/components/schemas/ReleaseApproval" } }, "additionalProperties": false },
       "ReleaseApprovalReplayResponse": { "type": "object", "required": ["success", "replayed", "approval"], "properties": { "success": { "const": true }, "replayed": { "const": true }, "approval": { "$ref": "#/components/schemas/ReleaseApproval" } }, "additionalProperties": false },
+      "ReleaseApprovalHistoryItem": {
+        "type": "object",
+        "required": ["id", "status", "manifest_digest", "draft_version", "dependency_fingerprint", "approver_id", "approver_source", "rejection_reason", "created_at"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string", "enum": ["pending", "approved", "rejected", "invalidated", "expired"] },
+          "manifest_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+          "draft_version": { "type": "integer", "minimum": 1 },
+          "dependency_fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "approver_id": { "type": "string" },
+          "approver_source": { "type": "string" },
+          "rejection_reason": { "type": ["string", "null"] },
+          "created_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "ReleaseApprovalHistoryResponse": {
+        "type": "object",
+        "required": ["success", "release_id", "approvals", "pagination"],
+        "properties": {
+          "success": { "const": true },
+          "release_id": { "type": "string" },
+          "approvals": { "type": "array", "items": { "$ref": "#/components/schemas/ReleaseApprovalHistoryItem" } },
+          "pagination": {
+            "type": "object",
+            "required": ["limit", "offset", "total", "has_more"],
+            "properties": { "limit": { "type": "integer" }, "offset": { "type": "integer" }, "total": { "type": "integer", "minimum": 0 }, "has_more": { "type": "boolean" } },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
       "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
     }
   }
