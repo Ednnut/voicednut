@@ -3904,6 +3904,13 @@ async function callScriptsMenu(conversation, ctx, ensureActive) {
   }
 }
 
+/** @typedef {import('../contracts/generated/botSmsScripts').components['schemas']['SmsScript']} SmsScript */
+/** @typedef {import('../contracts/generated/botSmsScripts').components['schemas']['SmsScriptListResponse']} SmsScriptListResponse */
+/** @typedef {import('../contracts/generated/botSmsScripts').components['schemas']['SmsScriptDetailResponse']} SmsScriptDetailResponse */
+/** @typedef {import('../contracts/generated/botSmsScripts').components['schemas']['CreateSmsScriptRequest']} CreateSmsScriptRequest */
+/** @typedef {import('../contracts/generated/botSmsScripts').components['schemas']['UpdateSmsScriptRequest']} UpdateSmsScriptRequest */
+
+/** @param {{ includeContent?: boolean }} [options] @returns {Promise<SmsScript[]>} */
 async function fetchSmsScripts({ includeContent = false } = {}) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -3929,6 +3936,7 @@ async function fetchSmsScripts({ includeContent = false } = {}) {
   return [...custom, ...builtin];
 }
 
+/** @param {string} name @param {{ detailed?: boolean }} [options] @returns {Promise<SmsScript|undefined>} */
 async function fetchSmsScriptByName(name, { detailed = true } = {}) {
   const data = await scriptsApiRequest({
     method: 'get',
@@ -3944,16 +3952,19 @@ async function fetchSmsScriptByName(name, { detailed = true } = {}) {
   return script;
 }
 
+/** @param {CreateSmsScriptRequest} payload @param {number|string} telegramUserId @returns {Promise<SmsScript>} */
 async function createSmsScript(payload, telegramUserId) {
   const data = await scriptsApiRequest({ method: 'post', url: '/api/sms/scripts', data: payload, telegramUserId });
   return data.script;
 }
 
+/** @param {string} name @param {UpdateSmsScriptRequest} payload @param {number|string} telegramUserId @returns {Promise<SmsScript>} */
 async function updateSmsScript(name, payload, telegramUserId) {
   const data = await scriptsApiRequest({ method: 'put', url: `/api/sms/scripts/${encodeURIComponent(name)}`, data: payload, telegramUserId });
   return data.script;
 }
 
+/** @param {string} name @param {number|string} telegramUserId @returns {Promise<void>} */
 async function deleteSmsScript(name, telegramUserId) {
   await scriptsApiRequest({ method: 'delete', url: `/api/sms/scripts/${encodeURIComponent(name)}`, telegramUserId });
 }
