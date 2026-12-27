@@ -14739,6 +14739,31 @@ function startBackgroundWorkers() {
     leaseSeconds: 30,
     maxAttempts: 8,
     processEvent: async (event) => {
+      if (["plivo", "vonage"].includes(event.provider) && event.event_type === "call_status") {
+        const payload = event.payload || {};
+        const callSid = String(event.call_id || payload.call_sid || "").trim();
+        if (!callSid || !payload.status) {
+          const error = new Error("invalid_provider_call_status_inbox_payload");
+          error.code = "invalid_provider_call_status_inbox_payload";
+          throw error;
+        }
+        await recordCallStatus(callSid, payload.status, payload.notification_type, {
+          duration: payload.duration !== null && payload.duration !== undefined && Number.isFinite(Number(payload.duration))
+            ? Math.max(0, Math.floor(Number(payload.duration)))
+            : undefined,
+          raw_status: payload.raw_status || null,
+          event_timestamp: payload.timestamp || null,
+        });
+        if (payload.status === "completed") {
+          const session = activeCalls.get(callSid);
+          if (session?.startTime) await handleCallEnd(callSid, session.startTime);
+          activeCalls.delete(callSid);
+          await db?.deleteCallRuntimeState?.(callSid).catch(() => {});
+          if (event.provider === "plivo") clearPlivoCallMappings(callSid);
+          if (event.provider === "vonage") clearVonageCallMappings(callSid);
+        }
+        return { ok: true };
+      }
       if (event.provider !== "twilio" || event.event_type !== "call_status") {
         const error = new Error("provider_webhook_event_processor_unavailable");
         error.code = "provider_webhook_event_processor_unavailable";
@@ -37331,6 +37356,16 @@ registerWebhookRoutes(app, {
   enqueueTwilioCallStatusInbox: (normalized) => db.enqueueProviderWebhookInbox({
     ...normalized,
     provider: "twilio",
+    event_type: "call_status",
+  }),
+  enqueuePlivoCallStatusInbox: (normalized) => db.enqueueProviderWebhookInbox({
+    ...normalized,
+    provider: "plivo",
+    event_type: "call_status",
+  }),
+  enqueueVonageCallStatusInbox: (normalized) => db.enqueueProviderWebhookInbox({
+    ...normalized,
+    provider: "vonage",
     event_type: "call_status",
   }),
   getDb: () => db,

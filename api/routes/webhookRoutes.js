@@ -1215,6 +1215,84 @@ function normalizeTwilioCallStatusPayload(body = {}) {
   };
 }
 
+function normalizePlivoCallStatusPayload(payload = {}, canonicalEvent = {}, callSid = "", providerUuid = "") {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { error: "invalid_plivo_call_status_payload" };
+  }
+  const normalizedCallSid = String(callSid || canonicalEvent.call_sid || "").trim();
+  const normalizedStatus = String(canonicalEvent.status || "").trim().toLowerCase();
+  const rawStatus = String(canonicalEvent.raw_status || "").trim().slice(0, 64);
+  const uuid = String(providerUuid || payload.CallUUID || payload.call_uuid || payload.callUuid || payload.CallUuid || payload.uuid || payload.request_uuid || payload.RequestUUID || "").trim().slice(0, 128);
+  const timestamp = String(canonicalEvent.timestamp || "").trim().slice(0, 80);
+  const duration = canonicalEvent.duration !== null && canonicalEvent.duration !== undefined && Number.isFinite(Number(canonicalEvent.duration))
+    ? Math.max(0, Math.floor(Number(canonicalEvent.duration)))
+    : null;
+  if (!normalizedCallSid || normalizedCallSid.length > 128 || !normalizedStatus || normalizedStatus.length > 32) {
+    return { error: "invalid_plivo_call_status_payload" };
+  }
+  if ([normalizedCallSid, normalizedStatus, rawStatus, uuid, timestamp].some((value) => /[\u0000-\u001f\u007f]/.test(value))) {
+    return { error: "invalid_plivo_call_status_payload" };
+  }
+  const normalizedPayload = {
+    call_sid: normalizedCallSid,
+    status: normalizedStatus,
+    raw_status: rawStatus || normalizedStatus,
+    duration,
+    timestamp: timestamp || null,
+    provider_call_ref: uuid || null,
+    notification_type: canonicalEvent.notification_type || null,
+  };
+  const payloadJson = JSON.stringify(normalizedPayload);
+  if (Buffer.byteLength(payloadJson, "utf8") > 2048) return { error: "invalid_plivo_call_status_payload" };
+  const payloadHash = crypto.createHash("sha256").update(payloadJson, "utf8").digest("hex");
+  return {
+    payload: normalizedPayload,
+    payload_hash: payloadHash,
+    event_id: payloadHash,
+    call_id: normalizedCallSid,
+    account_scope: "default",
+  };
+}
+
+function normalizeVonageCallStatusPayload(payload = {}, canonicalEvent = {}, callSid = "", uuid = "") {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { error: "invalid_vonage_call_status_payload" };
+  }
+  const normalizedCallSid = String(callSid || canonicalEvent.call_sid || "").trim();
+  const normalizedStatus = String(canonicalEvent.status || "").trim().toLowerCase();
+  const rawStatus = String(canonicalEvent.raw_status || "").trim().slice(0, 64);
+  const providerCallRef = String(uuid || payload.uuid || payload.conversation_uuid || "").trim().slice(0, 128);
+  const timestamp = String(canonicalEvent.timestamp || "").trim().slice(0, 80);
+  const duration = canonicalEvent.duration !== null && canonicalEvent.duration !== undefined && Number.isFinite(Number(canonicalEvent.duration))
+    ? Math.max(0, Math.floor(Number(canonicalEvent.duration)))
+    : null;
+  if (!normalizedCallSid || normalizedCallSid.length > 128 || !normalizedStatus || normalizedStatus.length > 32) {
+    return { error: "invalid_vonage_call_status_payload" };
+  }
+  if ([normalizedCallSid, normalizedStatus, rawStatus, providerCallRef, timestamp].some((value) => /[\u0000-\u001f\u007f]/.test(value))) {
+    return { error: "invalid_vonage_call_status_payload" };
+  }
+  const normalizedPayload = {
+    call_sid: normalizedCallSid,
+    status: normalizedStatus,
+    raw_status: rawStatus || normalizedStatus,
+    duration,
+    timestamp: timestamp || null,
+    provider_call_ref: providerCallRef || null,
+    notification_type: canonicalEvent.notification_type || null,
+  };
+  const payloadJson = JSON.stringify(normalizedPayload);
+  if (Buffer.byteLength(payloadJson, "utf8") > 2048) return { error: "invalid_vonage_call_status_payload" };
+  const payloadHash = crypto.createHash("sha256").update(payloadJson, "utf8").digest("hex");
+  return {
+    payload: normalizedPayload,
+    payload_hash: payloadHash,
+    event_id: payloadHash,
+    call_id: normalizedCallSid,
+    account_scope: "default",
+  };
+}
+
 function createCallStatusWebhookHandler(ctx = {}) {
   const { requireValidTwilioSignature, processCallStatusWebhookPayload, enqueueTwilioCallStatusInbox } = ctx;
   return async function handleCallStatusWebhook(req, res) {
@@ -2041,6 +2119,7 @@ function createVonageEventWebhookHandler(ctx = {}) {
     getVonageDtmfDigits,
     shouldProcessProviderEvent,
     shouldProcessProviderEventAsync,
+    enqueueVonageCallStatusInbox,
     resolveVonageCallSid,
     isOutboundVonageDirection,
     buildVonageInboundCallSid,
@@ -2088,16 +2167,24 @@ function createVonageEventWebhookHandler(ctx = {}) {
         dtmf: dtmfDigits || null,
         direction: normalizedPayload?.direction || null,
       };
-      const dedupeDecision = await dedupeProviderEvent(
-        shouldProcessProviderEventAsync,
-        shouldProcessProviderEvent,
-        "vonage_event",
-        dedupePayload,
-      );
-      if (shouldShortCircuitProviderDedupe(res, dedupeDecision)) {
-        logProviderDedupeFailure("vonage_event_dedupe_unavailable", req, dedupeDecision);
-        logProviderDedupeSkip("vonage_event_duplicate_ignored", req, dedupeDecision);
-        return;
+      const inboxStatusCandidate = typeof enqueueVonageCallStatusInbox === "function" && Boolean(status);
+      const needsLegacyDedupe = !inboxStatusCandidate || Boolean(dtmfDigits);
+      let legacyDuplicate = false;
+      if (needsLegacyDedupe) {
+        const dedupeDecision = await dedupeProviderEvent(
+          shouldProcessProviderEventAsync,
+          shouldProcessProviderEvent,
+          "vonage_event",
+          dedupePayload,
+        );
+        if (dedupeDecision?.duplicate) {
+          legacyDuplicate = true;
+          logProviderDedupeSkip("vonage_event_duplicate_ignored", req, dedupeDecision);
+          if (!inboxStatusCandidate) return;
+        } else if (shouldShortCircuitProviderDedupe(res, dedupeDecision)) {
+          logProviderDedupeFailure("vonage_event_dedupe_unavailable", req, dedupeDecision);
+          return;
+        }
       }
       const durationRaw =
         payload.duration ||
@@ -2135,7 +2222,7 @@ function createVonageEventWebhookHandler(ctx = {}) {
         rememberVonageCallMapping(callSid, uuid, "event");
       }
 
-      if (callSid && dtmfDigits) {
+      if (callSid && dtmfDigits && !legacyDuplicate) {
         const existingConfig = callConfigurations.get(callSid);
         if (!existingConfig) {
           ensureCallSetup(callSid, normalizedPayload, {
@@ -2164,6 +2251,14 @@ function createVonageEventWebhookHandler(ctx = {}) {
           uuid: uuid || null,
           status: String(status),
         });
+      }
+      if (typeof enqueueVonageCallStatusInbox === "function") {
+        if (callSid && canonicalEvent.status) {
+          const normalized = normalizeVonageCallStatusPayload(payload, canonicalEvent, callSid, uuid);
+          if (normalized.error) return res.status(400).send("Invalid webhook payload");
+          await enqueueVonageCallStatusInbox(normalized);
+        }
+        return res.status(200).send("OK");
       }
       if (callSid && canonicalEvent.status) {
         const parsedDuration = parseInt(durationRaw, 10);
@@ -2208,8 +2303,16 @@ function createVonageEventWebhookHandler(ctx = {}) {
 
       return res.status(200).send("OK");
     } catch (error) {
-      console.error("Vonage webhook error:", error);
-      return res.status(200).send("OK");
+      if (typeof enqueueVonageCallStatusInbox === "function") {
+        console.error("Vonage webhook processing failed", {
+          code: error?.code || "provider_webhook_inbox_enqueue_failed",
+        });
+      } else {
+        console.error("Vonage webhook error:", error);
+      }
+      return res.status(typeof enqueueVonageCallStatusInbox === "function" ? 503 : 200).send(
+        typeof enqueueVonageCallStatusInbox === "function" ? "Service unavailable" : "OK",
+      );
     }
   };
 }
@@ -2454,6 +2557,7 @@ function createPlivoEventWebhookHandler(ctx = {}) {
     getPlivoCallUuid,
     shouldProcessProviderEvent,
     shouldProcessProviderEventAsync,
+    enqueuePlivoCallStatusInbox,
     recordCallStatus,
     handleCallEnd,
     clearPlivoCallMappings,
@@ -2480,6 +2584,19 @@ function createPlivoEventWebhookHandler(ctx = {}) {
           payload.eventTimestamp ||
           null,
       };
+      const canonicalEvent = buildCanonicalCallStatusEvent(
+        "plivo",
+        payload || {},
+        { callSid },
+      );
+      if (typeof enqueuePlivoCallStatusInbox === "function") {
+        if (callSid && canonicalEvent.status) {
+          const normalized = normalizePlivoCallStatusPayload(payload, canonicalEvent, callSid, plivoUuid);
+          if (normalized.error) return res.status(400).send("Invalid webhook payload");
+          await enqueuePlivoCallStatusInbox(normalized);
+        }
+        return res.status(200).send("OK");
+      }
       const dedupeDecision = await dedupeProviderEvent(
         shouldProcessProviderEventAsync,
         shouldProcessProviderEvent,
@@ -2491,12 +2608,6 @@ function createPlivoEventWebhookHandler(ctx = {}) {
         logProviderDedupeSkip("plivo_event_duplicate_ignored", req, dedupeDecision);
         return;
       }
-
-      const canonicalEvent = buildCanonicalCallStatusEvent(
-        "plivo",
-        payload || {},
-        { callSid },
-      );
       if (callSid && canonicalEvent.status) {
         await recordCallStatus(
           callSid,
@@ -2535,8 +2646,16 @@ function createPlivoEventWebhookHandler(ctx = {}) {
       }
       return res.status(200).send("OK");
     } catch (error) {
-      console.error("Plivo webhook error:", error);
-      return res.status(200).send("OK");
+      if (typeof enqueuePlivoCallStatusInbox === "function") {
+        console.error("Plivo webhook processing failed", {
+          code: error?.code || "provider_webhook_inbox_enqueue_failed",
+        });
+      } else {
+        console.error("Plivo webhook error:", error);
+      }
+      return res.status(typeof enqueuePlivoCallStatusInbox === "function" ? 503 : 200).send(
+        typeof enqueuePlivoCallStatusInbox === "function" ? "Service unavailable" : "OK",
+      );
     }
   };
 }
@@ -3447,6 +3566,8 @@ module.exports = {
   withWebhookAckMetrics,
   createCallStatusWebhookHandler,
   normalizeTwilioCallStatusPayload,
+  normalizePlivoCallStatusPayload,
+  normalizeVonageCallStatusPayload,
   createSpekoWebhookHandler,
   createSpekoAgentToolHandler,
   createVonageEventWebhookHandler,
@@ -3460,5 +3581,7 @@ module.exports = {
     normalizeSpekoCallStatus,
     createWebhookAuthGuard,
     normalizeTwilioCallStatusPayload,
+    normalizePlivoCallStatusPayload,
+    normalizeVonageCallStatusPayload,
   },
 };
