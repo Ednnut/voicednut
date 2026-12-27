@@ -40,6 +40,7 @@ bot/tests/*
 !bot/tests/operatorReadinessContract.test.js
 !bot/tests/callTimelineApi.test.js
 !bot/tests/callLogApi.test.js
+!bot/tests/operatorProviderApi.test.js
 
 # Local overrides/secrets
 *.local

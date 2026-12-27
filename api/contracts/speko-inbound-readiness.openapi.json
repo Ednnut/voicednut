@@ -1,0 +1,47 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Voicednut SPEKO inbound readiness API", "version": "1.0.0", "description": "Read-only SPEKO inbound configuration and phone-number assignment evidence. This operation does not modify provider settings." },
+  "paths": {
+    "/admin/speko/inbound-readiness": {
+      "get": {
+        "operationId": "getSpekoInboundReadiness",
+        "summary": "Read SPEKO inbound number assignment evidence",
+        "security": [{ "AdminToken": [] }],
+        "responses": {
+          "200": { "description": "Local route and provider number assignment are verified", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InboundReadinessResponse" } } } },
+          "409": { "description": "Staging configuration or provider assignment is incomplete", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InboundReadinessResponse" } } } },
+          "503": { "description": "Provider assignment could not be read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InboundReadinessResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "ProviderAssignmentEvidence": {
+        "type": "object",
+        "required": ["status", "source", "checked_at", "age_seconds", "freshness", "reason"],
+        "properties": {
+          "status": { "type": "string", "enum": ["verified", "failed", "unknown"] },
+          "source": { "const": "read_only_speko_phone_number_catalog" },
+          "checked_at": { "type": ["string", "null"], "format": "date-time" },
+          "age_seconds": { "type": ["integer", "null"], "minimum": 0 },
+          "freshness": { "type": "string", "enum": ["fresh", "stale", "unknown"] },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "InboundReadinessResponse": {
+        "type": "object",
+        "required": ["success", "provider_assignment"],
+        "properties": {
+          "success": { "type": "boolean" },
+          "local_route_configured": { "type": "boolean" },
+          "provider_assignment": { "$ref": "#/components/schemas/ProviderAssignmentEvidence" },
+          "error": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

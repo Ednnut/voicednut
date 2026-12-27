@@ -242,7 +242,7 @@ async function calllogSearchFlow(conversation, ctx) {
             query,
             { limit: 10, signal },
         ));
-        const results = res.results;
+        const results = Array.isArray(res.results) ? res.results : [];
         if (!results.length) {
             await ctx.reply('ℹ️ No matches found.', {
                 reply_markup: buildCalllogResultKeyboard(ctx)
@@ -421,7 +421,7 @@ async function calllogEventsFlow(conversation, ctx) {
                 offset,
                 telegramChatId: String(ctx.from?.id || '')
             });
-            const events = res.events;
+            const events = Array.isArray(res.events) ? res.events : [];
             if (!events.length) {
                 await ctx.reply(pageNumber === 0 ? 'ℹ️ No recent events found.' : 'ℹ️ No older events found.', {
                     reply_markup: buildCalllogResultKeyboard(ctx)

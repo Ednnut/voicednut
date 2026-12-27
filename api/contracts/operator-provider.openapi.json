@@ -1,0 +1,107 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut operator provider status API",
+    "version": "snapshot",
+    "description": "Contract for the existing authenticated provider status read. It reports configuration and locally computed readiness; it does not run provider preflight probes or mutate provider settings."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/provider": {
+      "get": {
+        "operationId": "getOperatorProviderStatus",
+        "summary": "Read operator provider configuration and readiness",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "channel", "in": "query", "required": false, "schema": { "type": "string", "enum": ["call", "sms", "email"] } }
+        ],
+        "responses": {
+          "200": { "description": "Current and supported provider configuration with locally computed readiness.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorProviderStatusResponse" } } } },
+          "400": { "description": "Unsupported channel.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorProviderErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorProviderErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "schemas": {
+      "OperatorProviderErrorResponse": {
+        "type": "object",
+        "required": ["success", "error"],
+        "properties": { "success": { "const": false }, "error": { "type": "string" } },
+        "additionalProperties": true
+      },
+      "OperatorProviderStatusResponse": {
+        "type": "object",
+        "required": ["provider", "supported_providers", "providers"],
+        "properties": {
+          "channel": { "type": "string", "enum": ["call", "sms", "email"] },
+          "provider": { "type": "string" },
+          "stored_provider": { "type": "string" },
+          "supported_providers": { "type": "array", "items": { "type": "string" } },
+          "twilio_ready": { "type": "boolean" },
+          "plivo_ready": { "type": "boolean" },
+          "vonage_ready": { "type": "boolean" },
+          "speko_ready": { "type": "boolean" },
+          "speko_readiness": { "$ref": "#/components/schemas/SpekoReadiness" },
+          "speko_release_readiness": { "type": "object", "additionalProperties": true },
+          "speko_capability_evidence": { "type": "object", "additionalProperties": true },
+          "speko_inbound_readiness": { "type": "object", "additionalProperties": true },
+          "sms_provider": { "type": "string" },
+          "sms_stored_provider": { "type": "string" },
+          "sms_supported_providers": { "type": "array", "items": { "type": "string" } },
+          "sms_readiness": { "type": "object", "additionalProperties": { "type": "boolean" } },
+          "email_provider": { "type": "string" },
+          "email_stored_provider": { "type": "string" },
+          "email_supported_providers": { "type": "array", "items": { "type": "string" } },
+          "email_readiness": { "type": "object", "additionalProperties": { "type": "boolean" } },
+          "providers": { "$ref": "#/components/schemas/ProviderChannels" },
+          "compatibility": { "type": "object", "additionalProperties": true },
+          "call_provider_exclusive": { "type": "boolean" }
+        },
+        "additionalProperties": true
+      },
+      "SpekoReadiness": {
+        "type": "object",
+        "required": ["status", "evidence", "live_verified", "transports"],
+        "properties": {
+          "status": { "type": "string", "enum": ["configured", "not_configured"] },
+          "evidence": { "const": "configuration_only" },
+          "live_verified": { "const": false },
+          "transports": {
+            "type": "object",
+            "properties": {
+              "http_origin": { "type": ["string", "null"] },
+              "websocket_origin": { "type": ["string", "null"] }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "ProviderChannels": {
+        "type": "object",
+        "required": ["call", "sms", "email"],
+        "properties": {
+          "call": { "$ref": "#/components/schemas/ProviderChannelState" },
+          "sms": { "$ref": "#/components/schemas/ProviderChannelState" },
+          "email": { "$ref": "#/components/schemas/ProviderChannelState" }
+        },
+        "additionalProperties": true
+      },
+      "ProviderChannelState": {
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string" },
+          "stored_provider": { "type": "string" },
+          "supported_providers": { "type": "array", "items": { "type": "string" } },
+          "readiness": { "type": "object", "additionalProperties": { "type": "boolean" } }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

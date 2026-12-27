@@ -5,6 +5,8 @@ const { buildLine, section, escapeMarkdown, renderMenu } = require('../utils/ui'
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
 const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
+const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
+const { getSpekoToolReadiness, getSpekoInboundReadiness } = require('../utils/spekoToolReadinessApi');
 const { startOperation, ensureOperationActive } = require('../utils/sessionState');
 const { normalizeSupportReference, formatSpekoSupportReference } = require('../utils/spekoSupportReference');
 const {
@@ -171,15 +173,12 @@ async function showSpekoToolReadiness(ctx) {
             await ctx.reply('❌ Access denied. Staging evidence is available to administrators only.');
             return;
         }
-        const response = await httpClient.get(
-            ctx,
-            `${config.apiUrl}/admin/speko/tool-readiness`,
-            {
-                timeout: 15000,
-                headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
-            },
+        const data = await getSpekoToolReadiness(
+            httpClient,
+            config.apiUrl,
+            { [ADMIN_HEADER_NAME]: config.admin.apiToken },
         );
-        await ctx.reply(formatSpekoToolReadiness(response?.data || {}));
+        await ctx.reply(formatSpekoToolReadiness(data || {}));
     } catch (error) {
         if (error.response?.data?.evidence) {
             await ctx.reply(formatSpekoToolReadiness(error.response.data));
@@ -196,15 +195,12 @@ async function showSpekoInboundAssignment(ctx) {
             await ctx.reply('❌ Access denied. Staging evidence is available to administrators only.');
             return;
         }
-        const response = await httpClient.get(
-            ctx,
-            `${config.apiUrl}/admin/speko/inbound-readiness`,
-            {
-                timeout: 15000,
-                headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
-            },
+        const data = await getSpekoInboundReadiness(
+            httpClient,
+            config.apiUrl,
+            { [ADMIN_HEADER_NAME]: config.admin.apiToken },
         );
-        await ctx.reply(formatSpekoInboundAssignment(response?.data || {}));
+        await ctx.reply(formatSpekoInboundAssignment(data || {}));
     } catch (error) {
         if (error.response?.data?.provider_assignment) {
             await ctx.reply(formatSpekoInboundAssignment(error.response.data));
@@ -229,16 +225,13 @@ async function fetchProviderStatus({ force = false } = {}) {
     if (!force && statusCache.value && Date.now() - statusCache.fetchedAt < STATUS_CACHE_TTL_MS) {
         return statusCache.value;
     }
-    const response = await httpClient.get(null, `${config.apiUrl}/admin/provider`, {
-        timeout: 10000,
-        headers: {
-            [ADMIN_HEADER_NAME]: config.admin.apiToken,
-            'Content-Type': 'application/json',
-        },
+    const status = await getOperatorProviderStatus(httpClient, config.apiUrl, {
+        [ADMIN_HEADER_NAME]: config.admin.apiToken,
+        'Content-Type': 'application/json',
     });
-    statusCache.value = response.data;
+    statusCache.value = status;
     statusCache.fetchedAt = Date.now();
-    return response.data;
+    return status;
 }
 
 function formatProviderError(error, actionLabel) {

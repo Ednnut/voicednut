@@ -1,0 +1,58 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO tool readiness API",
+    "version": "1.0.0",
+    "description": "Read-only configuration and provider evidence for SPEKO tools. The route never changes provider or agent configuration."
+  },
+  "paths": {
+    "/admin/speko/tool-readiness": {
+      "get": {
+        "operationId": "getSpekoToolReadiness",
+        "summary": "Read SPEKO tool readiness evidence",
+        "security": [{ "AdminToken": [] }],
+        "responses": {
+          "200": { "description": "Required tool evidence passed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ToolReadinessResponse" } } } },
+          "409": { "description": "Staging prerequisites or tool evidence are not ready", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ToolReadinessResponse" } } } },
+          "503": { "description": "Provider evidence read unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ToolReadinessResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "ReadinessCheck": {
+        "type": "object",
+        "required": ["key", "ready", "status"],
+        "properties": { "key": { "type": "string" }, "ready": { "type": "boolean" }, "status": { "type": "string" } },
+        "additionalProperties": true
+      },
+      "ToolRuntimeReadiness": {
+        "type": "object",
+        "required": ["status", "evidence", "live_verified", "selected_agent_tool_availability", "simulation_mode", "checks"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "not_ready"] },
+          "evidence": { "const": "configuration_only" },
+          "live_verified": { "const": false },
+          "selected_agent_tool_availability": { "type": "string", "enum": ["unknown", "available", "unavailable"] },
+          "simulation_mode": { "type": "string", "enum": ["unknown", "enabled", "disabled"] },
+          "checks": { "type": "array", "items": { "$ref": "#/components/schemas/ReadinessCheck" } }
+        },
+        "additionalProperties": true
+      },
+      "ToolReadinessResponse": {
+        "type": "object",
+        "required": ["success", "evidence"],
+        "properties": {
+          "success": { "type": "boolean" },
+          "agent_id": { "type": "string" },
+          "error": { "type": "string" },
+          "evidence": { "type": "object", "additionalProperties": true },
+          "tool_runtime": { "$ref": "#/components/schemas/ToolRuntimeReadiness" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}
