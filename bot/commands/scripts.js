@@ -39,6 +39,7 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 /** @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseOperationHistoryResponse']} SpekoReleaseOperationHistoryResponse */
 /** @typedef {import('../contracts/generated/spekoAgentCalls').components['schemas']['SpekoAgentCallsResponse']} SpekoAgentCallsResponse */
 /** @typedef {import('../contracts/generated/spekoAgentOperations').components['schemas']['SpekoAgentOperationsResponse']} SpekoAgentOperationsResponse */
+/** @typedef {import('../contracts/generated/spekoAgentLifecycleAudit').components['schemas']['SpekoAgentLifecycleAuditResponse']} SpekoAgentLifecycleAuditResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1683,7 +1684,7 @@ async function fetchSpekoAgentEvaluationReportPage(agentId, versionNumber, curso
 }
 
 async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoAgentLifecycleAuditResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: '/admin/speko/agent-lifecycle-audit',
     params: {
@@ -1693,7 +1694,7 @@ async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
         Object.entries(filters).filter(([, value]) => value !== null && value !== undefined && value !== ''),
       ),
     },
-  });
+  }));
   if (!Array.isArray(data?.events)) {
     throw new Error('The Speko lifecycle audit returned an invalid event list.');
   }

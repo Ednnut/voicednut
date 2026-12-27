@@ -1,0 +1,75 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO agent lifecycle audit API",
+    "version": "1.0.0",
+    "description": "Read-only, bounded and redacted lifecycle audit events for SPEKO agents."
+  },
+  "paths": {
+    "/admin/speko/agent-lifecycle-audit": {
+      "get": {
+        "operationId": "listSpekoAgentLifecycleAudit",
+        "summary": "List redacted SPEKO agent lifecycle events",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 } },
+          { "name": "agent_id", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["started", "succeeded", "failed", "uncertain", "acknowledged", "reconciled"] } },
+          { "name": "operation", "in": "query", "required": false, "schema": { "type": "string", "enum": ["create", "draft_update", "deploy", "rollback", "readiness_review", "reconcile"] } },
+          { "name": "reason_code", "in": "query", "required": false, "schema": { "type": "string", "enum": ["manual_draft_edit", "template_import"] } },
+          { "name": "actor_id", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "from", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time", "maxLength": 64 } },
+          { "name": "to", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time", "maxLength": 64 } }
+        ],
+        "responses": {
+          "200": { "description": "Redacted lifecycle events, newest first", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentLifecycleAuditResponse" } } } },
+          "400": { "description": "Invalid bounded filter", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Audit history could not be read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "503": { "description": "Audit store is unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoAgentLifecycleAuditResponse": {
+        "type": "object", "required": ["success", "events"],
+        "properties": { "success": { "const": true }, "events": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/SpekoAgentLifecycleEvent" } } },
+        "additionalProperties": false
+      },
+      "SpekoAgentLifecycleEvent": {
+        "type": "object", "required": ["event_id", "status", "timestamp", "details"],
+        "properties": {
+          "event_id": { "type": ["string", "null"], "maxLength": 128 },
+          "status": { "type": "string" },
+          "timestamp": { "type": ["string", "null"] },
+          "details": { "$ref": "#/components/schemas/SpekoAgentLifecycleDetails" }
+        },
+        "additionalProperties": false
+      },
+      "SpekoAgentLifecycleDetails": {
+        "type": "object",
+        "properties": {
+          "operation": { "type": "string", "maxLength": 128 }, "agent_id": { "type": "string", "maxLength": 128 },
+          "actor_id": { "type": "string", "maxLength": 128 }, "actor_source": { "type": "string", "maxLength": 128 },
+          "request_id": { "type": "string", "maxLength": 128 }, "release_id": { "type": "string", "maxLength": 128 },
+          "operation_id": { "type": "string", "maxLength": 128 }, "manifest_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+          "reviewed_version": { "type": "integer" }, "target_version": { "type": "integer" }, "resulting_version": { "type": "integer" },
+          "draft_version": { "type": "integer" }, "changed_fields": { "type": "array", "maxItems": 20, "items": { "type": "string", "enum": ["name", "systemPrompt", "firstMessage", "voiceInstructions", "voice", "timezone", "intent", "llmOptions", "stackPreferences", "sttOptions", "ttsOptions", "inboundFirstMessage", "outboundFirstMessage"] } },
+          "reason_code": { "type": "string", "maxLength": 128 }, "release_gate_passed": { "const": true }, "evaluation_report_id": { "type": "string", "maxLength": 128 },
+          "release_checks": { "type": "object", "properties": { "draft_diff_reviewed": { "const": true }, "simulated_test_reviewed": { "const": true }, "failure_paths_reviewed": { "const": true }, "rollback_ready": { "const": true } }, "additionalProperties": false },
+          "script_bindings": { "type": "array", "maxItems": 500, "items": { "type": "object", "required": ["script_id", "version", "lifecycle_state"], "properties": { "script_id": { "type": "string" }, "version": { "type": ["integer", "null"] }, "lifecycle_state": { "type": "string", "enum": ["draft", "review", "approved", "live"] } }, "additionalProperties": false } },
+          "script_bindings_total": { "type": "integer" }, "script_bindings_truncated": { "const": true }, "finding_keys": { "type": "array", "maxItems": 50, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          "snapshot_fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "related_request_id": { "type": "string", "maxLength": 128 },
+          "reconciliation_outcome": { "type": "string", "enum": ["confirmed_succeeded", "confirmed_not_applied", "unresolved"] },
+          "observed_live_version": { "type": "integer" }, "observed_draft_version": { "type": "integer" },
+          "provider_version_history_verified": { "type": "boolean" }, "error_code": { "type": "string", "maxLength": 128 }
+        },
+        "additionalProperties": false
+      },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}
