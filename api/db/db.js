@@ -190,8 +190,10 @@ class EnhancedDatabase {
                 console.log('Connected to enhanced SQLite database');
                 this.applyConnectionPragmas()
                     .then(() => this.createEnhancedTables())
+                    .then(() => this.ensureCustomerResourceAccessAuditTypes())
                     .then(() => this.ensureCallJobDlqResolvedStatus())
                     .then(() => this.ensureSpekoAuditColumns())
+                    .then(() => this.ensureSpekoWebhookInboxLeaseTokenColumn())
                     .then(() => this.initializeSMSTables())
                     .then(() => this.initializeEmailTables())
                     .then(() => this.initializePostCallAutomationTables())
@@ -348,6 +350,30 @@ class EnhancedDatabase {
                 FOREIGN KEY(release_id) REFERENCES customer_agent_release_manifests(id) ON DELETE RESTRICT,
                 FOREIGN KEY(actor_id) REFERENCES customer_users(id) ON DELETE RESTRICT
             )`,
+            `CREATE TABLE IF NOT EXISTS customer_resource_access_audit (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                resource_type TEXT NOT NULL CHECK(resource_type IN (
+                    'user', 'organization', 'organization_members',
+                    'knowledge_base_collection', 'knowledge_base_documents', 'agent_knowledge_bases',
+                    'agent_collection', 'agent', 'agent_versions', 'agent_releases', 'agent_release',
+                    'agent_release_evaluations', 'agent_evaluations', 'agent_evaluation_summary',
+                    'call_collection', 'call', 'transcript', 'recording_metadata', 'usage'
+                )),
+                resource_id TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action = 'read'),
+                request_id TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_customer_resource_access_audit_org_created
+                ON customer_resource_access_audit(organization_id, created_at DESC, id DESC)`,
+            `CREATE TRIGGER IF NOT EXISTS customer_resource_access_audit_no_update
+                BEFORE UPDATE ON customer_resource_access_audit
+                BEGIN SELECT RAISE(ABORT, 'customer_resource_access_audit_is_append_only'); END`,
+            `CREATE TRIGGER IF NOT EXISTS customer_resource_access_audit_no_delete
+                BEFORE DELETE ON customer_resource_access_audit
+                BEGIN SELECT RAISE(ABORT, 'customer_resource_access_audit_is_append_only'); END`,
             `CREATE TABLE IF NOT EXISTS customer_agent_release_approvals (
                 id TEXT PRIMARY KEY,
                 organization_id TEXT NOT NULL,
@@ -984,6 +1010,7 @@ class EnhancedDatabase {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 lease_until DATETIME,
+                lease_token TEXT,
                 last_error_code TEXT,
                 received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 processed_at DATETIME,
@@ -1237,6 +1264,9 @@ class EnhancedDatabase {
                 status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'completed', 'failed')),
                 response_payload TEXT,
                 error_message TEXT,
+                outcome_uncertain INTEGER NOT NULL DEFAULT 0,
+                uncertainty_code TEXT,
+                uncertain_at DATETIME,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
@@ -1346,6 +1376,7 @@ class EnhancedDatabase {
         }
 
         await this.ensureCustomerUserColumns();
+        await this.ensureOutboundCallIdempotencyColumns();
 
         await this.ensureCallColumns([
             'digit_summary', 'digit_count', 'last_otp', 'last_otp_masked', 'direction',
@@ -1507,6 +1538,7 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_outbound_call_idem_provider ON outbound_call_idempotency(provider)',
             'CREATE INDEX IF NOT EXISTS idx_outbound_call_idem_status ON outbound_call_idempotency(status)',
             'CREATE INDEX IF NOT EXISTS idx_outbound_call_idem_updated ON outbound_call_idempotency(updated_at)',
+            'CREATE INDEX IF NOT EXISTS idx_outbound_call_idem_uncertain ON outbound_call_idempotency(outcome_uncertain, uncertain_at)',
             'CREATE INDEX IF NOT EXISTS idx_call_script_mutation_idem_status ON call_script_mutation_idempotency(status)',
             'CREATE INDEX IF NOT EXISTS idx_call_script_mutation_idem_updated ON call_script_mutation_idempotency(updated_at)',
             'CREATE INDEX IF NOT EXISTS idx_vonage_call_map_call_sid ON vonage_call_mappings(call_sid)',
@@ -1544,6 +1576,18 @@ class EnhancedDatabase {
         if (columns.some((row) => row.name === 'scope_id')) return;
         await new Promise((resolve, reject) => this.db.run(
             'ALTER TABLE speko_human_call_control_audit ADD COLUMN scope_id TEXT',
+            (err) => err ? reject(err) : resolve(),
+        ));
+    }
+
+    async ensureSpekoWebhookInboxLeaseTokenColumn() {
+        const columns = await new Promise((resolve, reject) => this.db.all(
+            'PRAGMA table_info(speko_webhook_inbox)',
+            (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+        if (columns.some((row) => row.name === 'lease_token')) return;
+        await new Promise((resolve, reject) => this.db.run(
+            'ALTER TABLE speko_webhook_inbox ADD COLUMN lease_token TEXT',
             (err) => err ? reject(err) : resolve(),
         ));
     }
@@ -1590,6 +1634,29 @@ class EnhancedDatabase {
         } catch (error) {
             if (started) await run('ROLLBACK').catch(() => {});
             throw error;
+        }
+    }
+
+    async ensureOutboundCallIdempotencyColumns() {
+        const existing = await new Promise((resolve, reject) => {
+            this.db.all('PRAGMA table_info(outbound_call_idempotency)', (err, rows) => {
+                if (err) reject(err);
+                else resolve(rows || []);
+            });
+        });
+        const existingNames = new Set(existing.map((row) => row.name));
+        for (const [name, definition] of [
+            ['outcome_uncertain', 'INTEGER NOT NULL DEFAULT 0'],
+            ['uncertainty_code', 'TEXT'],
+            ['uncertain_at', 'DATETIME'],
+        ]) {
+            if (existingNames.has(name)) continue;
+            await new Promise((resolve, reject) => {
+                this.db.run(`ALTER TABLE outbound_call_idempotency ADD COLUMN ${name} ${definition}`, (error) => {
+                    if (error) reject(error);
+                    else resolve();
+                });
+            });
         }
     }
 
@@ -1730,6 +1797,59 @@ class EnhancedDatabase {
                     else resolve();
                 });
             });
+        }
+    }
+
+    async ensureCustomerResourceAccessAuditTypes() {
+        const table = await new Promise((resolve, reject) => {
+            this.db.get(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'customer_resource_access_audit'",
+                (error, row) => error ? reject(error) : resolve(row || null),
+            );
+        });
+        if (!table?.sql || table.sql.includes("'knowledge_base_collection'")) return;
+        const run = (sql) => new Promise((resolve, reject) => {
+            this.db.run(sql, (error) => error ? reject(error) : resolve());
+        });
+        try {
+            await run('BEGIN IMMEDIATE');
+            await run('DROP TRIGGER IF EXISTS customer_resource_access_audit_no_update');
+            await run('DROP TRIGGER IF EXISTS customer_resource_access_audit_no_delete');
+            await run('DROP INDEX IF EXISTS idx_customer_resource_access_audit_org_created');
+            await run('ALTER TABLE customer_resource_access_audit RENAME TO customer_resource_access_audit_legacy');
+            await run(`CREATE TABLE customer_resource_access_audit (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                resource_type TEXT NOT NULL CHECK(resource_type IN (
+                    'user', 'organization', 'organization_members',
+                    'knowledge_base_collection', 'knowledge_base_documents', 'agent_knowledge_bases',
+                    'agent_collection', 'agent', 'agent_versions', 'agent_releases', 'agent_release',
+                    'agent_release_evaluations', 'agent_evaluations', 'agent_evaluation_summary',
+                    'call_collection', 'call', 'transcript', 'recording_metadata', 'usage'
+                )),
+                resource_id TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action = 'read'),
+                request_id TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )`);
+            await run(`INSERT INTO customer_resource_access_audit (
+                id, organization_id, actor_id, resource_type, resource_id, action, request_id, created_at
+            ) SELECT id, organization_id, actor_id, resource_type, resource_id, action, request_id, created_at
+              FROM customer_resource_access_audit_legacy`);
+            await run('DROP TABLE customer_resource_access_audit_legacy');
+            await run(`CREATE INDEX idx_customer_resource_access_audit_org_created
+                ON customer_resource_access_audit(organization_id, created_at DESC, id DESC)`);
+            await run(`CREATE TRIGGER customer_resource_access_audit_no_update
+                BEFORE UPDATE ON customer_resource_access_audit
+                BEGIN SELECT RAISE(ABORT, 'customer_resource_access_audit_is_append_only'); END`);
+            await run(`CREATE TRIGGER customer_resource_access_audit_no_delete
+                BEFORE DELETE ON customer_resource_access_audit
+                BEGIN SELECT RAISE(ABORT, 'customer_resource_access_audit_is_append_only'); END`);
+            await run('COMMIT');
+        } catch (error) {
+            await run('ROLLBACK').catch(() => {});
+            throw error;
         }
     }
 
@@ -1954,7 +2074,21 @@ class EnhancedDatabase {
                 UPDATE customer_call_usage
                 SET status = ?, updated_at = CURRENT_TIMESTAMP
                 WHERE organization_id = ? AND idempotency_key_hash = ?
-            `, [normalizedStatus, normalizedOrganizationId, normalizedKeyHash], function(error) {
+                  AND (
+                    status = ? OR
+                    (status = 'reserved' AND ? IN ('submitted', 'uncertain', 'failed')) OR
+                    (status = 'uncertain' AND ? IN ('submitted', 'failed')) OR
+                    (status = 'submitted' AND ? = 'uncertain')
+                  )
+            `, [
+                normalizedStatus,
+                normalizedOrganizationId,
+                normalizedKeyHash,
+                normalizedStatus,
+                normalizedStatus,
+                normalizedStatus,
+                normalizedStatus,
+            ], function(error) {
                 if (error) reject(error);
                 else resolve(this.changes || 0);
             });
@@ -1974,16 +2108,55 @@ class EnhancedDatabase {
             ? Math.max(0, Math.min(86400, Math.floor(Number(durationSeconds))))
             : null;
         if (!usageStatus && duration === null) return 0;
+        const database = this;
         return new Promise((resolve, reject) => {
             this.db.run(`
                 UPDATE customer_call_usage
-                SET status = COALESCE(?, status),
+                SET status = CASE
+                        WHEN ? = 'completed' THEN 'completed'
+                        WHEN ? = 'failed' AND status != 'completed' THEN 'failed'
+                        ELSE status
+                    END,
                     duration_seconds = COALESCE(?, duration_seconds),
                     updated_at = CURRENT_TIMESTAMP
-                WHERE call_sid = ?
-            `, [usageStatus, duration, normalizedCallSid], function(error) {
+                WHERE call_sid = ? AND (
+                    (? = 'completed' AND status != 'completed') OR
+                    (? = 'failed' AND status NOT IN ('failed', 'completed')) OR
+                    (? IS NOT NULL AND duration_seconds != ?)
+                )
+            `, [
+                usageStatus,
+                usageStatus,
+                duration,
+                normalizedCallSid,
+                usageStatus,
+                usageStatus,
+                duration,
+                duration,
+            ], function(error) {
                 if (error) return reject(error);
-                resolve(this.changes || 0);
+                const changes = this.changes || 0;
+                if (!changes) return resolve(0);
+                database.db.get(
+                    'SELECT status, duration_seconds FROM customer_call_usage WHERE call_sid = ? LIMIT 1',
+                    [normalizedCallSid],
+                    (lookupError, row) => {
+                        if (lookupError) return reject(lookupError);
+                        const timelineData = {};
+                        if (row?.status) timelineData.status = row.status;
+                        if (row && Number.isFinite(Number(row.duration_seconds))) {
+                            timelineData.duration_seconds = Number(row.duration_seconds);
+                        }
+                        database.updateCallState(normalizedCallSid, 'usage_updated', timelineData)
+                            .then(() => resolve(changes))
+                            .catch((timelineError) => {
+                                console.error('Customer call usage timeline persistence failed:', {
+                                    code: timelineError?.code || 'call_state_persistence_failed',
+                                });
+                                resolve(changes);
+                            });
+                    },
+                );
             });
         });
     }
@@ -2136,8 +2309,19 @@ class EnhancedDatabase {
 
             Object.entries(fieldMappings).forEach(([key, field]) => {
                 if (additionalData[key] !== undefined) {
-                    updateFields.push(`${field} = ?`);
-                    values.push(additionalData[key]);
+                    // Keep metadata from the same event ordering as `status`.
+                    // SQLite evaluates these CASE expressions against the row
+                    // before the UPDATE, so each field sees the same transition
+                    // decision as the status assignment above.
+                    updateFields.push(`${field} = CASE WHEN ${allowStatusTransitionExpr} THEN ? ELSE ${field} END`);
+                    values.push(
+                        normalizedStatus,
+                        allowTerminalUpgrade ? 1 : 0,
+                        normalizedStatus,
+                        nextStatusRank,
+                        nextStatusRank,
+                        additionalData[key],
+                    );
                 }
             });
 
@@ -2313,15 +2497,16 @@ class EnhancedDatabase {
     async getCallStates(call_sid, options = {}) {
         if (!call_sid) return [];
         const limit = Math.max(1, Math.min(Number(options.limit) || 20, 100));
+        const offset = Math.max(0, Math.min(Number(options.offset) || 0, 1000000));
         return new Promise((resolve, reject) => {
             const sql = `
-                SELECT state, data, timestamp, sequence_number
+                SELECT id, state, data, timestamp, sequence_number
                 FROM call_states
                 WHERE call_sid = ?
-                ORDER BY sequence_number DESC
-                LIMIT ?
+                ORDER BY sequence_number DESC, id DESC
+                LIMIT ? OFFSET ?
             `;
-            this.db.all(sql, [call_sid, limit], (err, rows) => {
+            this.db.all(sql, [call_sid, limit, offset], (err, rows) => {
                 if (err) {
                     reject(err);
                     return;
@@ -2336,6 +2521,7 @@ class EnhancedDatabase {
                         }
                     }
                     return {
+                        id: row.id,
                         state: row.state,
                         data,
                         timestamp: row.timestamp,
@@ -5044,17 +5230,18 @@ class EnhancedDatabase {
         const key = String(eventId || '').trim();
         if (!key) return null;
         const lease = Math.max(5, Math.min(Math.floor(Number(leaseSeconds) || 30), 300));
+        const leaseToken = randomUUID();
         const database = this.db;
         return new Promise((resolve, reject) => {
             database.run(
                 `UPDATE speko_webhook_inbox
                  SET status='processing', attempts=attempts+1,
-                     lease_until=datetime('now', ?), updated_at=CURRENT_TIMESTAMP
+                     lease_until=datetime('now', ?), lease_token=?, updated_at=CURRENT_TIMESTAMP
                  WHERE event_id=? AND (
                     (status IN ('pending','retry') AND next_attempt_at<=CURRENT_TIMESTAMP) OR
                     (status='processing' AND lease_until<=CURRENT_TIMESTAMP)
                  )`,
-                [`+${lease} seconds`, key],
+                [`+${lease} seconds`, leaseToken, key],
                 function(err) {
                     if (err) return reject(err);
                     if (!(this.changes || 0)) return resolve(null);
@@ -5080,34 +5267,64 @@ class EnhancedDatabase {
         return candidate ? this.claimSpekoWebhookInboxEvent(candidate.event_id, leaseSeconds) : null;
     }
 
-    async completeSpekoWebhookInboxEvent(eventId) {
+    async renewSpekoWebhookInboxEventLease(eventId, leaseToken, leaseSeconds = 30) {
         const key = String(eventId || '').trim();
-        if (!key) return 0;
+        const token = String(leaseToken || '').trim();
+        if (!key || !token) return 0;
+        const lease = Math.max(5, Math.min(Math.floor(Number(leaseSeconds) || 30), 300));
         return new Promise((resolve, reject) => this.db.run(
-            `UPDATE speko_webhook_inbox SET status='processed', processed_at=CURRENT_TIMESTAMP,
-             lease_until=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP
-             WHERE event_id=? AND status='processing'`,
-            [key], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+            `UPDATE speko_webhook_inbox
+             SET lease_until=datetime('now', ?), updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='processing' AND lease_token=?`,
+            [`+${lease} seconds`, key, token],
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
         ));
     }
 
-    async retrySpekoWebhookInboxEvent(eventId, errorCode, maxAttempts = 8) {
+    async completeSpekoWebhookInboxEvent(eventId, leaseToken) {
         const key = String(eventId || '').trim();
-        if (!key) return null;
+        const token = String(leaseToken || '').trim();
+        if (!key || !token) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE speko_webhook_inbox SET status='processed', processed_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,lease_token=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='processing' AND lease_token=?`,
+            [key, token], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async retrySpekoWebhookInboxEvent(eventId, errorCode, maxAttempts = 8, options = {}) {
+        const key = String(eventId || '').trim();
+        const leaseToken = String(options?.leaseToken || '').trim();
+        if (!key || !leaseToken) return null;
         const row = await new Promise((resolve, reject) => this.db.get(
-            'SELECT attempts FROM speko_webhook_inbox WHERE event_id=?', [key],
+            `SELECT attempts FROM speko_webhook_inbox
+             WHERE event_id=? AND status='processing' AND lease_token=?`, [key, leaseToken],
             (err, value) => err ? reject(err) : resolve(value || null),
         ));
         if (!row) return null;
         const deadLetter = Number(row.attempts) >= Math.max(1, Number(maxAttempts) || 8);
-        const delay = Math.min(300, 2 ** Math.min(Number(row.attempts) || 1, 8));
-        await new Promise((resolve, reject) => this.db.run(
+        const baseDelay = Math.min(300, 2 ** Math.min(Number(row.attempts) || 1, 8));
+        const randomValue = typeof options?.random === 'function' ? Number(options.random()) : Math.random();
+        const random = Number.isFinite(randomValue) ? Math.max(0, Math.min(1, randomValue)) : 0.5;
+        const jitterRatio = Number.isFinite(Number(options?.jitterRatio))
+            ? Math.max(0, Math.min(0.5, Number(options.jitterRatio)))
+            : 0.2;
+        const delay = Math.max(1, Math.min(300,
+            Math.round(baseDelay * (1 + ((random * 2) - 1) * jitterRatio))));
+        const updated = await new Promise((resolve, reject) => this.db.run(
             `UPDATE speko_webhook_inbox SET status=?, next_attempt_at=datetime('now', ?),
-             lease_until=NULL,last_error_code=?,updated_at=CURRENT_TIMESTAMP WHERE event_id=?`,
-            [deadLetter ? 'dead_letter' : 'retry', `+${delay} seconds`, String(errorCode || 'speko_webhook_processing_failed').slice(0, 80), key],
-            (err) => err ? reject(err) : resolve(),
+             lease_until=NULL,lease_token=NULL,last_error_code=?,updated_at=CURRENT_TIMESTAMP
+             WHERE event_id=? AND status='processing' AND lease_token=?`,
+            [deadLetter ? 'dead_letter' : 'retry', `+${delay} seconds`, String(errorCode || 'speko_webhook_processing_failed').slice(0, 80), key, leaseToken],
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
         ));
-        return { status: deadLetter ? 'dead_letter' : 'retry', attempts: Number(row.attempts), next_attempt_seconds: deadLetter ? null : delay };
+        if (!updated) return null;
+        return {
+            status: deadLetter ? 'dead_letter' : 'retry',
+            attempts: Number(row.attempts),
+            next_attempt_seconds: deadLetter ? null : delay,
+        };
     }
 
     async listSpekoWebhookInbox(payload = {}) {
@@ -5274,7 +5491,7 @@ class EnhancedDatabase {
         if (!key) return 0;
         return new Promise((resolve, reject) => this.db.run(
             `UPDATE speko_webhook_inbox SET status='pending',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,
-             lease_until=NULL,last_error_code=NULL,processed_at=NULL,updated_at=CURRENT_TIMESTAMP
+             lease_until=NULL,lease_token=NULL,last_error_code=NULL,processed_at=NULL,updated_at=CURRENT_TIMESTAMP
              WHERE event_id=? AND status='dead_letter'`,
             [key], function(err) { err ? reject(err) : resolve(this.changes || 0); },
         ));
@@ -5602,6 +5819,27 @@ class EnhancedDatabase {
         });
     }
 
+    async markOutboundCallIdempotencyUncertain(payload = {}) {
+        const idempotencyKey = String(payload.idempotency_key || '').trim();
+        const provider = String(payload.provider || '').trim().toLowerCase();
+        if (!idempotencyKey || !provider) return 0;
+        const rawCode = String(payload.uncertainty_code || 'provider_outcome_unknown').trim();
+        const uncertaintyCode = rawCode.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 100) || 'provider_outcome_unknown';
+        return new Promise((resolve, reject) => {
+            this.db.run(`
+                UPDATE outbound_call_idempotency
+                SET outcome_uncertain = 1,
+                    uncertainty_code = ?,
+                    uncertain_at = COALESCE(uncertain_at, CURRENT_TIMESTAMP),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE idempotency_key = ? AND provider = ? AND status = 'pending'
+            `, [uncertaintyCode, idempotencyKey, provider], function(err) {
+                if (err) reject(err);
+                else resolve(this.changes || 0);
+            });
+        });
+    }
+
     async completeOutboundCallIdempotency(payload = {}) {
         const idempotencyKey = String(payload.idempotency_key || '').trim();
         const provider = String(payload.provider || '').trim().toLowerCase();
@@ -5632,6 +5870,9 @@ class EnhancedDatabase {
                     status = excluded.status,
                     response_payload = excluded.response_payload,
                     error_message = excluded.error_message,
+                    outcome_uncertain = 0,
+                    uncertainty_code = NULL,
+                    uncertain_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
             `;
             this.db.run(
@@ -6548,6 +6789,69 @@ class EnhancedDatabase {
         });
     }
 
+    async getWebhookAckMetricsSummary(hours = 24) {
+        const periodHours = Number.isFinite(Number(hours))
+            ? Math.min(720, Math.max(1, Math.floor(Number(hours))))
+            : 24;
+        const sampleLimit = 10000;
+        const routes = ['/webhook/call-status', '/webhook/speko'];
+        const rows = await new Promise((resolve, reject) => {
+            this.db.all(`
+                SELECT details FROM service_health_logs
+                WHERE service_name = 'webhook_ack'
+                  AND status = 'response_completed'
+                  AND timestamp >= datetime('now', ?)
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+            `, [`-${periodHours} hours`, sampleLimit], (error, result) => {
+                if (error) reject(error);
+                else resolve(Array.isArray(result) ? result : []);
+            });
+        });
+        const grouped = new Map(routes.map((route) => [route, []]));
+        for (const row of rows) {
+            let details;
+            try { details = JSON.parse(row.details || '{}'); } catch (_) { continue; }
+            if (!grouped.has(details.route) || details.operation !== 'response_completed') continue;
+            const durationMs = Number(details.duration_ms);
+            const statusCode = Number(details.http_status);
+            if (!Number.isFinite(durationMs) || durationMs < 0 ||
+                !Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) continue;
+            grouped.get(details.route).push({ durationMs, statusCode });
+        }
+        const routeSummaries = routes.map((route) => {
+            const samples = grouped.get(route);
+            const sortedDurations = samples.map((sample) => sample.durationMs).sort((a, b) => a - b);
+            const statusCounts = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0 };
+            let authenticationFailures = 0;
+            for (const sample of samples) {
+                const statusClass = `${Math.floor(sample.statusCode / 100)}xx`;
+                if (Object.hasOwn(statusCounts, statusClass)) statusCounts[statusClass] += 1;
+                if ([401, 403].includes(sample.statusCode)) authenticationFailures += 1;
+            }
+            const p95Index = sortedDurations.length
+                ? Math.ceil(sortedDurations.length * 0.95) - 1
+                : null;
+            const p95Ms = p95Index === null ? null : sortedDurations[p95Index];
+            return {
+                route,
+                completed_response_count: samples.length,
+                status_counts: statusCounts,
+                authentication_failure_count: authenticationFailures,
+                p95_ms: p95Ms,
+                target_ms: 2000,
+                target_met: p95Ms !== null && p95Ms < 2000,
+            };
+        });
+        return {
+            period_hours: periodHours,
+            denominator: 'persisted completed HTTP responses for the fixed webhook routes',
+            sample_limit: sampleLimit,
+            sample_window_truncated: rows.length === sampleLimit,
+            routes: routeSummaries,
+        };
+    }
+
     // Call metrics tracking
     async addCallMetric(call_sid, metric_type, metric_value, metric_data = null) {
         return new Promise((resolve, reject) => {
@@ -6644,35 +6948,203 @@ class EnhancedDatabase {
         const periodHours = Number.isFinite(Number(hours))
             ? Math.min(720, Math.max(1, Math.floor(Number(hours))))
             : 24;
+        const sampleLimit = 10000;
         return new Promise((resolve, reject) => {
-            this.db.all(`
-                SELECT metric_type, metric_value, metric_data
+            this.db.get(`
+                SELECT
+                    COUNT(*) AS total_samples,
+                    COALESCE((
+                        SELECT COUNT(*) FROM call_metrics
+                        WHERE metric_type = 'first_assistant_audio_missing'
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS missing_audio_calls,
+                    COALESCE((
+                        SELECT COUNT(*) FROM call_metrics
+                        WHERE metric_type = 'voice_response_latency_ms'
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS response_total_samples,
+                    COALESCE((
+                        SELECT COUNT(*) FROM call_metrics
+                        WHERE metric_type = 'voice_response_audio_missing'
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS missing_response_turns,
+                    COALESCE((
+                        SELECT SUM(metric_value) FROM call_metrics
+                        WHERE metric_type = 'transcript_persistence_failure'
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS transcript_persistence_failures,
+                    COALESCE((
+                        SELECT SUM(metric_value) FROM call_metrics
+                        WHERE metric_type IN ('voice_tts_generation', 'voice_tts_failure')
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS tts_attempts,
+                    COALESCE((
+                        SELECT COUNT(*) FROM call_metrics
+                        WHERE metric_type = 'asr_confidence'
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS asr_confidence_samples,
+                    COALESCE((
+                        SELECT SUM(metric_value) FROM call_metrics
+                        WHERE metric_type = 'asr_confidence_missing'
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS asr_confidence_missing,
+                    (
+                        SELECT AVG(metric_value) FROM call_metrics
+                        WHERE metric_type = 'asr_confidence'
+                          AND timestamp >= datetime('now', ?)
+                    ) AS asr_confidence_average,
+                    COALESCE((
+                        SELECT json_group_array(json_object(
+                            'provider', provider,
+                            'stt_provider', stt_provider,
+                            'samples', samples,
+                            'average', average
+                        ))
+                        FROM (
+                            SELECT
+                                CASE WHEN json_extract(metric_data, '$.provider') IN ('twilio', 'plivo', 'vonage', 'speko')
+                                    THEN json_extract(metric_data, '$.provider') ELSE 'unknown' END AS provider,
+                                CASE WHEN json_extract(metric_data, '$.stt_provider') = 'deepgram'
+                                    THEN 'deepgram' ELSE 'unknown' END AS stt_provider,
+                                COUNT(*) AS samples,
+                                ROUND(AVG(metric_value), 3) AS average
+                            FROM call_metrics
+                            WHERE metric_type = 'asr_confidence'
+                              AND timestamp >= datetime('now', ?)
+                            GROUP BY provider, stt_provider
+                            ORDER BY provider, stt_provider
+                        )
+                    ), '[]') AS asr_confidence_by_provider,
+                    COALESCE((
+                        SELECT SUM(metric_value) FROM call_metrics
+                        WHERE (
+                            metric_type = 'voice_tts_failure'
+                            OR (metric_type = 'voice_tts_generation'
+                                AND json_extract(metric_data, '$.success') = 0)
+                        )
+                          AND timestamp >= datetime('now', ?)
+                    ), 0) AS tts_failures,
+                    COALESCE((
+                        SELECT json_group_array(json_object(
+                            'provider', provider,
+                            'attempts', attempts,
+                            'failures', failures
+                        ))
+                        FROM (
+                            SELECT
+                                CASE
+                                    WHEN json_extract(metric_data, '$.provider') IN ('twilio', 'plivo', 'vonage', 'speko')
+                                    THEN json_extract(metric_data, '$.provider')
+                                    ELSE 'unknown'
+                                END AS provider,
+                                SUM(metric_value) AS attempts,
+                                SUM(CASE
+                                    WHEN metric_type = 'voice_tts_failure'
+                                      OR json_extract(metric_data, '$.success') = 0
+                                    THEN metric_value ELSE 0
+                                END) AS failures
+                            FROM call_metrics
+                            WHERE metric_type IN ('voice_tts_generation', 'voice_tts_failure')
+                              AND timestamp >= datetime('now', ?)
+                            GROUP BY CASE
+                                WHEN json_extract(metric_data, '$.provider') IN ('twilio', 'plivo', 'vonage', 'speko')
+                                THEN json_extract(metric_data, '$.provider')
+                                ELSE 'unknown'
+                            END
+                            ORDER BY provider
+                        )
+                    ), '[]') AS tts_by_provider
+                    , COALESCE((
+                        SELECT COUNT(*) FROM call_metrics
+                        WHERE metric_type = 'tool_execution_latency_ms'
+                          AND timestamp >= datetime('now', '-${periodHours} hours')
+                    ), 0) AS tool_latency_samples
+                    , (
+                        SELECT AVG(metric_value) FROM call_metrics
+                        WHERE metric_type = 'tool_execution_latency_ms'
+                          AND timestamp >= datetime('now', '-${periodHours} hours')
+                    ) AS tool_latency_average
+                    , COALESCE((
+                        SELECT json_group_array(json_object(
+                            'provider', provider,
+                            'tool', tool,
+                            'outcome', outcome,
+                            'samples', samples,
+                            'average_ms', average_ms,
+                            'max_ms', max_ms
+                        ))
+                        FROM (
+                            SELECT
+                                CASE WHEN json_extract(metric_data, '$.provider') IN ('twilio', 'plivo', 'vonage', 'speko')
+                                    THEN json_extract(metric_data, '$.provider') ELSE 'unknown' END AS provider,
+                                CASE WHEN json_extract(metric_data, '$.tool') GLOB '[A-Za-z]*'
+                                       AND length(json_extract(metric_data, '$.tool')) BETWEEN 1 AND 64
+                                    THEN json_extract(metric_data, '$.tool') ELSE 'unknown' END AS tool,
+                                CASE WHEN json_extract(metric_data, '$.outcome') IN ('success', 'failure')
+                                    THEN json_extract(metric_data, '$.outcome') ELSE 'unknown' END AS outcome,
+                                COUNT(*) AS samples,
+                                ROUND(AVG(metric_value), 1) AS average_ms,
+                                MAX(metric_value) AS max_ms
+                            FROM call_metrics
+                            WHERE metric_type = 'tool_execution_latency_ms'
+                              AND timestamp >= datetime('now', '-${periodHours} hours')
+                            GROUP BY provider, tool, outcome
+                            ORDER BY provider, tool, outcome
+                        )
+                    ), '[]') AS tool_latency_by_dimension
                 FROM call_metrics
-                WHERE metric_type IN ('first_assistant_audio_ms', 'transcript_persistence_failure')
+                WHERE metric_type = 'first_assistant_audio_ms'
                   AND timestamp >= datetime('now', ?)
-                ORDER BY timestamp DESC
-                LIMIT 10000
-            `, [`-${periodHours} hours`], (err, rows) => {
-                if (err) return reject(err);
-                const firstAudioMs = [];
-                let transcriptPersistenceFailures = 0;
-                const dimensions = new Map();
-                for (const row of Array.isArray(rows) ? rows : []) {
-                    let data = {};
-                    try {
-                        data = row.metric_data ? JSON.parse(row.metric_data) : {};
-                    } catch (_) {
-                        data = {};
-                    }
-                    if (row.metric_type === 'first_assistant_audio_ms') {
-                        const value = Number(row.metric_value);
-                        if (!Number.isFinite(value) || value < 0) continue;
-                        firstAudioMs.push(value);
+            `, [
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+                `-${periodHours} hours`,
+            ], (summaryErr, summary) => {
+                if (summaryErr) return reject(summaryErr);
+                this.db.all(`
+                    SELECT metric_type, metric_value, metric_data FROM (
+                        SELECT metric_type, metric_value, metric_data, timestamp
+                        FROM call_metrics
+                        WHERE metric_type = 'first_assistant_audio_ms'
+                          AND timestamp >= datetime('now', ?)
+                        ORDER BY timestamp DESC
+                        LIMIT ?
+                    )
+                    UNION ALL
+                    SELECT metric_type, metric_value, metric_data FROM (
+                        SELECT metric_type, metric_value, metric_data, timestamp
+                        FROM call_metrics
+                        WHERE metric_type = 'voice_response_latency_ms'
+                          AND timestamp >= datetime('now', ?)
+                        ORDER BY timestamp DESC
+                        LIMIT ?
+                    )
+                `, [`-${periodHours} hours`, sampleLimit, `-${periodHours} hours`, sampleLimit], (err, rows) => {
+                    if (err) return reject(err);
+                    const firstAudioRows = (Array.isArray(rows) ? rows : [])
+                        .filter((row) => row.metric_type === 'first_assistant_audio_ms');
+                    const responseRows = (Array.isArray(rows) ? rows : [])
+                        .filter((row) => row.metric_type === 'voice_response_latency_ms');
+                    const firstAudioMs = [];
+                    const responseLatencyMs = [];
+                    const firstAudioDimensions = new Map();
+                    const responseDimensions = new Map();
+                    const addDimension = (dimensions, data, value, includeThreshold) => {
                         const provider = String(data.provider || 'unknown').slice(0, 32);
                         const direction = data.direction === 'inbound' ? 'inbound' : 'outbound';
                         const runtime = String(data.runtime || 'unknown').slice(0, 32);
-                        const threshold = Number(data.threshold_ms);
-                        const key = `${provider}|${direction}|${runtime}`;
+                        const rawThreshold = includeThreshold ? Number(data.threshold_ms) : NaN;
+                        const threshold = Number.isFinite(rawThreshold) && rawThreshold > 0 ? rawThreshold : null;
+                        const key = `${provider}|${direction}|${runtime}|${threshold ?? 'none'}`;
                         const aggregate = dimensions.get(key) || {
                             provider,
                             direction,
@@ -6680,44 +7152,175 @@ class EnhancedDatabase {
                             count: 0,
                             total_ms: 0,
                             max_ms: 0,
-                            slo_threshold_ms: Number.isFinite(threshold) && threshold > 0 ? threshold : null,
-                            slo_breaches: 0,
+                            ...(includeThreshold ? { slo_threshold_ms: threshold, slo_breaches: 0 } : {}),
                         };
                         aggregate.count += 1;
                         aggregate.total_ms += value;
                         aggregate.max_ms = Math.max(aggregate.max_ms, value);
-                        if (Number.isFinite(threshold) && threshold > 0) {
-                            aggregate.slo_threshold_ms = threshold;
-                            if (value > threshold) aggregate.slo_breaches += 1;
-                        }
+                        if (includeThreshold && threshold !== null && value > threshold) aggregate.slo_breaches += 1;
                         dimensions.set(key, aggregate);
-                    } else if (row.metric_type === 'transcript_persistence_failure') {
-                        transcriptPersistenceFailures += Math.max(0, Number(row.metric_value) || 0);
+                    };
+                    const parseData = (raw) => {
+                        try {
+                            return raw ? JSON.parse(raw) : {};
+                        } catch (_) {
+                            return {};
+                        }
+                    };
+                    for (const row of firstAudioRows) {
+                        const value = Number(row.metric_value);
+                        if (!Number.isFinite(value) || value < 0) continue;
+                        firstAudioMs.push(value);
+                        addDimension(firstAudioDimensions, parseData(row.metric_data), value, true);
                     }
-                }
-                firstAudioMs.sort((left, right) => left - right);
-                const percentile95 = firstAudioMs.length
-                    ? firstAudioMs[Math.min(firstAudioMs.length - 1, Math.ceil(firstAudioMs.length * 0.95) - 1)]
-                    : null;
-                resolve({
-                    period_hours: periodHours,
-                    first_assistant_audio: {
-                        samples: firstAudioMs.length,
-                        average_ms: firstAudioMs.length
-                            ? Number((firstAudioMs.reduce((sum, value) => sum + value, 0) / firstAudioMs.length).toFixed(1))
+                    for (const row of responseRows) {
+                        const value = Number(row.metric_value);
+                        if (!Number.isFinite(value) || value < 0) continue;
+                        responseLatencyMs.push(value);
+                        addDimension(responseDimensions, parseData(row.metric_data), value, false);
+                    }
+                    const summarize = (values) => {
+                        values.sort((left, right) => left - right);
+                        const p95 = values.length
+                            ? values[Math.min(values.length - 1, Math.ceil(values.length * 0.95) - 1)]
+                            : null;
+                        return {
+                            average_ms: values.length
+                                ? Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1))
+                                : null,
+                            p95_ms: p95 === null ? null : Number(p95.toFixed(1)),
+                            max_ms: values.length ? Number(values[values.length - 1].toFixed(1)) : null,
+                        };
+                    };
+                    const shapeDimensions = (dimensions) => [...dimensions.values()].map((entry) => {
+                        const { total_ms: totalMs, ...safeEntry } = entry;
+                        return {
+                            ...safeEntry,
+                            average_ms: Number((totalMs / entry.count).toFixed(1)),
+                            max_ms: Number(entry.max_ms.toFixed(1)),
+                        };
+                    });
+                    const totalSamples = Math.max(0, Number(summary?.total_samples) || 0);
+                    const missingAudioCalls = Math.max(0, Number(summary?.missing_audio_calls) || 0);
+                    const eligibleCalls = totalSamples + missingAudioCalls;
+                    const totalResponseSamples = Math.max(0, Number(summary?.response_total_samples) || 0);
+                    const missingResponseTurns = Math.max(0, Number(summary?.missing_response_turns) || 0);
+                    const eligibleResponseTurns = totalResponseSamples + missingResponseTurns;
+                    const responseSampleWindowTruncated = totalResponseSamples > responseRows.length;
+                    const responseStats = summarize(responseLatencyMs);
+                    const responseP95Complete = !missingResponseTurns && !responseSampleWindowTruncated;
+                    const asrConfidenceSamples = Math.max(0, Number(summary?.asr_confidence_samples) || 0);
+                    const asrConfidenceMissing = Math.max(0, Number(summary?.asr_confidence_missing) || 0);
+                    const asrConfidenceEligible = asrConfidenceSamples + asrConfidenceMissing;
+                    let ttsProviderRows = [];
+                    try {
+                        const parsedTtsProviderRows = JSON.parse(summary?.tts_by_provider || '[]');
+                        if (Array.isArray(parsedTtsProviderRows)) ttsProviderRows = parsedTtsProviderRows;
+                    } catch (_) {}
+                    let asrConfidenceProviderRows = [];
+                    try {
+                        const parsedAsrRows = JSON.parse(summary?.asr_confidence_by_provider || '[]');
+                        if (Array.isArray(parsedAsrRows)) asrConfidenceProviderRows = parsedAsrRows;
+                    } catch (_) {}
+                    let toolLatencyRows = [];
+                    try {
+                        const parsedToolLatencyRows = JSON.parse(summary?.tool_latency_by_dimension || '[]');
+                        if (Array.isArray(parsedToolLatencyRows)) toolLatencyRows = parsedToolLatencyRows;
+                    } catch (_) {}
+                    const ttsByProvider = ttsProviderRows.map((entry) => {
+                        const attempts = Math.max(0, Number(entry?.attempts) || 0);
+                        const failures = Math.min(attempts, Math.max(0, Number(entry?.failures) || 0));
+                        return {
+                            provider: ['twilio', 'plivo', 'vonage', 'speko'].includes(entry?.provider)
+                                ? entry.provider
+                                : 'unknown',
+                            attempts,
+                            failures,
+                            successes: attempts - failures,
+                            failure_rate_percent: attempts
+                                ? Number(((failures / attempts) * 100).toFixed(1))
+                                : null,
+                        };
+                    });
+                    resolve({
+                        period_hours: periodHours,
+                        first_assistant_audio: {
+                            samples: firstAudioMs.length,
+                            total_samples: totalSamples,
+                            sample_limit: sampleLimit,
+                            sample_window_truncated: totalSamples > firstAudioRows.length,
+                            calls_without_audio: missingAudioCalls,
+                            eligible_calls: eligibleCalls,
+                            audio_coverage_percent: eligibleCalls
+                                ? Number(((totalSamples / eligibleCalls) * 100).toFixed(1))
+                                : null,
+                            ...summarize(firstAudioMs),
+                            by_provider: shapeDimensions(firstAudioDimensions),
+                        },
+                        voice_response_latency: {
+                            samples: responseLatencyMs.length,
+                            total_samples: totalResponseSamples,
+                            sample_limit: sampleLimit,
+                            sample_window_truncated: responseSampleWindowTruncated,
+                            turns_without_audio: missingResponseTurns,
+                            eligible_turns: eligibleResponseTurns,
+                            audio_coverage_percent: eligibleResponseTurns
+                                ? Number(((totalResponseSamples / eligibleResponseTurns) * 100).toFixed(1))
+                                : null,
+                            target_ms: 800,
+                            p95_complete: responseP95Complete,
+                            target_p95_met: responseP95Complete && responseStats.p95_ms !== null && responseStats.p95_ms < 800,
+                            ...responseStats,
+                            by_provider: shapeDimensions(responseDimensions),
+                        },
+                        transcript_persistence_failures: Math.max(0, Number(summary?.transcript_persistence_failures) || 0),
+                        asr_confidence: {
+                            samples: asrConfidenceSamples,
+                            missing: asrConfidenceMissing,
+                            eligible: asrConfidenceEligible,
+                            coverage_percent: asrConfidenceEligible
+                                ? Number(((asrConfidenceSamples / asrConfidenceEligible) * 100).toFixed(1))
+                                : null,
+                            average: Number.isFinite(Number(summary?.asr_confidence_average))
+                                ? Number(Number(summary.asr_confidence_average).toFixed(3))
+                                : null,
+                            by_provider: asrConfidenceProviderRows.map((entry) => ({
+                                provider: ['twilio', 'plivo', 'vonage', 'speko'].includes(entry?.provider)
+                                    ? entry.provider : 'unknown',
+                                stt_provider: entry?.stt_provider === 'deepgram' ? 'deepgram' : 'unknown',
+                                samples: Math.max(0, Number(entry?.samples) || 0),
+                                average: Number.isFinite(Number(entry?.average))
+                                    ? Number(Number(entry.average).toFixed(3)) : null,
+                            })),
+                        },
+                        tts_attempts: Math.max(0, Number(summary?.tts_attempts) || 0),
+                        tts_failures: Math.max(0, Number(summary?.tts_failures) || 0),
+                        tts_successes: Math.max(
+                            0,
+                            (Number(summary?.tts_attempts) || 0) - (Number(summary?.tts_failures) || 0),
+                        ),
+                        tts_failure_rate_percent: Number(summary?.tts_attempts) > 0
+                            ? Number((((Number(summary?.tts_failures) || 0) / Number(summary.tts_attempts)) * 100).toFixed(1))
                             : null,
-                        p95_ms: percentile95 === null ? null : Number(percentile95.toFixed(1)),
-                        max_ms: firstAudioMs.length ? Number(firstAudioMs[firstAudioMs.length - 1].toFixed(1)) : null,
-                        by_provider: [...dimensions.values()].map((entry) => {
-                            const { total_ms: totalMs, ...safeEntry } = entry;
-                            return {
-                                ...safeEntry,
-                                average_ms: Number((totalMs / entry.count).toFixed(1)),
-                                max_ms: Number(entry.max_ms.toFixed(1)),
-                            };
-                        }),
-                    },
-                    transcript_persistence_failures: transcriptPersistenceFailures,
+                        tts_by_provider: ttsByProvider,
+                        tool_execution_latency: {
+                            samples: Math.max(0, Number(summary?.tool_latency_samples) || 0),
+                            average_ms: Number.isFinite(Number(summary?.tool_latency_average))
+                                ? Number(Number(summary.tool_latency_average).toFixed(1)) : null,
+                            by_dimension: toolLatencyRows.map((entry) => ({
+                                provider: ['twilio', 'plivo', 'vonage', 'speko'].includes(entry?.provider)
+                                    ? entry.provider : 'unknown',
+                                tool: /^[a-z][a-z0-9_.-]{0,63}$/i.test(String(entry?.tool || ''))
+                                    ? String(entry.tool) : 'unknown',
+                                outcome: ['success', 'failure'].includes(entry?.outcome)
+                                    ? entry.outcome : 'unknown',
+                                samples: Math.max(0, Number(entry?.samples) || 0),
+                                average_ms: Number.isFinite(Number(entry?.average_ms))
+                                    ? Number(Number(entry.average_ms).toFixed(1)) : null,
+                                max_ms: Math.max(0, Number(entry?.max_ms) || 0),
+                            })),
+                        },
+                    });
                 });
             });
         });
@@ -6796,8 +7399,13 @@ class EnhancedDatabase {
         });
     }
 
-    async getCallJobStatusSummary() {
-        const [statusRows, deadLetterCount] = await Promise.all([
+    async getCallJobStatusSummary(options = {}) {
+        const staleAfterMsInput = Number(options.staleAfterMs);
+        const staleAfterMs = Number.isFinite(staleAfterMsInput) && staleAfterMsInput >= 0
+            ? Math.min(7 * 24 * 60 * 60 * 1000, Math.floor(staleAfterMsInput))
+            : 5 * 60 * 1000;
+        const staleAfterSeconds = staleAfterMs / 1000;
+        const [statusRows, deadLetterCount, overdueRows, staleRows, uncertainOutboundRows] = await Promise.all([
             new Promise((resolve, reject) => {
                 this.db.all(
                     'SELECT status, COUNT(*) AS count FROM call_jobs GROUP BY status',
@@ -6805,6 +7413,31 @@ class EnhancedDatabase {
                 );
             }),
             this.countOpenCallJobDlq(),
+            new Promise((resolve, reject) => {
+                this.db.get(`
+                    SELECT COUNT(*) AS count,
+                           COALESCE(MAX((julianday('now') - julianday(run_at)) * 86400), 0) AS oldest_age_seconds
+                    FROM call_jobs
+                    WHERE status = 'pending' AND run_at <= datetime('now')
+                `, (err, row) => err ? reject(err) : resolve(row || {}));
+            }),
+            new Promise((resolve, reject) => {
+                this.db.get(`
+                    SELECT COUNT(*) AS count,
+                           COALESCE(MAX((julianday('now') - julianday(updated_at)) * 86400), 0) AS oldest_age_seconds
+                    FROM call_jobs
+                    WHERE status = 'running'
+                      AND updated_at <= datetime('now', ?)
+                `, [`-${staleAfterSeconds} seconds`], (err, row) => err ? reject(err) : resolve(row || {}));
+            }),
+            new Promise((resolve, reject) => {
+                this.db.get(`
+                    SELECT COUNT(*) AS count,
+                           COALESCE(MAX((julianday('now') - julianday(uncertain_at)) * 86400), 0) AS oldest_age_seconds
+                    FROM outbound_call_idempotency
+                    WHERE status = 'pending' AND outcome_uncertain = 1
+                `, (err, row) => err ? reject(err) : resolve(row || {}));
+            }),
         ]);
         const summary = {
             pending: 0,
@@ -6812,6 +7445,13 @@ class EnhancedDatabase {
             completed: 0,
             failed: 0,
             open_dead_letters: Number(deadLetterCount) || 0,
+            overdue_pending: Number(overdueRows.count) || 0,
+            oldest_overdue_pending_seconds: Math.max(0, Math.floor(Number(overdueRows.oldest_age_seconds) || 0)),
+            stale_running: Number(staleRows.count) || 0,
+            oldest_stale_running_seconds: Math.max(0, Math.floor(Number(staleRows.oldest_age_seconds) || 0)),
+            stale_running_threshold_seconds: staleAfterSeconds,
+            uncertain_outbound_calls: Number(uncertainOutboundRows.count) || 0,
+            oldest_uncertain_outbound_call_seconds: Math.max(0, Math.floor(Number(uncertainOutboundRows.oldest_age_seconds) || 0)),
         };
         for (const row of statusRows) {
             if (Object.prototype.hasOwnProperty.call(summary, row.status)) {
@@ -7645,9 +8285,10 @@ class EnhancedDatabase {
     async getSpekoCallBySessionId(session_id) {
         const normalizedSessionId = String(session_id || '').trim();
         if (!normalizedSessionId || normalizedSessionId.length > 256) return null;
-        const callSid = await new Promise((resolve, reject) => {
+        const callRow = await new Promise((resolve, reject) => {
             const sql = `
-                SELECT call_sid
+                SELECT call_sid,
+                       json_extract(data, '$.speko_agent_id') AS speko_agent_id
                 FROM call_states
                 WHERE state = 'call_created'
                   AND json_extract(data, '$.provider') = 'speko'
@@ -7657,12 +8298,12 @@ class EnhancedDatabase {
             `;
             this.db.get(sql, [normalizedSessionId], (err, row) => {
                 if (err) reject(err);
-                else resolve(row?.call_sid || null);
+                else resolve(row || null);
             });
         });
-        if (!callSid) return null;
-        const call = await this.getCall(callSid);
-        return call ? { ...call, provider: 'speko' } : null;
+        if (!callRow?.call_sid) return null;
+        const call = await this.getCall(callRow.call_sid);
+        return call ? { ...call, provider: 'speko', speko_agent_id: callRow.speko_agent_id || null } : null;
     }
 
     async upsertCallOutcome(outcome = {}) {
@@ -11575,6 +12216,11 @@ class EnhancedDatabase {
 
    // Comprehensive cleanup with enhanced metrics
    async cleanupOldRecords(daysToKeep = 30) {
+       const retentionDays = Number(daysToKeep);
+       if (!Number.isSafeInteger(retentionDays) || retentionDays < 1) {
+           throw new TypeError('daysToKeep must be a positive safe integer');
+       }
+       const retentionModifier = `-${retentionDays} days`;
        const tables = [
            { name: 'call_states', dateField: 'timestamp' },
            { name: 'service_health_logs', dateField: 'timestamp' },
@@ -11586,7 +12232,11 @@ class EnhancedDatabase {
            { name: 'gpt_tool_idempotency', dateField: 'updated_at' },
            { name: 'gpt_memory_facts', dateField: 'last_seen_at' },
            { name: 'provider_event_idempotency', dateField: 'created_at' },
-           { name: 'outbound_call_idempotency', dateField: 'updated_at' },
+           {
+               name: 'outbound_call_idempotency',
+               dateField: 'updated_at',
+               preserveWhere: "NOT (status = 'pending' AND outcome_uncertain = 1)",
+           },
            { name: 'call_script_mutation_idempotency', dateField: 'updated_at' },
            { name: 'vonage_call_mappings', dateField: 'updated_at' },
            { name: 'call_runtime_state', dateField: 'updated_at' }
@@ -11597,10 +12247,11 @@ class EnhancedDatabase {
        
        for (const table of tables) {
            const cleaned = await new Promise((resolve, reject) => {
+               const preserveClause = table.preserveWhere ? ` AND ${table.preserveWhere}` : '';
                const sql = `DELETE FROM ${table.name} 
-                   WHERE ${table.dateField} < datetime('now', '-${daysToKeep} days')`;
+                   WHERE ${table.dateField} < datetime('now', ?)${preserveClause}`;
                
-               this.db.run(sql, function(err) {
+               this.db.run(sql, [retentionModifier], function(err) {
                    if (err) {
                        reject(err);
                    } else {
@@ -11621,9 +12272,9 @@ class EnhancedDatabase {
            const sql = `
                DELETE FROM call_jobs
                WHERE status IN ('completed', 'failed')
-                 AND updated_at < datetime('now', '-${daysToKeep} days')
+                 AND updated_at < datetime('now', ?)
            `;
-           this.db.run(sql, function(err) {
+           this.db.run(sql, [retentionModifier], function(err) {
                if (err) {
                    reject(err);
                } else {
@@ -11638,9 +12289,9 @@ class EnhancedDatabase {
            const sql = `
                DELETE FROM call_job_dlq
                WHERE status = 'replayed'
-                 AND updated_at < datetime('now', '-${daysToKeep} days')
+                 AND updated_at < datetime('now', ?)
            `;
-           this.db.run(sql, function(err) {
+           this.db.run(sql, [retentionModifier], function(err) {
                if (err) {
                    reject(err);
                } else {
@@ -11655,9 +12306,9 @@ class EnhancedDatabase {
            const sql = `
                DELETE FROM email_dlq
                WHERE status = 'replayed'
-                 AND updated_at < datetime('now', '-${daysToKeep} days')
+                 AND updated_at < datetime('now', ?)
            `;
-           this.db.run(sql, function(err) {
+           this.db.run(sql, [retentionModifier], function(err) {
                if (err) {
                    reject(err);
                } else {
@@ -11672,9 +12323,9 @@ class EnhancedDatabase {
        const webhooksCleaned = await new Promise((resolve, reject) => {
            const sql = `DELETE FROM webhook_notifications 
                WHERE status = 'sent' 
-               AND created_at < datetime('now', '-7 days')`;
+               AND created_at < datetime('now', ?)`;
            
-           this.db.run(sql, function(err) {
+           this.db.run(sql, ['-7 days'], function(err) {
                if (err) {
                    reject(err);
                } else {
@@ -11693,9 +12344,9 @@ class EnhancedDatabase {
        // Clean up old user sessions (keep for 90 days)
        const sessionsCleaned = await new Promise((resolve, reject) => {
            const sql = `DELETE FROM user_sessions 
-               WHERE last_activity < datetime('now', '-90 days')`;
+               WHERE last_activity < datetime('now', ?)`;
            
-           this.db.run(sql, function(err) {
+           this.db.run(sql, ['-90 days'], function(err) {
                if (err) {
                    reject(err);
                } else {
@@ -11713,8 +12364,8 @@ class EnhancedDatabase {
 
        const memoryCleaned = await new Promise((resolve, reject) => {
            const sql = `DELETE FROM gpt_call_memory
-               WHERE summary_updated_at < datetime('now', '-${daysToKeep} days')`;
-           this.db.run(sql, function(err) {
+               WHERE summary_updated_at < datetime('now', ?)`;
+           this.db.run(sql, [retentionModifier], function(err) {
                if (err) {
                    reject(err);
                } else {
@@ -11728,7 +12379,7 @@ class EnhancedDatabase {
        // Log cleanup operation
        await this.logServiceHealth('database', 'cleanup_completed', {
            total_cleaned: totalCleaned,
-           days_kept: daysToKeep,
+           days_kept: retentionDays,
            breakdown: cleanupResults
        });
        
@@ -11737,7 +12388,7 @@ class EnhancedDatabase {
        return {
            total_cleaned: totalCleaned,
            breakdown: cleanupResults,
-           days_kept: daysToKeep
+           days_kept: retentionDays
        };
    }
 

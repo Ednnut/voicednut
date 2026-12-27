@@ -3,6 +3,20 @@
 const crypto = require('crypto');
 const { resolvePaymentExecutionMode } = require('../providers/providerFlowPolicy');
 const { buildPublicHttpUrl } = require('../utils/publicUrls');
+const { TwilioVoiceAdapter } = require('../providers/telephony/TwilioVoiceAdapter');
+const {
+  CAPTURE_STATES,
+  CAPTURE_EVENTS,
+  resolveCaptureTransition,
+} = require('./digitCaptureStatePolicy');
+const {
+  PAYMENT_STATES,
+  PAYMENT_TERMINAL_STATES,
+  normalizePaymentState,
+  normalizePaymentResult,
+  resolveCurrentPaymentState,
+  canTransitionPaymentState,
+} = require('./paymentStatePolicy');
 
 const DIGIT_WORD_MAP = {
   zero: '0',
@@ -87,169 +101,6 @@ const PLAN_STATES = Object.freeze({
   COMPLETE: 'COMPLETE',
   FAIL: 'FAIL'
 });
-const CAPTURE_STATES = Object.freeze({
-  IDLE: 'idle',
-  PROMPTED: 'prompted',
-  WAITING: 'waiting',
-  SOFT_TIMEOUT: 'soft_timeout',
-  COLLECTING: 'collecting',
-  RETRYING: 'retrying',
-  FINAL_ATTEMPT: 'final_attempt',
-  FALLBACK_CHANNEL: 'fallback_channel',
-  COMPLETED: 'completed',
-  ABORTED: 'aborted'
-});
-const CAPTURE_EVENTS = Object.freeze({
-  START_COLLECT: 'start_collect',
-  PROMPT_PLAYED: 'prompt_played',
-  WAIT_FOR_INPUT: 'wait_for_input',
-  SOFT_TIMEOUT: 'soft_timeout',
-  FINAL_ATTEMPT_WARN: 'final_attempt_warn',
-  PROMPT_RETRY: 'prompt_retry',
-  RESUME_COLLECT: 'resume_collect',
-  FALLBACK: 'fallback',
-  COMPLETE: 'complete',
-  ABORT: 'abort',
-  RESET: 'reset'
-});
-const CAPTURE_TRANSITIONS = Object.freeze({
-  [CAPTURE_STATES.IDLE]: {
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.PROMPT_PLAYED]: CAPTURE_STATES.PROMPTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.PROMPTED]: {
-    [CAPTURE_EVENTS.WAIT_FOR_INPUT]: CAPTURE_STATES.WAITING,
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.WAITING]: {
-    [CAPTURE_EVENTS.PROMPT_PLAYED]: CAPTURE_STATES.PROMPTED,
-    [CAPTURE_EVENTS.SOFT_TIMEOUT]: CAPTURE_STATES.SOFT_TIMEOUT,
-    [CAPTURE_EVENTS.PROMPT_RETRY]: CAPTURE_STATES.RETRYING,
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.COMPLETE]: CAPTURE_STATES.COMPLETED,
-    [CAPTURE_EVENTS.ABORT]: CAPTURE_STATES.ABORTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.SOFT_TIMEOUT]: {
-    [CAPTURE_EVENTS.PROMPT_PLAYED]: CAPTURE_STATES.PROMPTED,
-    [CAPTURE_EVENTS.RESUME_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.PROMPT_RETRY]: CAPTURE_STATES.RETRYING,
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.COMPLETE]: CAPTURE_STATES.COMPLETED,
-    [CAPTURE_EVENTS.ABORT]: CAPTURE_STATES.ABORTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.COLLECTING]: {
-    [CAPTURE_EVENTS.PROMPT_PLAYED]: CAPTURE_STATES.PROMPTED,
-    [CAPTURE_EVENTS.WAIT_FOR_INPUT]: CAPTURE_STATES.WAITING,
-    [CAPTURE_EVENTS.SOFT_TIMEOUT]: CAPTURE_STATES.SOFT_TIMEOUT,
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.FINAL_ATTEMPT_WARN]: CAPTURE_STATES.FINAL_ATTEMPT,
-    [CAPTURE_EVENTS.PROMPT_RETRY]: CAPTURE_STATES.RETRYING,
-    [CAPTURE_EVENTS.FALLBACK]: CAPTURE_STATES.FALLBACK_CHANNEL,
-    [CAPTURE_EVENTS.COMPLETE]: CAPTURE_STATES.COMPLETED,
-    [CAPTURE_EVENTS.ABORT]: CAPTURE_STATES.ABORTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.RETRYING]: {
-    [CAPTURE_EVENTS.PROMPT_PLAYED]: CAPTURE_STATES.PROMPTED,
-    [CAPTURE_EVENTS.WAIT_FOR_INPUT]: CAPTURE_STATES.WAITING,
-    [CAPTURE_EVENTS.SOFT_TIMEOUT]: CAPTURE_STATES.SOFT_TIMEOUT,
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.RESUME_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.FINAL_ATTEMPT_WARN]: CAPTURE_STATES.FINAL_ATTEMPT,
-    [CAPTURE_EVENTS.PROMPT_RETRY]: CAPTURE_STATES.RETRYING,
-    [CAPTURE_EVENTS.FALLBACK]: CAPTURE_STATES.FALLBACK_CHANNEL,
-    [CAPTURE_EVENTS.COMPLETE]: CAPTURE_STATES.COMPLETED,
-    [CAPTURE_EVENTS.ABORT]: CAPTURE_STATES.ABORTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.FINAL_ATTEMPT]: {
-    [CAPTURE_EVENTS.PROMPT_PLAYED]: CAPTURE_STATES.PROMPTED,
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.RESUME_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.COMPLETE]: CAPTURE_STATES.COMPLETED,
-    [CAPTURE_EVENTS.ABORT]: CAPTURE_STATES.ABORTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.FALLBACK_CHANNEL]: {
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.RESUME_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.COMPLETE]: CAPTURE_STATES.COMPLETED,
-    [CAPTURE_EVENTS.ABORT]: CAPTURE_STATES.ABORTED,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.COMPLETED]: {
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  },
-  [CAPTURE_STATES.ABORTED]: {
-    [CAPTURE_EVENTS.START_COLLECT]: CAPTURE_STATES.COLLECTING,
-    [CAPTURE_EVENTS.RESET]: CAPTURE_STATES.IDLE
-  }
-});
-const PAYMENT_STATES = Object.freeze({
-  DISABLED: 'disabled',
-  READY: 'ready',
-  REQUESTED: 'requested',
-  ACTIVE: 'active',
-  COMPLETED: 'completed',
-  FAILED: 'failed'
-});
-const PAYMENT_STATE_ALIASES = Object.freeze({
-  disabled: PAYMENT_STATES.DISABLED,
-  ready: PAYMENT_STATES.READY,
-  requested: PAYMENT_STATES.REQUESTED,
-  pending: PAYMENT_STATES.REQUESTED,
-  active: PAYMENT_STATES.ACTIVE,
-  started: PAYMENT_STATES.ACTIVE,
-  collecting: PAYMENT_STATES.ACTIVE,
-  in_progress: PAYMENT_STATES.ACTIVE,
-  completed: PAYMENT_STATES.COMPLETED,
-  success: PAYMENT_STATES.COMPLETED,
-  failed: PAYMENT_STATES.FAILED,
-  error: PAYMENT_STATES.FAILED
-});
-const PAYMENT_TRANSITIONS = Object.freeze({
-  [PAYMENT_STATES.DISABLED]: new Set([PAYMENT_STATES.READY]),
-  [PAYMENT_STATES.READY]: new Set([
-    PAYMENT_STATES.REQUESTED,
-    PAYMENT_STATES.ACTIVE,
-    PAYMENT_STATES.COMPLETED,
-    PAYMENT_STATES.FAILED,
-    PAYMENT_STATES.DISABLED
-  ]),
-  [PAYMENT_STATES.REQUESTED]: new Set([
-    PAYMENT_STATES.ACTIVE,
-    PAYMENT_STATES.COMPLETED,
-    PAYMENT_STATES.FAILED,
-    PAYMENT_STATES.READY,
-    PAYMENT_STATES.DISABLED
-  ]),
-  [PAYMENT_STATES.ACTIVE]: new Set([
-    PAYMENT_STATES.COMPLETED,
-    PAYMENT_STATES.FAILED,
-    PAYMENT_STATES.READY,
-    PAYMENT_STATES.DISABLED
-  ]),
-  [PAYMENT_STATES.COMPLETED]: new Set([
-    PAYMENT_STATES.REQUESTED,
-    PAYMENT_STATES.READY,
-    PAYMENT_STATES.DISABLED
-  ]),
-  [PAYMENT_STATES.FAILED]: new Set([
-    PAYMENT_STATES.REQUESTED,
-    PAYMENT_STATES.READY,
-    PAYMENT_STATES.DISABLED
-  ])
-});
-const PAYMENT_TERMINAL_STATES = new Set([
-  PAYMENT_STATES.COMPLETED,
-  PAYMENT_STATES.FAILED,
-  PAYMENT_STATES.DISABLED
-]);
 const PAYMENT_PROVIDER_ADAPTERS = Object.freeze({
   twilio: {
     id: 'twilio',
@@ -369,6 +220,7 @@ function createDigitCollectionService(options = {}) {
     callConfigurations,
     config,
     twilioClient,
+    twilioVoiceAdapter: injectedTwilioVoiceAdapter,
     VoiceResponse,
     getCurrentProvider,
     speakAndEndCall,
@@ -387,6 +239,18 @@ function createDigitCollectionService(options = {}) {
     buildPaymentSmsFallbackLink = null,
     buildPaymentSmsFallbackMessage = null
   } = options;
+  const getTwilioAdapter = () => {
+    if (injectedTwilioVoiceAdapter) return injectedTwilioVoiceAdapter;
+    if (typeof twilioClient !== 'function') return null;
+    const accountSid = config?.twilio?.accountSid;
+    const authToken = config?.twilio?.authToken;
+    if (!accountSid || !authToken) return null;
+    return new TwilioVoiceAdapter({
+      accountSid,
+      authToken,
+      requestTimeoutMs: config?.twilio?.requestTimeoutMs,
+    }, { client: twilioClient(accountSid, authToken), logger });
+  };
 
   const {
     otpLength = 6,
@@ -1755,7 +1619,7 @@ function createDigitCollectionService(options = {}) {
   const transitionCaptureState = (callSid, event, meta = {}) => {
     if (!callSid || !event) return false;
     const prev = getCaptureState(callSid);
-    const next = CAPTURE_TRANSITIONS[prev]?.[event];
+    const next = resolveCaptureTransition(prev, event);
     if (!next) {
       logDigitMetric('capture_state_ignored', {
         callSid,
@@ -4280,7 +4144,7 @@ function createDigitCollectionService(options = {}) {
     const provider = typeof getCurrentProvider === 'function' ? getCurrentProvider() : config?.platform?.provider;
     if (provider && provider !== 'twilio') return false;
     if (!config?.server?.hostname) return false;
-    if (!twilioClient || !config?.twilio?.accountSid || !config?.twilio?.authToken) return false;
+    if (!getTwilioAdapter()) return false;
     try {
       const callConfig = callConfigurations.get(callSid) || {};
       const resolvedOptions = { ...options };
@@ -4328,9 +4192,8 @@ function createDigitCollectionService(options = {}) {
         });
         return false;
       }
-      const client = twilioClient(config.twilio.accountSid, config.twilio.authToken);
       const twiml = buildTwilioGatherTwiml(callSid, currentExpectation, resolvedOptions, hostname);
-      await client.calls(callSid).update({ twiml });
+      await getTwilioAdapter().updateCallTwiML(callSid, twiml);
       return true;
     } catch (err) {
       logDigitMetric('twilio_gather_failed', { callSid, error: err.message });
@@ -4374,7 +4237,8 @@ function createDigitCollectionService(options = {}) {
       });
       return false;
     }
-    const client = twilioClient(accountSid, authToken);
+    const adapter = getTwilioAdapter();
+    if (!adapter) return false;
     markDigitPrompted(callSid, null, 0, 'gather', {
       prompt_text: fallbackPrompt,
       reset_buffer: true
@@ -4385,7 +4249,7 @@ function createDigitCollectionService(options = {}) {
       prompt: fallbackPrompt,
       promptUrl
     });
-    await client.calls(callSid).update({ twiml });
+    await adapter.updateCallTwiML(callSid, twiml);
 
     digitFallbackStates.set(callSid, {
       active: true,
@@ -4563,45 +4427,8 @@ function createDigitCollectionService(options = {}) {
     }
   }
 
-  function normalizePaymentState(state, fallback = PAYMENT_STATES.READY) {
-    const key = String(state || '').trim().toLowerCase().replace(/\s+/g, '_');
-    return PAYMENT_STATE_ALIASES[key] || fallback;
-  }
-
-  function normalizePaymentResult(value = '') {
-    const normalized = String(value || '').trim().toLowerCase();
-    if (!normalized) return 'unknown';
-    if (
-      normalized === 'success'
-      || normalized === 'successful'
-      || normalized === 'approved'
-    ) {
-      return 'success';
-    }
-    if (
-      normalized === 'failed'
-      || normalized === 'failure'
-      || normalized === 'declined'
-      || normalized === 'error'
-    ) {
-      return 'failed';
-    }
-    return normalized;
-  }
-
   function getCurrentPaymentState(callConfig = {}) {
-    if (callConfig?.payment_state) {
-      return normalizePaymentState(callConfig.payment_state, PAYMENT_STATES.READY);
-    }
-    const hasExplicitEnabledFlag = Object.prototype.hasOwnProperty.call(callConfig || {}, 'payment_enabled');
-    if (hasExplicitEnabledFlag && callConfig?.payment_enabled !== true) {
-      return PAYMENT_STATES.DISABLED;
-    }
-    if (callConfig?.payment_in_progress === true) return PAYMENT_STATES.ACTIVE;
-    const lastResult = normalizePaymentResult(callConfig?.payment_last_result?.result || '');
-    if (lastResult === 'success') return PAYMENT_STATES.COMPLETED;
-    if (lastResult === 'failed') return PAYMENT_STATES.FAILED;
-    return PAYMENT_STATES.READY;
+    return resolveCurrentPaymentState(callConfig);
   }
 
   function buildPaymentStatePayload(callConfig = {}, extra = {}) {
@@ -4626,8 +4453,7 @@ function createDigitCollectionService(options = {}) {
     if (!targetState) {
       return { ok: false, reason: 'invalid_state', previous_state: previousState };
     }
-    const allowedTargets = PAYMENT_TRANSITIONS[previousState] || new Set();
-    if (previousState !== targetState && !allowedTargets.has(targetState)) {
+    if (!canTransitionPaymentState(previousState, targetState)) {
       logDigitMetric('payment_state_ignored', {
         callSid,
         state: previousState,
@@ -5376,9 +5202,10 @@ function createDigitCollectionService(options = {}) {
       };
     }
     const startUrl = paymentAdapter.buildStartUrl(host, callSid, session.payment_id, config);
-    const client = twilioClient(accountSid, authToken);
     try {
-      await client.calls(callSid).update({ url: startUrl, method: 'POST' });
+      const adapter = getTwilioAdapter();
+      if (!adapter) throw new Error('TwilioVoiceAdapter is unavailable');
+      await adapter.updateCallUrl(callSid, startUrl, 'POST');
     } catch (error) {
       const failedTransition = transitionPaymentState(callSid, PAYMENT_STATES.FAILED, {
         reason: 'payment_start_failed',

@@ -52,7 +52,11 @@ async function reserveOutboundCallAdmission({ database, limits = {}, context } =
     );
   }
   if (typeof database?.reserveOutboundCallAdmission !== "function") {
-    return { reserved: false, skipped: true };
+    throw createAdmissionError(
+      "outbound_call_admission_unavailable",
+      "Outbound call admission could not be verified",
+      503,
+    );
   }
 
   let result;

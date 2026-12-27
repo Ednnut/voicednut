@@ -1,33 +1,8 @@
-export const BOT_PRIMARY_COMMANDS = {
-  START: '/start',
-  HELP: '/help',
-  MENU: '/menu',
-  GUIDE: '/guide',
-  HEALTH: '/health',
-  CALL: '/call',
-  CALLLOG: '/calllog',
-  SMS: '/sms',
-  EMAIL: '/email',
-  SMSSENDER: '/smssender',
-  MAILER: '/mailer',
-  SCRIPTS: '/scripts',
-  PERSONA: '/persona',
-  PROVIDER: '/provider',
-  CALLERFLAGS: '/callerflags',
-  USERS: '/users',
-  ADMIN: '/admin',
-  STATUS: '/status',
-} as const;
+import telegramCommandInventory from './telegramCommandInventory.json' with { type: 'json' };
 
-export const BOT_COMPAT_COMMANDS = {
-  PING: '/ping',
-  SCHEDULESMS: '/schedulesms',
-  SMSCONVERSATION: '/smsconversation',
-  SMSSTATS: '/smsstats',
-  SMSSTATUS: '/smsstatus',
-  RECENTSMS: '/recentsms',
-  EMAILSTATUS: '/emailstatus',
-} as const;
+export const BOT_PRIMARY_COMMANDS = telegramCommandInventory.primary;
+
+export const BOT_COMPAT_COMMANDS = telegramCommandInventory.compat;
 
 export const BOT_CALLBACK_ACTIONS = [
   'CALL',
@@ -431,6 +406,7 @@ export const DASHBOARD_MODULE_WORKFLOW_DETAIL_CONTRACTS: Record<
       'calls.search',
       'calls.get',
       'calls.events',
+      'calls.timeline',
       'dlq.call.replay',
       'dlq.email.replay',
     ],
@@ -1133,6 +1109,7 @@ export const DASHBOARD_ACTION_CONTRACTS = {
   CALLS_SEARCH: 'calls.search',
   CALLS_GET: 'calls.get',
   CALLS_EVENTS: 'calls.events',
+  CALLS_TIMELINE: 'calls.timeline',
   CALLBACK_TASKS_LIST: 'callback_tasks.list',
   REVIEW_CASES_LIST: 'review_cases.list',
   CALLERFLAGS_LIST: 'callerflags.list',
@@ -1208,7 +1185,7 @@ export const BOT_CALLBACK_TO_DASHBOARD_ACTION_CONTRACTS: Record<string, string> 
   CALLLOG_RECENT: DASHBOARD_ACTION_CONTRACTS.CALLS_LIST,
   CALLLOG_SEARCH: DASHBOARD_ACTION_CONTRACTS.CALLS_SEARCH,
   CALLLOG_DETAILS: DASHBOARD_ACTION_CONTRACTS.CALLS_GET,
-  CALLLOG_EVENTS: DASHBOARD_ACTION_CONTRACTS.CALLS_EVENTS,
+  CALLLOG_EVENTS: DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE,
   CALL_DETAILS: DASHBOARD_ACTION_CONTRACTS.CALLS_GET,
   USERS_LIST: DASHBOARD_ACTION_CONTRACTS.USERS_LIST,
   CALLER_FLAGS_LIST: DASHBOARD_ACTION_CONTRACTS.CALLERFLAGS_LIST,
@@ -1238,6 +1215,7 @@ export const DASHBOARD_MODULE_ACTION_CONTRACTS = {
     DASHBOARD_ACTION_CONTRACTS.CALLS_SEARCH,
     DASHBOARD_ACTION_CONTRACTS.CALLS_GET,
     DASHBOARD_ACTION_CONTRACTS.CALLS_EVENTS,
+    DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE,
     DASHBOARD_ACTION_CONTRACTS.CALLBACK_TASKS_LIST,
     DASHBOARD_ACTION_CONTRACTS.REVIEW_CASES_LIST,
     DASHBOARD_ACTION_CONTRACTS.EMAIL_PROVIDER_HEALTH,
@@ -1283,6 +1261,7 @@ export const DASHBOARD_MODULE_ACTION_CONTRACTS = {
     DASHBOARD_ACTION_CONTRACTS.CALLS_SEARCH,
     DASHBOARD_ACTION_CONTRACTS.CALLS_GET,
     DASHBOARD_ACTION_CONTRACTS.CALLS_EVENTS,
+    DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE,
     DASHBOARD_ACTION_CONTRACTS.CALLBACK_TASKS_LIST,
     DASHBOARD_ACTION_CONTRACTS.REVIEW_CASES_LIST,
   ],

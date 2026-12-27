@@ -1,0 +1,241 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut operator readiness API",
+    "version": "1.0.0",
+    "description": "The authenticated operational readiness response consumed by the Telegram Bot. This contract documents the existing route and does not expose provider mutations."
+  },
+  "paths": {
+    "/ready": {
+      "get": {
+        "operationId": "getOperatorReadiness",
+        "summary": "Read detailed service readiness",
+        "security": [{ "AdminToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Detailed readiness snapshot",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReadinessResponse" } } }
+          },
+          "401": {
+            "description": "Missing or invalid admin token",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReadinessError" } } }
+          },
+          "503": {
+            "description": "Readiness is degraded or the service could not produce a healthy snapshot",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReadinessResponse" } } }
+          }
+        }
+      }
+    },
+    "/admin/speko/webhook-inbox": {
+      "get": {
+        "operationId": "listOperatorSpekoWebhookInbox",
+        "summary": "Read sanitized SPEKO webhook triage rows",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 40 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+          { "name": "support_reference", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 80 } }
+        ],
+        "responses": {
+          "200": { "description": "Sanitized webhook rows.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoWebhookInboxResponse" } } } },
+          "403": { "description": "Administrator authentication failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorErrorResponse" } } } },
+          "503": { "description": "Webhook inbox storage is unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorErrorResponse" } } } }
+        }
+      }
+    },
+    "/admin/call-jobs/dlq/summary": {
+      "get": {
+        "operationId": "listOperatorCallJobDlqSummaries",
+        "summary": "Read sanitized call-job dead-letter summaries",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 40 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "name": "provider_details", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": {
+          "200": { "description": "Dead-letter summary rows with pagination bounds.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallJobDlqSummaryResponse" } } } },
+          "403": { "description": "Administrator authentication failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorErrorResponse" } } } },
+          "500": { "description": "Dead-letter summary query failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperatorErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "AdminToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-admin-token"
+      }
+    },
+    "schemas": {
+      "ReadinessError": {
+        "type": "object",
+        "required": ["status", "timestamp", "error"],
+        "properties": {
+          "status": { "type": "string" },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "error": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "OperatorErrorResponse": {
+        "type": "object",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "const": false },
+          "error": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "SpekoWebhookInboxRow": {
+        "type": "object",
+        "required": ["event_id", "event_type", "status", "attempts", "received_at", "updated_at", "next_attempt_at", "safe_error_code", "replay_eligible", "replay_action"],
+        "properties": {
+          "event_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "event_type": { "type": "string", "maxLength": 80 },
+          "status": { "type": "string", "maxLength": 40 },
+          "attempts": { "type": "integer", "minimum": 0, "maximum": 99 },
+          "received_at": { "type": ["string", "null"], "format": "date-time" },
+          "updated_at": { "type": ["string", "null"], "format": "date-time" },
+          "next_attempt_at": { "type": ["string", "null"], "format": "date-time" },
+          "safe_error_code": { "type": ["string", "null"], "maxLength": 80 },
+          "replay_eligible": { "type": "boolean" },
+          "replay_action": { "type": "string", "enum": ["explicit_admin_replay", "reconciliation_required", "review_only"] }
+        },
+        "additionalProperties": false
+      },
+      "SpekoWebhookInboxResponse": {
+        "type": "object",
+        "required": ["success", "rows"],
+        "properties": {
+          "success": { "const": true },
+          "rows": { "type": "array", "maxItems": 200, "items": { "$ref": "#/components/schemas/SpekoWebhookInboxRow" } }
+        },
+        "additionalProperties": false
+      },
+      "CallJobDlqSummary": {
+        "type": "object",
+        "required": ["id", "job_id", "job_type", "attempts", "dead_letter_reason", "status", "created_at", "updated_at"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "job_id": { "type": "integer", "minimum": 1 },
+          "job_type": { "type": "string" },
+          "attempts": { "type": ["integer", "null"], "minimum": 0 },
+          "dead_letter_reason": { "type": ["string", "null"] },
+          "status": { "type": ["string", "null"] },
+          "created_at": { "type": ["string", "null"], "format": "date-time" },
+          "updated_at": { "type": ["string", "null"], "format": "date-time" },
+          "provider": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "CallJobDlqSummaryResponse": {
+        "type": "object",
+        "required": ["success", "rows", "limit", "offset", "status"],
+        "properties": {
+          "success": { "const": true },
+          "rows": { "type": "array", "items": { "$ref": "#/components/schemas/CallJobDlqSummary" } },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "status": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "ReadinessResponse": {
+        "type": "object",
+        "required": ["status", "timestamp"],
+        "properties": {
+          "status": { "type": "string", "enum": ["healthy", "degraded", "unhealthy"] },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "readiness": { "type": "string", "enum": ["ready", "degraded"] },
+          "readiness_issues": { "type": "array", "items": { "type": "string" } },
+          "enhanced_features": { "type": "boolean" },
+          "active_calls": { "type": "integer", "minimum": 0 },
+          "services": { "$ref": "#/components/schemas/ReadinessServices" },
+          "adaptation_engine": {
+            "type": "object",
+            "properties": {
+              "available_scripts": { "type": "integer", "minimum": 0 },
+              "active_function_systems": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": true
+          },
+          "inbound_defaults": { "type": "object", "additionalProperties": true },
+          "inbound_env_defaults": { "type": "object", "additionalProperties": true },
+          "system_health": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "service_name": { "type": "string" },
+                "status": { "type": "string" },
+                "count": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "ReadinessServices": {
+        "type": "object",
+        "properties": {
+          "database": {
+            "type": "object",
+            "properties": {
+              "connected": { "type": "boolean" },
+              "recent_calls": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["connected"],
+            "additionalProperties": true
+          },
+          "webhook_service": {
+            "type": "object",
+            "properties": { "status": { "type": "string" } },
+            "additionalProperties": true
+          },
+          "call_jobs": {
+            "type": ["object", "null"],
+            "properties": {
+              "pending": { "type": "integer", "minimum": 0 },
+              "running": { "type": "integer", "minimum": 0 },
+              "open_dead_letters": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": true
+          },
+          "notification_system": {
+            "type": "object",
+            "properties": {
+              "total_today": { "type": "integer", "minimum": 0 },
+              "success_rate": { "type": "string" },
+              "avg_delivery_time": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
+          "provider_failover": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "configured": { "type": "boolean" },
+                "degraded": { "type": "boolean" },
+                "circuit_state": { "type": "string", "enum": ["closed", "open", "half_open"] },
+                "health_score": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                "consecutive_errors": { "type": "integer", "minimum": 0 },
+                "consecutive_successes": { "type": "integer", "minimum": 0 },
+                "last_error_at": { "type": ["string", "null"], "format": "date-time" },
+                "last_success_at": { "type": ["string", "null"], "format": "date-time" }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

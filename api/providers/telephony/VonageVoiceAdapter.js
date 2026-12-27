@@ -146,11 +146,20 @@ class VonageVoiceAdapter {
       { min: 0 },
     );
     // Creating outbound calls is intentionally conservative to avoid duplicate call risks.
-    this.createRetryAttempts = normalizePositiveInteger(
+    const configuredCreateRetryAttempts = normalizePositiveInteger(
       voice.createRetryAttempts ?? config.createRetryAttempts,
       0,
       { min: 0 },
     );
+    if (configuredCreateRetryAttempts > 0) {
+      this.logger?.warn?.("vonage_voice_create_retries_disabled", {
+        provider: "vonage",
+        operation: "create_outbound_call",
+        configured_attempts: configuredCreateRetryAttempts,
+        reason: "provider_acceptance_can_be_uncertain",
+      });
+    }
+    this.createRetryAttempts = 0;
     this.retryBaseMs = normalizePositiveInteger(
       voice.retryBaseMs ?? config.retryBaseMs,
       250,
@@ -221,8 +230,6 @@ class VonageVoiceAdapter {
           retriable,
           will_retry: willRetry,
           status_code: statusCode,
-          code: errorCode || null,
-          error: error?.message || String(error || "unknown_error"),
           ...meta,
         });
         if (!willRetry) {

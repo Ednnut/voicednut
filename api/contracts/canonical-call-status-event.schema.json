@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://voicednut.internal/contracts/canonical-call-status-event.schema.json",
+  "title": "Canonical call status event",
+  "description": "Internal provider-normalized lifecycle event. This schema is not a public webhook request contract.",
+  "type": "object",
+  "required": [
+    "provider",
+    "call_sid",
+    "raw_status",
+    "status",
+    "notification_type",
+    "duration",
+    "answered_by",
+    "error_code",
+    "error_message",
+    "timestamp"
+  ],
+  "properties": {
+    "provider": { "enum": ["twilio", "plivo", "vonage", "speko"] },
+    "call_sid": { "type": ["string", "null"] },
+    "raw_status": { "type": ["string", "null"] },
+    "status": {
+      "type": ["string", "null"],
+      "enum": ["queued", "initiated", "ringing", "answered", "in-progress", "completed", "busy", "no-answer", "failed", "canceled", null]
+    },
+    "notification_type": { "type": ["string", "null"] },
+    "duration": { "type": ["number", "null"], "minimum": 0 },
+    "answered_by": { "type": ["string", "null"] },
+    "error_code": {},
+    "error_message": {},
+    "timestamp": { "type": ["string", "null"] }
+  },
+  "additionalProperties": false
+}

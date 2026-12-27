@@ -615,11 +615,13 @@ describe("Speko persistent lifecycle ordering", () => {
     await db.updateCallState("speko_tool_lookup_test", "call_created", {
       provider: "speko",
       provider_metadata: { speko_session_id: "speko_session_tool_test" },
+      speko_agent_id: "agent_tool_test",
     });
 
     const call = await db.getSpekoCallBySessionId("speko_session_tool_test");
     assert.equal(call.call_sid, "speko_tool_lookup_test");
     assert.equal(call.provider, "speko");
+    assert.equal(call.speko_agent_id, "agent_tool_test");
     assert.equal(await db.getSpekoCallBySessionId("unknown_session"), null);
   });
 

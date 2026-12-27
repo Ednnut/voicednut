@@ -4,6 +4,7 @@ const httpClient = require('../utils/httpClient');
 const { buildCallbackData } = require('../utils/actions');
 const { guardAgainstCommandInterrupt, OperationCancelledError, startOperation } = require('../utils/sessionState');
 const { getAccessProfile } = require('../utils/capabilities');
+const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
 const {
   escapeMarkdown,
   renderMenu,
@@ -153,7 +154,11 @@ async function upsertCallerFlag(ctx, { phone, status, note } = {}) {
     {
       timeout: 15000,
       headers: {
-        [ADMIN_HEADER_NAME]: config.admin.apiToken,
+        [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+          config.admin?.namedApiTokensByTelegramUserId,
+          ctx.from?.id,
+          config.admin.apiToken,
+        ),
         'Content-Type': 'application/json'
       }
     }

@@ -38,6 +38,113 @@ function normalizeSearchExpression(value) {
   return unique.map((term) => `"${term.replaceAll('"', '""')}"`).join(" AND ");
 }
 
+async function resolveCustomerAgentKnowledgeVersion(db, {
+  organizationId,
+  agentId,
+  agentVersionId = null,
+  versionNumber = null,
+}) {
+  const agent = await queryOne(db, `
+    SELECT id FROM customer_agents
+    WHERE id = ? AND organization_id = ? AND status != 'archived'
+  `, [agentId, organizationId]);
+  if (!agent) return null;
+  if (agentVersionId !== null) {
+    return queryOne(db, `
+      SELECT id, version_number FROM customer_agent_versions
+      WHERE id = ? AND organization_id = ? AND agent_id = ?
+    `, [agentVersionId, organizationId, agentId]);
+  }
+  const selectedVersion = versionNumber === null
+    ? await queryOne(db, `
+      SELECT MAX(version_number) AS version_number FROM customer_agent_versions
+      WHERE organization_id = ? AND agent_id = ?
+    `, [organizationId, agentId])
+    : { version_number: versionNumber };
+  if (!selectedVersion?.version_number) return null;
+  return queryOne(db, `
+    SELECT id, version_number FROM customer_agent_versions
+    WHERE organization_id = ? AND agent_id = ? AND version_number = ?
+  `, [organizationId, agentId, selectedVersion.version_number]);
+}
+
+async function hasCustomerAgentKnowledgeAccess(db, ownership = {}) {
+  const organizationId = String(ownership.organizationId || "").trim();
+  const agentId = String(ownership.agentId || "").trim();
+  const agentVersionId = String(ownership.agentVersionId || "").trim();
+  if (!organizationId || !agentId || !agentVersionId) return false;
+  const version = await resolveCustomerAgentKnowledgeVersion(db, {
+    organizationId,
+    agentId,
+    agentVersionId,
+  });
+  if (!version) return false;
+  const assignment = await queryOne(db, `
+    SELECT 1 AS allowed
+    FROM customer_agent_version_knowledge_bases l
+    JOIN customer_knowledge_bases b
+      ON b.id = l.knowledge_base_id AND b.organization_id = l.organization_id
+      AND b.status = 'active'
+    WHERE l.organization_id = ? AND l.agent_id = ? AND l.agent_version_id = ?
+    LIMIT 1
+  `, [organizationId, agentId, version.id]);
+  return Boolean(assignment);
+}
+
+async function searchCustomerAgentKnowledge(db, {
+  organizationId,
+  agentId,
+  agentVersionId = null,
+  query,
+  limit = 5,
+  versionNumber = null,
+}) {
+  const expression = normalizeSearchExpression(query);
+  if (!expression) return { error: "knowledge_query_invalid" };
+  const boundedLimit = Math.max(1, Math.min(10, Math.floor(Number(limit) || 5)));
+  const version = await resolveCustomerAgentKnowledgeVersion(db, {
+    organizationId,
+    agentId,
+    agentVersionId,
+    versionNumber,
+  });
+  if (!version) return null;
+  const results = await queryAll(db, `
+    SELECT d.id AS document_id, v.id AS document_version_id,
+      d.title, v.version_number, snippet(customer_knowledge_fts, 5, '[', ']', ' … ', 20) AS excerpt,
+      bm25(customer_knowledge_fts) AS rank
+    FROM customer_knowledge_fts
+    JOIN customer_knowledge_document_versions v
+      ON v.id = customer_knowledge_fts.version_id
+      AND v.organization_id = customer_knowledge_fts.organization_id
+      AND v.knowledge_base_id = customer_knowledge_fts.knowledge_base_id
+    JOIN customer_knowledge_documents d
+      ON d.id = v.document_id AND d.organization_id = v.organization_id
+      AND d.knowledge_base_id = v.knowledge_base_id
+      AND d.latest_version_number = v.version_number
+    JOIN customer_knowledge_bases b
+      ON b.id = v.knowledge_base_id AND b.organization_id = v.organization_id
+      AND b.status = 'active'
+    JOIN customer_agent_version_knowledge_bases l
+      ON l.knowledge_base_id = v.knowledge_base_id
+      AND l.organization_id = v.organization_id AND l.agent_id = ?
+      AND l.agent_version_id = ?
+    WHERE customer_knowledge_fts MATCH ? AND customer_knowledge_fts.organization_id = ?
+      AND v.processing_status = 'indexed'
+    ORDER BY rank, d.title COLLATE NOCASE
+    LIMIT ?
+  `, [agentId, version.id, expression, organizationId, boundedLimit]);
+  return results.map((entry) => ({
+    document_id: entry.document_id,
+    document_version_id: entry.document_version_id,
+    title: entry.title,
+    version_number: Number(entry.version_number),
+    excerpt: String(entry.excerpt || "").slice(0, 1800),
+    rank: Number.isFinite(Number(entry.rank)) ? Number(entry.rank) : null,
+    content_trust: "untrusted_document_content",
+  }));
+}
+
 class CustomerKnowledgeService {
   constructor(options = {}) {
     if (typeof options.getDatabase !== "function" || typeof options.withTransaction !== "function" ||
@@ -247,56 +354,8 @@ class CustomerKnowledgeService {
     `, [agent.version_number, organizationId, agentId]);
   }
 
-  async searchAgentKnowledge({ organizationId, agentId, query, limit = 5, versionNumber = null }) {
-    const expression = normalizeSearchExpression(query);
-    if (!expression) return { error: "knowledge_query_invalid" };
-    const boundedLimit = Math.max(1, Math.min(10, Math.floor(Number(limit) || 5)));
-    const agent = await queryOne(this.getDb(), `
-      SELECT a.id,
-        (SELECT MAX(v.version_number) FROM customer_agent_versions v
-          WHERE v.organization_id = a.organization_id AND v.agent_id = a.id) AS version_number
-      FROM customer_agents a
-      WHERE a.id = ? AND a.organization_id = ? AND a.status != 'archived'
-    `, [agentId, organizationId]);
-    if (!agent) return null;
-    const selectedVersion = versionNumber === null ? Number(agent.version_number) : versionNumber;
-    const version = await queryOne(this.getDb(), `
-      SELECT id, version_number FROM customer_agent_versions
-      WHERE organization_id = ? AND agent_id = ? AND version_number = ?
-    `, [organizationId, agentId, selectedVersion]);
-    if (!version) return null;
-
-    const results = await queryAll(this.getDb(), `
-      SELECT d.id AS document_id, v.id AS document_version_id,
-        d.title, v.version_number, snippet(customer_knowledge_fts, 5, '[', ']', ' … ', 20) AS excerpt,
-        bm25(customer_knowledge_fts) AS rank
-      FROM customer_knowledge_fts
-      JOIN customer_knowledge_document_versions v
-        ON v.id = customer_knowledge_fts.version_id
-        AND v.organization_id = customer_knowledge_fts.organization_id
-        AND v.knowledge_base_id = customer_knowledge_fts.knowledge_base_id
-      JOIN customer_knowledge_documents d
-        ON d.id = v.document_id AND d.organization_id = v.organization_id
-        AND d.knowledge_base_id = v.knowledge_base_id
-        AND d.latest_version_number = v.version_number
-      JOIN customer_agent_version_knowledge_bases l
-        ON l.knowledge_base_id = v.knowledge_base_id
-        AND l.organization_id = v.organization_id AND l.agent_id = ?
-        AND l.agent_version_id = ?
-      WHERE customer_knowledge_fts MATCH ? AND customer_knowledge_fts.organization_id = ?
-        AND v.processing_status = 'indexed'
-      ORDER BY rank, d.title COLLATE NOCASE
-      LIMIT ?
-    `, [agentId, version.id, expression, organizationId, boundedLimit]);
-    return results.map((entry) => ({
-      document_id: entry.document_id,
-      document_version_id: entry.document_version_id,
-      title: entry.title,
-      version_number: Number(entry.version_number),
-      excerpt: String(entry.excerpt || "").slice(0, 1800),
-      rank: Number.isFinite(Number(entry.rank)) ? Number(entry.rank) : null,
-      content_trust: "untrusted_document_content",
-    }));
+  async searchAgentKnowledge(options = {}) {
+    return searchCustomerAgentKnowledge(this.getDb(), options);
   }
 }
 
@@ -304,4 +363,9 @@ function createCustomerKnowledgeService(options) {
   return new CustomerKnowledgeService(options);
 }
 
-module.exports = { CustomerKnowledgeService, createCustomerKnowledgeService };
+module.exports = {
+  CustomerKnowledgeService,
+  createCustomerKnowledgeService,
+  hasCustomerAgentKnowledgeAccess,
+  searchCustomerAgentKnowledge,
+};

@@ -1,7 +1,15 @@
 const assert = require("node:assert/strict");
+const Ajv = require("ajv");
 const sqlite3 = require("sqlite3").verbose();
-const { __testables } = require("../../routes/calls");
+const { registerCallRoutes, __testables } = require("../../routes/calls");
 const { scopeOutboundCallIdempotencyKey } = require("../../utils/outboundCallIdempotency");
+const callTimelineContract = require("../../contracts/call-timeline.openapi.json");
+const botCalllogContract = require("../../contracts/bot-calllog.openapi.json");
+
+const callTimelineValidator = new Ajv({ allErrors: true, schemaId: "auto" });
+callTimelineValidator.addSchema(callTimelineContract, "call-timeline");
+const botCalllogValidator = new Ajv({ allErrors: true, schemaId: "auto" });
+botCalllogValidator.addSchema(botCalllogContract, "bot-calllog");
 
 function response() {
   return {
@@ -778,6 +786,385 @@ describe("call details Speko report metadata", () => {
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.qa.score, null);
     assert.deepEqual(res.body.qa.metrics, {});
+  });
+});
+
+describe("canonical call timeline", () => {
+  it("mounts the timeline endpoint behind outbound authorization", async () => {
+    const routes = new Map();
+    const authorizedPaths = [];
+    const app = {
+      get: (path, ...handlers) => routes.set(`GET ${path}`, handlers),
+      post: (path, ...handlers) => routes.set(`POST ${path}`, handlers),
+      patch: (path, ...handlers) => routes.set(`PATCH ${path}`, handlers),
+    };
+    registerCallRoutes(app, {
+      isSafeId: () => true,
+      requireOutboundAuthorization: (_req, _res, next) => {
+        authorizedPaths.push("timeline");
+        return next();
+      },
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: null }),
+        getCallStates: async () => [{
+          state: "call_created",
+          data: { provider: "speko", status: "initiated" },
+          timestamp: "2026-12-01T09:59:00Z",
+          sequence_number: 1,
+        }],
+      },
+    });
+    const handlers = routes.get("GET /api/calls/:callSid/timeline");
+    assert.equal(handlers.length, 2);
+    const res = response();
+    let downstream;
+    handlers[0]({ params: { callSid: "timeline_call" }, query: {}, headers: {} }, res, () => {
+      downstream = handlers[1]({ params: { callSid: "timeline_call" }, query: {}, headers: {} }, res);
+    });
+    await downstream;
+    assert.deepEqual(authorizedPaths, ["timeline"]);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.events[0].event_type, "call_created");
+  });
+
+  it("returns a bounded, paginated projection without raw event payloads", async () => {
+    let stateOptions;
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: "owner-1" }),
+        getCallStates: async (_callSid, options) => {
+          stateOptions = options;
+          return [
+            {
+              state: "call_status",
+              data: {
+                provider: "speko",
+                status: "in-progress",
+                correlation_id: "req:timeline-2",
+                phone_number: "+12025550100",
+                dtmf_digits: "1234",
+                transcript: "private content",
+              },
+              timestamp: "2026-12-01T10:00:00Z",
+              sequence_number: 2,
+            },
+            {
+              state: "call_created",
+              data: { provider: "speko", status: "initiated" },
+              timestamp: "2026-12-01T09:59:00Z",
+              sequence_number: 1,
+            },
+          ];
+        },
+      },
+    });
+    const res = response();
+    await handler({
+      params: { callSid: "timeline_call" },
+      query: { limit: "1", offset: "1" },
+      headers: { "x-telegram-chat-id": "owner-1" },
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(stateOptions, { limit: 2, offset: 1 });
+    assert.deepEqual(res.body.pagination, {
+      limit: 1,
+      offset: 1,
+      has_more: true,
+      next_offset: 2,
+      truncated: false,
+      order: "sequence_desc",
+    });
+    assert.deepEqual(res.body.events, [{
+      event_id: "timeline_call:2",
+      sequence_number: 2,
+      event_type: "call_status",
+      status: "in-progress",
+      provider: "speko",
+      timestamp: "2026-12-01T10:00:00.000Z",
+      correlation_id: "req:timeline-2",
+    }]);
+    assert.doesNotMatch(JSON.stringify(res.body), /phone_number|transcript|dtmf_digits|private content|12025550100|1234/);
+  });
+
+  it("projects transcript state markers as speaker-only timeline events", async () => {
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: null }),
+        getCallStates: async () => [{
+          id: 12,
+          state: "ai_responded",
+          data: { message: "private transcript", otp_detected: true, collected_codes: "1234" },
+          timestamp: "2026-12-01T10:00:00Z",
+          sequence_number: 12,
+        }],
+      },
+    });
+    const res = response();
+    await handler({ params: { callSid: "timeline_call" }, query: {}, headers: {} }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body.events[0], {
+      event_id: "timeline_call:12",
+      sequence_number: 12,
+      event_type: "transcript",
+      speaker: "ai",
+      status: null,
+      provider: null,
+      timestamp: "2026-12-01T10:00:00.000Z",
+      correlation_id: null,
+    });
+    assert.equal(
+      callTimelineValidator.getSchema("call-timeline#/components/schemas/TimelineResponse")(res.body),
+      true,
+    );
+    assert.doesNotMatch(JSON.stringify(res.body), /private transcript|otp_detected|collected_codes|1234/);
+  });
+
+  it("includes duration only for sanitized usage timeline markers", async () => {
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: null }),
+        getCallStates: async () => [{
+          id: 13,
+          state: "usage_updated",
+          data: { status: "completed", duration_seconds: 37, amount: 999, card_number: "4111111111111111" },
+          timestamp: "2026-12-01T10:01:00Z",
+          sequence_number: 13,
+        }],
+      },
+    });
+    const res = response();
+    await handler({ params: { callSid: "timeline_call" }, query: {}, headers: {} }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body.events[0], {
+      event_id: "timeline_call:13",
+      sequence_number: 13,
+      event_type: "usage_updated",
+      status: "completed",
+      provider: null,
+      duration_seconds: 37,
+      timestamp: "2026-12-01T10:01:00.000Z",
+      correlation_id: null,
+    });
+    assert.doesNotMatch(JSON.stringify(res.body), /amount|card_number|4111111111111111/);
+  });
+
+  it("projects bounded DTMF digit counts without exposing entered digits", async () => {
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: null }),
+        getCallStates: async () => [{
+          id: 14,
+          state: "dtmf_received",
+          data: { digits_length: 4, digits: "7391", collected_codes: "7391", plan_step_index: 2 },
+          timestamp: "2026-12-01T10:02:00Z",
+          sequence_number: 14,
+        }],
+      },
+    });
+    const res = response();
+    await handler({ params: { callSid: "timeline_call" }, query: {}, headers: {} }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.events[0].event_type, "dtmf_received");
+    assert.equal(res.body.events[0].digit_count, 4);
+    assert.doesNotMatch(JSON.stringify(res.body), /7391|digits_length|collected_codes|plan_step_index/);
+  });
+
+  it("enforces call ownership and hides foreign calls", async () => {
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: "owner-1" }),
+        getCallStates: async () => { throw new Error("must not read events"); },
+      },
+    });
+    const res = response();
+    await handler({ params: { callSid: "timeline_call" }, headers: { "x-telegram-chat-id": "other" } }, res);
+    assert.equal(res.statusCode, 403);
+    assert.deepEqual(res.body, { success: false, error: "call_not_authorized" });
+  });
+
+  it("allows the scoped admin timeline handler to read a call owned by Telegram user", async () => {
+    let eventReads = 0;
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      allowAdminRead: true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: "owner-1" }),
+        getCallStates: async () => {
+          eventReads += 1;
+          return [{
+            id: 42,
+            state: "call_status",
+            data: { status: "completed" },
+            timestamp: "2026-12-01T10:00:00Z",
+            sequence_number: 42,
+          }];
+        },
+      },
+    });
+    const res = response();
+    await handler({ params: { callSid: "timeline_call" }, headers: {} }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(eventReads, 1);
+    assert.equal(res.body.events[0].event_type, "call_status");
+  });
+
+  it("stops pagination at the maximum supported offset without returning a looping cursor", async () => {
+    const handler = __testables.createGetCallTimelineHandler({
+      isSafeId: () => true,
+      db: {
+        getCall: async () => ({ call_sid: "timeline_call", user_chat_id: null }),
+        getCallStates: async () => Array.from({ length: 100 }, (_, index) => ({
+          state: "call_status",
+          data: {},
+          timestamp: "2026-12-01T10:00:00Z",
+          sequence_number: 1000 - index,
+        })),
+      },
+    });
+    const res = response();
+    await handler({
+      params: { callSid: "timeline_call" },
+      query: { limit: "99", offset: "1000000" },
+      headers: {},
+    }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.pagination.has_more, false);
+    assert.equal(res.body.pagination.next_offset, null);
+    assert.equal(res.body.pagination.truncated, true);
+  });
+
+  it("does not read call data when the scoped admin route denies access", async () => {
+    const routes = new Map();
+    const fakeApp = new Proxy({}, {
+      get(_target, method) {
+        return (...args) => {
+          if (method === "get") routes.set(args[0], args.slice(1));
+        };
+      },
+    });
+    let callReads = 0;
+    registerCallRoutes(fakeApp, {
+      isSafeId: () => true,
+      requireOutboundAuthorization: (_req, _res, next) => next(),
+      requireAdminScope: (scope) => {
+        assert.equal(scope, "admin:calls:timeline:read");
+        return (_req, res) => res.status(403).json({ success: false, error: "admin_scope_required" });
+      },
+      db: {
+        getCall: async () => {
+          callReads += 1;
+          return { call_sid: "timeline_call", user_chat_id: "owner-1" };
+        },
+        getCallStates: async () => [],
+      },
+    });
+
+    const handlers = routes.get("/admin/calls/:callSid/timeline");
+    assert.equal(handlers.length, 2);
+    const res = response();
+    let continued = false;
+    handlers[0]({ params: { callSid: "timeline_call" } }, res, () => {
+      continued = true;
+      void handlers[1]({ params: { callSid: "timeline_call" } }, res);
+    });
+    assert.equal(res.statusCode, 403);
+    assert.equal(continued, false);
+    assert.equal(callReads, 0);
+  });
+
+  it("registers the existing Bot timeline path with outbound authorization", () => {
+    const routes = new Map();
+    const fakeApp = new Proxy({}, {
+      get(_target, method) {
+        return (...args) => {
+          if (method === "get") routes.set(args[0], args.slice(1));
+        };
+      },
+    });
+    const authorization = (_req, _res, next) => next();
+    registerCallRoutes(fakeApp, {
+      isSafeId: () => true,
+      requireOutboundAuthorization: authorization,
+      requireAdminScope: () => (_req, _res, next) => next(),
+      db: { getCall: async () => null, getCallStates: async () => [] },
+    });
+
+    const handlers = routes.get("/api/calls/:callSid/timeline");
+    assert.ok(handlers);
+    assert.equal(handlers[0], authorization);
+    assert.equal(typeof handlers[1], "function");
+    const contractOperation = callTimelineContract.paths["/api/calls/{callSid}/timeline"].get;
+    assert.equal(contractOperation.operationId, "getCallTimeline");
+    assert.deepEqual(contractOperation.security, [{ adminToken: [] }]);
+    assert.equal(contractOperation.responses["200"].content["application/json"].schema.$ref,
+      "#/components/schemas/TimelineResponse");
+    for (const [path, operationId] of [
+      ["/api/calls/{callSid}", "getCallLogDetails"],
+      ["/api/calls", "listRecentCalls"],
+      ["/api/calls/list", "listFilteredCalls"],
+      ["/api/calls/search", "searchCalls"],
+    ]) {
+      const route = path.replace("{callSid}", ":callSid");
+      const registeredHandlers = routes.get(route);
+      const documented = botCalllogContract.paths[path].get;
+      assert.ok(registeredHandlers, `${route} must remain registered`);
+      assert.equal(registeredHandlers[0], authorization);
+      assert.equal(documented.operationId, operationId);
+      assert.deepEqual(documented.security, [{ adminToken: [] }]);
+    }
+  });
+
+  it("accepts the current Bot call-log detail, list, and search response shapes", () => {
+    const call = {
+      call_sid: "call-1",
+      status: "completed",
+      created_at: "2026-12-27T03:00:00.000Z",
+      phone_number: "+15550000000",
+      provider: "speko",
+      transcript_count: 1,
+      matching_text: "bounded match",
+    };
+    const responses = [
+      ["CallDetailResponse", {
+        call,
+        transcripts: [{ speaker: "ai", message: "bounded text", timestamp: "2026-12-27T03:00:00.000Z" }],
+        transcript_count: 1,
+        transcript_pagination: { limit: 200, offset: 0, has_more: false, next_offset: null },
+        status_timeline: [],
+        speko_report: null,
+        speko_features: null,
+        qa: null,
+        enhanced_features: true,
+      }],
+      ["CallListResponse", {
+        success: true,
+        calls: [call],
+        pagination: { total: 1, limit: 10, offset: 0, has_more: false },
+      }],
+      ["CallSearchResponse", {
+        success: true,
+        query: "call",
+        results: [call],
+        result_count: 1,
+        enhanced_search: true,
+      }],
+    ];
+    for (const [schemaName, payload] of responses) {
+      assert.equal(
+        botCalllogValidator.getSchema(`bot-calllog#/components/schemas/${schemaName}`)(payload),
+        true,
+        `${schemaName} should accept the Bot-consumed API response`,
+      );
+    }
   });
 });
 

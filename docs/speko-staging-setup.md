@@ -1,6 +1,6 @@
 # Speko staging setup checklist
 
-**Status:** NOT READY as of 2026-12-10. The latest zero-network preflight found the required staging credentials/settings and origins absent from the current Codespaces process; whether any are saved in GitHub secret settings is unverified. This guide contains names and placeholders only; never put real secret values in this document, Git, command output, or tickets.
+**Status:** NOT READY. The latest zero-network preflight on 2026-12-26T18:39:58.105Z found the required staging credentials/settings and origins absent from the current process; whether any are saved in GitHub secret settings is unverified. This guide contains names and placeholders only; never put real secret values in this document, Git, command output, or tickets.
 
 This checklist is for the existing operator-initiated Speko outbound path only. It does not enable customer calls, inbound calling, agent tools, or production access. A real PSTN call still requires separate explicit operator approval.
 
@@ -35,7 +35,7 @@ The repository’s [main workflow](../.github/workflows/main.yml) is currently p
 
 For a real staging deployment, add the application variables from the inventory below only to the chosen, isolated staging API and bot services’ secret/configuration stores. If GitHub Actions is later selected for staging, use a dedicated GitHub Actions `staging` Environment and put secrets under **repository Settings → Environments → staging → Environment secrets → Add secret**. A deployment job must explicitly reference `environment: staging`; the current workflow does not. Do not put staging values in repository-wide Actions secrets or the production EC2 environment. See GitHub’s [Actions secrets documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets) for the UI and environment-scoped behavior.
 
-The non-secret staging configuration values and safety flags remain the same names as in the inventory table (`NODE_ENV`, `SPEKO_WORKSPACE_ENV`, provider selection/enablement, origins, limits, operator identity, and `API_URL`). Enter them only in the isolated staging runtime. For a local offline preflight, the Codespaces process also needs the staging-only values for `SPEKO_WORKSPACE_ENV`, `SPEKO_AGENT_ID`, `SPEKO_STAGING_API_BASE_URL`, `PUBLIC_HTTP_BASE_URL`, and `PUBLIC_WS_BASE_URL`; it should use only a provider-confirmed `SPEKO_BASE_URL`. These non-secret variables may be added as Codespaces secrets using the same UI if you want them injected in the Codespace, but only enter verified staging values. `SPEKO_STAGING_TEST_NUMBER` is now required for staging Speko outbound requests and enforced as an exact E.164 destination allowlist by the API. Confirm the provider account and deployment target before setting any staging attestation or endpoint.
+The non-secret staging configuration values and safety flags remain the same names as in the inventory table (`NODE_ENV`, `SPEKO_WORKSPACE_ENV`, provider selection/enablement, origins, limits, operator identity, and `API_URL`). Enter them only in the isolated staging runtime. For a local offline preflight, the Codespaces process also needs the staging-only values for `SPEKO_WORKSPACE_ENV`, `SPEKO_AGENT_ID`, `SPEKO_BASE_URL`, `SPEKO_STAGING_API_BASE_URL`, `PUBLIC_HTTP_BASE_URL`, and `PUBLIC_WS_BASE_URL`; `SPEKO_BASE_URL` must be an explicitly configured, provider-confirmed origin matching the adapter's resolved origin. These non-secret variables may be added as Codespaces secrets using the same UI if you want them injected in the Codespace, but only enter verified staging values. `SPEKO_STAGING_TEST_NUMBER` is now required for staging Speko outbound requests and enforced as an exact E.164 destination allowlist by the API. Confirm the provider account and deployment target before setting any staging attestation or endpoint.
 
 | Variable | Service | Purpose and setup |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ The non-secret staging configuration values and safety flags remain the same nam
 | `SPEKO_API_KEY=<staging-provider-key>` | API secret | Bearer credential used by the API adapter. Obtain a staging-scoped key from the authorized Speko workspace administrator/provider console; confirm its workspace and permissions there. |
 | `SPEKO_AGENT_ID=<reviewed-staging-agent-id>` | API | Selects an already-existing agent in the same staging Speko workspace. Obtain the ID from that workspace and review its prompt, voice, model, version, and provider-side integrations. Do not create or deploy an agent as part of this readiness check. |
 | `SPEKO_AGENT_VERSION=<approved-version>` | API | Optional version pin for repeatability. Use only a version verified in the staging workspace. |
-| `SPEKO_BASE_URL=https://<provider-approved-api-origin>` | API | Provider API origin used by the adapter. The code defaults to `https://api.speko.dev`, but a syntactically valid default does not prove that it is the right staging endpoint. Confirm the origin with Speko; use the provider’s staging origin if it supplies a distinct one. |
+| `SPEKO_BASE_URL=https://<provider-approved-api-origin>` | API | Provider API origin used by the adapter. The code defaults to `https://api.speko.dev`, but the staging preflight requires this value to be explicitly configured and to match the adapter's resolved origin. Confirm the origin with Speko; use the provider’s staging origin if it supplies a distinct one. |
 | `SPEKO_WEBHOOK_SECRET=<provider-webhook-signing-secret>` | API secret | Secret shared with the Speko lifecycle webhook configuration. Obtain/generate it in the provider’s webhook setup and store the matching value only in the API staging secret manager. The implementation expects the Standard Webhooks `whsec_` format and validates signatures over the raw request body. |
 | `ADMIN_API_TOKEN=<staging-admin-token>` | API and bot secret | Admin-token credential for existing admin/preflight routes and the legacy auth fallback. Generate a unique staging token and configure the same value in the API and bot secret stores. It does **not** bypass HMAC verification on `/outbound-call` when an HMAC secret is configured. |
 | `API_HMAC_SECRET=<staging-hmac-secret>` | API and bot secret | Signs bot-to-API requests. Generate a separate unique secret and configure the same value in both services. The legacy `API_SECRET=<single-staging-secret>` is accepted by this repository for both admin-token and HMAC use, but the split settings are preferred. Never reuse production values. |
@@ -83,7 +83,7 @@ The source-level checks are narrower than the full staging acceptance gate:
 
 | Layer | Actual checks and limitations |
 | --- | --- |
-| Offline `preflight:speko-staging` | Rejects `NODE_ENV=production` but does **not** require `NODE_ENV=staging`; requires the exact `SPEKO_WORKSPACE_ENV=staging` label; checks that `SPEKO_API_KEY`, `SPEKO_AGENT_ID`, and `ADMIN_API_TOKEN` or `API_SECRET` are nonempty; checks HTTPS syntax for the provider API base URL and staging API origin; requires `PUBLIC_HTTP_BASE_URL` to be an HTTPS origin, `PUBLIC_WS_BASE_URL` to be a WSS origin, and `SPEKO_WEBHOOK_SECRET` to decode as nonempty `whsec_` Base64. `SPEKO_BASE_URL` defaults to `https://api.speko.dev`, so its syntax check can pass when it was not explicitly configured. The check does not verify provider credentials, account/agent ownership, URL reachability, or webhook registration. |
+| Offline `preflight:speko-staging` | Rejects `NODE_ENV=production` but does **not** require `NODE_ENV=staging`; requires the exact `SPEKO_WORKSPACE_ENV=staging` label; checks that `SPEKO_API_KEY`, `SPEKO_AGENT_ID`, and `ADMIN_API_TOKEN` or `API_SECRET` are nonempty; requires an explicitly configured `SPEKO_BASE_URL` HTTPS origin matching the resolved adapter origin, plus an HTTPS staging API origin; requires `PUBLIC_HTTP_BASE_URL` to be an HTTPS origin, `PUBLIC_WS_BASE_URL` to be a WSS origin, and `SPEKO_WEBHOOK_SECRET` to decode as nonempty `whsec_` Base64. The code default `https://api.speko.dev` alone no longer passes the provider-origin gate. The check does not verify provider credentials, account/agent ownership, URL reachability, or webhook registration. |
 | Offline preflight feature checks | Inbound number and agent-tool checks are skipped when those features are disabled. When the workspace is marked staging, `SPEKO_STAGING_TEST_NUMBER` must be valid E.164; its value is redacted. The API independently enforces exact destination matching before idempotency reservation/provider submission. |
 | Offline preflight exit status | Exit 0 is based only on `process_environment`, `workspace_environment`, `api_key`, `agent_id`, `admin_api_token`, `api_base_url`, and `voicednut_staging_api_origin`. It can exit 0 while other displayed checks (for example webhook secret or public HTTPS/WSS origins) fail. Require every applicable displayed check to pass; do not use exit 0 alone as readiness. |
 | `SpekoVoiceAdapter` call validation | Requires Speko enabled, a nonempty API key, an HTTPS provider base URL, an agent ID for normal call validation, and a correctly formatted webhook secret unless validation explicitly opts out for a non-call request. Optional `SPEKO_AGENT_VERSION` must be a positive integer; optional caller number must be E.164. Adapter bounds are 30–14,400 seconds maximum call duration and 20–45 seconds ring timeout. This drill should keep the max call duration at or below 300 seconds. The outbound destination is separately validated as E.164. |
@@ -92,7 +92,7 @@ The source-level checks are narrower than the full staging acceptance gate:
 
 For Speko staging, `/outbound-call` rejects any destination other than the exact `SPEKO_STAGING_TEST_NUMBER` and rejects submission from `NODE_ENV=production`. The Telegram bot still retains its operator authorization, confirmation, validation, and idempotency controls. This API allowlist does not authorize a live call; the staging agent, tester-controlled number, and one-call approval remain separate gates.
 
-Keep customer initiation disabled: leave `CUSTOMER_STAGING_CALLS_ENABLED=false` (the code default) and do not configure `CUSTOMER_STAGING_CALL_ALLOWED_NUMBERS` or a positive `CUSTOMER_STAGING_CALL_DAILY_LIMIT` for this operator-only drill. The separate customer staging gate requires those settings plus further conditions; none is needed here.
+Keep customer initiation and customer knowledge tools disabled: leave `CUSTOMER_STAGING_CALLS_ENABLED=false` and `CUSTOMER_STAGING_KNOWLEDGE_TOOLS_ENABLED=false` (the code defaults), and do not configure `CUSTOMER_STAGING_CALL_ALLOWED_NUMBERS` or a positive `CUSTOMER_STAGING_CALL_DAILY_LIMIT` for this operator-only drill. Customer knowledge tools can become effective only in staging with customer calls enabled and the configured provider agent exposing exactly the read-only `kb_search` webhook at the Voicednut callback URL. That separate path requires an isolated staging review and acceptance; none is needed here.
 
 ### Required callback registration
 
@@ -165,9 +165,94 @@ This was a names-and-presence-only check of the current Codespaces process after
 | FAIL | Effective local defaults show Speko selected/enabled, but exclusive mode and agent release gate are false, and no positive monthly spend cap is configured. This is not an acceptable staging configuration. The default max duration is 300 seconds. |
 | PASS (local feature-disabled flags only) | Inbound, provider call-control, and agent tools are false by default. Customer staging call initiation remains disabled because `NODE_ENV` is not `staging` and the explicit customer-call enable flag is unset. Keep these gates disabled for this operator-only drill. |
 | SKIP (historical) | `SPEKO_STAGING_TEST_NUMBER` was absent and was only an optional format marker in this 2026-12-03 snapshot. The current API now requires and enforces the exact E.164 allowlist for explicitly marked staging Speko outbound calls, as documented above. `SPEKO_PHONE_NUMBER` was also absent; whether a provider-assigned caller ID is needed/available is **UNVERIFIED**. |
-| UNVERIFIED | `SPEKO_BASE_URL` was not explicitly set; the code default is HTTPS syntax-valid but is not proof of a staging Speko endpoint/account. |
+| UNVERIFIED | At the time of this previous process check, `SPEKO_BASE_URL` was not explicitly set; the code default was HTTPS syntax-valid but did not prove a staging Speko endpoint/account. The current offline preflight now fails this provider-origin gate when the variable is absent. |
 | UNVERIFIED | Reconciliation uses code defaults of 120,000 ms and 5 minutes in this local config view; no deployed worker or durable staging database was checked. |
 | SKIP | The offline preflight was not run during this historical snapshot. The later 2026-12-10 zero-network run is recorded above. |
 | UNVERIFIED | Whether GitHub account/repository Codespaces secrets are saved but have not been injected, actual staging deployment settings/credentials, API and bot stage isolation, staging operator, provider workspace/agent/number, webhook registration, and deployed database/worker/recovery health. No account-level settings were queried. |
 
 Configure the missing values in GitHub’s Codespaces UI as described above, then stop/restart the Codespace. Do not send values here. Once the required configuration is available, rerun the offline command in step 4, inspect every applicable result, then run the GET-only `--read-only-network` check against the verified staging API origin. Do not place a call or mutate a provider agent/number as part of either preflight.
+
+## SPEKO webhook backlog response
+
+**Status:** operator procedure draft. No alert thresholds, on-call owner, or staging exercise has been recorded.
+
+Use this procedure when SPEKO lifecycle events appear delayed, the webhook inbox has pending/retry/dead-letter work, or call state does not reflect a provider event. It covers local API observations and guarded event replay. It does not authorize provider workspace changes, live calls, production configuration changes, database edits, or bulk replay.
+
+### Establish impact
+
+1. Record the incident start time, environment, API release identifier, and a sanitized request or support reference if available. Do not copy credentials, phone numbers, transcripts, or raw provider payloads into the incident record.
+2. Read the authenticated `GET /ready` endpoint. Record the call-job, notification-queue, notification-worker, and SPEKO reconciliation status. A successful HTTP response alone does not mean every subsystem is healthy.
+3. Read `GET /admin/provider?channel=call` using an authorized admin token. Review `speko_release_readiness` and its operational counts. This is local configuration and database evidence, not a live provider check.
+4. Read `GET /admin/speko/webhook-inbox?status=pending&limit=100` and repeat with `status=retry`, `status=processing`, and `status=dead_letter`. The endpoint returns a bounded, sanitized triage projection. Do not query or edit the database directly.
+5. Compare event ages, attempt counts, retry scheduling, reconciliation status, and affected call counts. No repository-defined paging threshold exists; the incident owner must apply the approved operations policy and record observed values.
+
+### Contain safely
+
+- Keep new call admission and provider settings unchanged while impact and ownership are unclear. Escalate to the named provider and release owners in the secured operations record.
+- Do not retry an outbound call whose submission outcome is uncertain. Use the support-reference lookup and existing call history to reconcile local evidence first.
+- Do not replay every event, delete inbox rows, edit retry timestamps, or bypass the inbox lease. Retries already use capped exponential backoff with jitter, and exhausted events are retained for guarded review.
+- If provider availability is suspected, collect local readiness and sanitized event evidence first. A provider-console check or configuration change requires the assigned account owner and the existing change process.
+
+### Review and replay one event
+
+Replay is an operational write. It requires an administrator authorized for `speko:webhook-inbox:replay` when named-scope enforcement is enabled and must follow the environment's approval policy.
+
+1. Select one event from the sanitized inbox response and record its event ID, event type, state, attempt count, age, and associated support reference when available.
+2. Confirm that the event is marked replay-eligible and its event type is supported for replay. The route independently checks both conditions and rejects unsafe events with `409 speko_webhook_replay_requires_review`.
+3. If eligible and approved by the incident owner, POST to `/admin/speko/webhook-inbox/{eventId}/replay` with the authorized admin token. A `202` means the event was placed back into pending processing; it does not mean processing or call reconciliation has completed.
+4. Re-read the inbox and `GET /admin/provider?channel=call`. Confirm the event reaches a terminal state and related local call/reconciliation evidence is consistent before considering another event.
+5. Stop and escalate on an unexpected event type, repeated processing failure, storage error, uncertain call outcome, or mismatch between provider and local evidence. Do not manually manufacture a completion state.
+
+### Recovery and closure
+
+Close the incident only after the backlog is draining or stable, failed/dead-lettered events have an owner and disposition, and affected call state has been reconciled using supported controls. Record timestamps, counts, sanitized event IDs, request/support references, actions, outcomes, and follow-up items. Do not include raw payloads or customer content.
+
+Notification delivery is a separate issue: a worker crash after send can leave delivery uncertain, and expired in-flight notifications are quarantined instead of automatically sent again. Do not trigger a resend without its own approved procedure.
+
+### Evidence still required
+
+- Set and review pending-age, dead-letter-growth, and reconciliation-failure alert thresholds against staging traffic.
+- Assign incident, provider-account, and release owners in the secured operations record.
+- Exercise this procedure in staging, including one safe replay, before using it as a production runbook.
+- Add a provider-specific outage and active-call recovery procedure after provider account controls and support ownership are verified.
+
+## Related incident procedures (drafts)
+
+These procedures use current repository controls. They are not a substitute for named on-call ownership, provider account access, an approved spend policy, or staging exercises. Do not paste secrets, customer content, or raw provider payloads into incident records.
+
+### Suspected provider outage
+
+1. Check authenticated `GET /ready`, `GET /admin/provider?channel=call`, and `GET /admin/speko/metrics?hours=24`. Record local readiness, provider error counts, webhook counts, and timestamps; these endpoints do not prove provider account availability.
+2. Inspect the sanitized webhook inbox and support-reference lookup for affected calls. Preserve request IDs and provider references for the assigned provider account owner.
+3. Do not switch providers or replay uncertain call creation. The application intentionally avoids cross-provider failover after an ambiguous submission; reconcile the original call using its same idempotency key and supported local evidence.
+4. Keep provider configuration unchanged until the provider and release owners agree on a scoped recovery action. Record recovery and follow-up evidence; no provider outage threshold or owner is configured in this repository.
+
+### Suspected credential exposure
+
+1. Treat the affected credential as compromised. Identify whether it is a named admin token, shared admin/HMAC token, Bot token, Speko API key, or webhook secret without copying its value into incident notes.
+2. For named API/Bot admin credentials, follow the [`ADMIN_AUTH_MIGRATION_INVENTORY.md`](./architecture/ADMIN_AUTH_MIGRATION_INVENTORY.md) rotation/revocation procedure: update the actor mapping in the intended environment, reload API and Bot together, and verify old-token denial and least-privilege behavior.
+3. For provider credentials or webhook secrets, the assigned account owner must use the provider's approved secret rotation and webhook reconfiguration process. The repository does not automate provider-side revocation or prove overlap behavior.
+4. Review sanitized authentication and webhook failure metrics, record affected environment and reload/revocation times, and verify authorized traffic through non-production checks before closing. Do not test a leaked credential by making calls or other live operations.
+
+### Runaway spend or low balance
+
+1. Read `GET /admin/speko/usage`, `GET /admin/speko/metrics?hours=24`, and `GET /admin/provider?channel=call`. Record provider-reported aggregate cost/balance and local call volume with timestamps.
+2. The configured `SPEKO_MONTHLY_SPEND_LIMIT_USD` pauses new calls after the provider-reported month-to-date value reaches the configured limit; `SPEKO_LOW_BALANCE_ALERT_USD` enables throttled admin alerts. Both rely on periodic provider usage snapshots, and the monthly cap is best-effort while in-flight calls settle.
+3. If the observed spend is unexplained, notify the assigned release and provider-account owners and use the existing approved environment change process to pause admission. Do not invent a price, increase a limit, or treat provider aggregate spend as per-customer cost.
+4. Reconcile affected calls and record aggregate usage evidence and owner-approved disposition. Provider and pricing reconciliation remain external to this application ledger.
+
+### Failed deployment
+
+1. Review the GitHub Actions run for the exact commit and identify whether Mini App/API/Bot validation failed or the deploy job failed. Pull-request runs skip EC2 deployment; only the existing `main` push/manual workflow deploys.
+2. The production SSH script checks the new release's API readiness and PM2 API/Bot process states. On failure it attempts to restart the prior release when available, checks readiness again, saves PM2 state, and exits nonzero.
+3. Confirm rollback outcome from the deployment log and the authorized operator's host health procedure. If rollback readiness fails, escalate to the release owner. Do not rerun or manually alter production from this runbook; use the approved deployment change process.
+4. Record commit/release identifiers, failed check, whether the previous release passed readiness, and recovery owner. The automatic path is code-reviewed here but has not been exercised as a staging rollback drill.
+
+### Uncertain active call or missing lifecycle event
+
+1. Use the Bot/API request ID or support reference with `GET /admin/speko/support-references/:requestId`, then inspect sanitized call history, webhook inbox, and provider metrics.
+2. Compare local call state, provider event status, reconciliation state, and durable idempotency evidence. Do not disclose transcript/audio content in incident notes.
+3. Do not create a replacement call with a new idempotency key while the original provider outcome is uncertain. Use a guarded webhook replay only for one explicitly replay-eligible event and follow the backlog procedure above.
+4. Escalate unresolved or conflicting evidence to the provider account and incident owners. Close only after supported reconciliation shows a stable terminal status and the disposition is recorded.
+
+Thresholds, customer communication, named responders, and staging drills for these procedures remain unverified.

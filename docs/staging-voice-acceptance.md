@@ -2,10 +2,16 @@
 
 **Date:** 2026-12-02
 **Status: PARTIAL — code and local regression checks are ready; the required real staging call was not performed or verified.**
-**Latest staging readiness (2026-12-03T03:52:32Z): NOT READY — current Codespaces process lacks required staging settings; the preflight was skipped pending configuration. The prior offline preflight exited 1 (2 pass / 8 fail / 4 skip). No call or provider operation was performed.**
+**Latest staging readiness (2026-12-26T12:49:15Z): NOT READY — the current local process lacks required staging settings. The zero-network preflight exited 1 (1 pass / 9 fail / 4 skip). No call or provider operation was performed.**
 **External actions:** no provider network requests, PSTN calls, messages, agent changes, or charges were made.
 
-**Latest local check (2026-12-15T22:49:55Z): NOT READY.** The offline preflight exited 1 with 2 passes, 8 failures, and 4 skips. It reported `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, and `pstn_calls_started: false`. Missing configuration includes the staging workspace attestation, Speko API key and agent ID, admin/API credential, non-production Voicednut API origin, public HTTPS/WSS origins, and webhook secret. This check is configuration-only and does not establish whether account-level secrets or a separately deployed staging environment exist.
+**Current local check (2026-12-26T12:49:15Z): NOT READY.** `npm run preflight:speko-staging` exited 1. The report says `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, `pstn_calls_started: false`, and `read_only_config_prerequisites_met: false`. `process_environment` passed; the workspace label, provider key/agent, admin token, explicitly configured provider HTTPS origin, Voicednut staging API origin, public HTTPS/WSS origins, and webhook secret failed. Inbound, agent tools, process reachability, and staging destination checks were skipped. This report describes only the current local process; remote staging resources and account-level secrets remain unverified.
+
+**Previous local check (2026-12-26T06:19:53Z): NOT READY.** The zero-network offline preflight exited 1 with 2 passes, 8 failures, and 4 skips. It reported `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, `pstn_calls_started: false`, and `read_only_config_prerequisites_met: false`. Missing configuration includes the staging workspace attestation, SPEKO API key and agent ID, admin/API credential, non-production Voicednut API origin, public HTTPS/WSS origins, and webhook secret. This configuration-only check does not establish whether account-level secrets or a separately deployed staging environment exist.
+
+**Previous local check (2026-12-26T06:37:30Z): NOT READY.** Re-running `npm run preflight:speko-staging` produced the same 2 pass / 8 fail / 4 skip result with `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, and `pstn_calls_started: false`. Workspace attestation, provider key/agent, admin credential, staging API origin, public HTTPS/WSS origins, and webhook secret were absent from that process. Account-level secrets and any deployed staging environment remain unverified.
+
+The current preflight includes the explicit `SPEKO_BASE_URL` gate: it must be configured as the provider-approved HTTPS origin used by the adapter. The origin gate's fixture-only test passed for implicit, matching, and mismatched configuration. This process-level check still does not establish deployment readiness.
 
 The customer-auth offline preflight at the same time also exited 1: one check passed, four failed, and registration remained disabled. It reported `network_requests: 0`, `emails_sent: 0`, and `secrets_printed: false`. The unique customer session secret, HTTPS customer URL, SendGrid credential, and verified sender configuration remain missing.
 
@@ -171,6 +177,10 @@ The offline check did not print secret values and made no network request. No re
 - No application source, environment, test, database, or deployment files changed.
 
 ## 8. Remaining blockers and release decision
+
+### Current offline preflight (2026-12-26T18:39:58.105Z)
+
+`npm run preflight:speko-staging` exited **1** with **1 pass, 9 failures, and 4 skips**. It reported `network_requests: 0`, `live_actions_started: false`, `provider_mutations_started: false`, and `pstn_calls_started: false`. The workspace environment, Speko key/agent, admin token, explicit Speko HTTPS origin, Voicednut staging API origin, public HTTPS/WSS origins, and webhook secret are absent from the current process. Inbound, agent tools, process reachability, and test-number checks were skipped. GitHub secret settings, remote accounts, and deployment state were not checked.
 
 ### Prior offline preflight result (2026-12-03T03:38:52.949Z)
 

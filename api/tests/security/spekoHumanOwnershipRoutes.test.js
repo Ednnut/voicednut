@@ -23,6 +23,7 @@ describe("Speko Mini App broker ownership routes", () => {
   beforeEach(() => {
     called = [];
     __testables.setDbForTests({
+      isProviderEventIdempotencyActive: async () => ({ active: false }),
       getSpekoHumanBrokerOwner: async ({ telegram_user_id }) => telegram_user_id === userId
         ? { broker_id: "broker-1", telegram_user_id: userId }
         : null,
@@ -96,6 +97,7 @@ describe("Speko Mini App broker ownership routes", () => {
   it("refreshes broker-scoped calls before authorizing a newly arrived ring offer", async () => {
     let mapped = false;
     __testables.setDbForTests({
+      isProviderEventIdempotencyActive: async () => ({ active: false }),
       getSpekoHumanBrokerOwner: async () => ({ broker_id: "broker-1", telegram_user_id: userId }),
       getSpekoHumanCallLeg: async () => mapped ? { call_id: "incoming-call", broker_id: "broker-1" } : null,
       isSpekoHumanCallOwnedByBroker: async () => true,

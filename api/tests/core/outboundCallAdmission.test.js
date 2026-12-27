@@ -124,4 +124,16 @@ describe("outbound call admission policy", () => {
     assert.deepEqual(completions.map((entry) => entry.status), ["active", "completed"]);
     assert.equal(await completeOutboundCallAdmission({ context }), 0);
   });
+
+  it("fails closed when atomic reservation support is unavailable", async () => {
+    const context = createOutboundCallAdmissionContext({
+      payload: { number: "+12015550123" },
+      idempotencyKey: "attempt-key-123",
+    });
+    await assert.rejects(
+      reserveOutboundCallAdmission({ context, limits: {}, database: {} }),
+      (error) => error.code === "outbound_call_admission_unavailable" &&
+        error.status === 503 && error.uncertain === false,
+    );
+  });
 });

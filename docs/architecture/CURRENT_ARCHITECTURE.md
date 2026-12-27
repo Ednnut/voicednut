@@ -68,7 +68,7 @@ The final local API suite reports **466 passing tests**; the Bot suite passes; a
 - Live staging voice acceptance is unmet; it requires staging provider credentials, approved test destination, operator approval, and persisted audio/call/transcript evidence.
 - Email queueing is implemented, but delivery, sender-domain configuration, inbox placement, and recovery support operations need environment-level verification.
 - Usage records cover staging call attempts/status/duration; customer cost attribution and hard plan limits are not established.
-- Customer tools remain deny-all. Tenant-owned text knowledge storage and tenant/revision-scoped retrieval now exist, but agent tool allowlists, provider runtime integration, and unified approval/risk policies are not implemented.
+- Customer tools are disabled by default. A staging-only SPEKO `kb_search` callback path can be explicitly enabled after exact provider-webhook preflight and checks the persisted workspace, agent, immutable revision, and active knowledge-base assignments. Legacy runtimes remain deny-all. Unified approval/risk policies are not implemented.
 - Customer accounts are separate from operator auth, but the bearer session is stored in browser `sessionStorage`; an XSS in the Mini App could access it.
 - Provider-neutral capabilities, provider deployment and version-aware evaluation, dedicated voice gateway, browser voice, and stable public versioned API remain incomplete.
 - `api/app.js` remains very large and still defines most Mini App/admin, call-script, email, and SMS HTTP handlers alongside process composition and voice lifecycle code. Extracting those route families and their database use cases remains follow-up work; no route behavior was moved without a focused contract test.

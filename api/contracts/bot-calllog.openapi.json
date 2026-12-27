@@ -1,0 +1,180 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot call-log read API",
+    "version": "snapshot",
+    "description": "Contract snapshot for existing Bot call list and search reads. These routes remain unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/calls/{callSid}": {
+      "get": {
+        "operationId": "getCallLogDetails",
+        "summary": "Read existing call details for the Bot call log",
+        "security": [{ "adminToken": [] }],
+        "parameters": [{ "name": "callSid", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }],
+        "responses": {
+          "200": { "description": "Call details with bounded transcripts and quality metadata.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallDetailResponse" } } } },
+          "400": { "description": "Invalid call identifier.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Call is not authorized for this Telegram user.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "Call was not found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Call details unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/calls": {
+      "get": {
+        "operationId": "listRecentCalls",
+        "summary": "List recent calls for the Bot call log",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Recent calls and pagination.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallListResponse" } } } },
+          "500": { "description": "Call list unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/calls/list": {
+      "get": {
+        "operationId": "listFilteredCalls",
+        "summary": "List filtered calls for the Bot call log",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } },
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "phone", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "date_from", "in": "query", "required": false, "schema": { "type": "string", "format": "date" } },
+          { "name": "date_to", "in": "query", "required": false, "schema": { "type": "string", "format": "date" } }
+        ],
+        "responses": {
+          "200": { "description": "Filtered calls and pagination.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallListResponse" } } } },
+          "500": { "description": "Call list unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/calls/search": {
+      "get": {
+        "operationId": "searchCalls",
+        "summary": "Search the existing call log",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "q", "in": "query", "required": true, "schema": { "type": "string", "minLength": 2, "maxLength": 120 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "Matching calls with bounded transcript snippets.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallSearchResponse" } } } },
+          "400": { "description": "Invalid search query.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Call search unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "properties": { "success": { "const": false }, "error": { "type": "string" } },
+        "additionalProperties": true
+      },
+      "CallLogRecord": {
+        "type": "object",
+        "properties": {
+          "call_sid": { "type": "string" },
+          "status": { "type": ["string", "null"] },
+          "created_at": { "type": ["string", "null"] },
+          "phone_number": { "type": ["string", "null"] },
+          "provider": { "type": ["string", "null"] },
+          "transcript_count": { "type": "integer", "minimum": 0 },
+          "matching_text": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      },
+      "CallDetailRecord": {
+        "type": "object",
+        "properties": {
+          "call_sid": { "type": "string" },
+          "phone_number": { "type": ["string", "null"] },
+          "status": { "type": ["string", "null"] },
+          "duration": { "type": ["number", "null"], "minimum": 0 },
+          "created_at": { "type": ["string", "null"] },
+          "call_summary": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      },
+      "CallDetailResponse": {
+        "type": "object",
+        "required": ["call", "transcripts", "transcript_count", "transcript_pagination", "status_timeline"],
+        "properties": {
+          "call": { "$ref": "#/components/schemas/CallDetailRecord" },
+          "transcripts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": { "speaker": { "type": ["string", "null"] }, "message": { "type": ["string", "null"] }, "timestamp": { "type": ["string", "null"] } },
+              "additionalProperties": true
+            }
+          },
+          "transcript_count": { "type": "integer", "minimum": 0 },
+          "transcript_pagination": {
+            "type": "object",
+            "required": ["limit", "offset", "has_more", "next_offset"],
+            "properties": {
+              "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+              "offset": { "type": "integer", "minimum": 0 },
+              "has_more": { "type": "boolean" },
+              "next_offset": { "type": ["integer", "null"], "minimum": 0 }
+            },
+            "additionalProperties": true
+          },
+          "status_timeline": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "speko_report": { "type": ["object", "null"], "additionalProperties": true },
+          "speko_features": { "type": ["object", "null"], "additionalProperties": true },
+          "qa": { "type": ["object", "null"], "additionalProperties": true },
+          "enhanced_features": { "type": "boolean" }
+        },
+        "additionalProperties": true
+      },
+      "CallListResponse": {
+        "type": "object",
+        "required": ["success", "calls", "pagination"],
+        "properties": {
+          "success": { "const": true },
+          "calls": { "type": "array", "items": { "$ref": "#/components/schemas/CallLogRecord" } },
+          "pagination": {
+            "type": "object",
+            "properties": {
+              "total": { "type": "integer", "minimum": 0 },
+              "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+              "offset": { "type": "integer", "minimum": 0 },
+              "has_more": { "type": "boolean" },
+              "current_page": { "type": "integer", "minimum": 1 },
+              "total_pages": { "type": "integer", "minimum": 0 }
+            },
+            "required": ["limit", "offset", "has_more"],
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "CallSearchResponse": {
+        "type": "object",
+        "required": ["success", "query", "results", "result_count"],
+        "properties": {
+          "success": { "const": true },
+          "query": { "type": "string" },
+          "results": { "type": "array", "items": { "$ref": "#/components/schemas/CallLogRecord" } },
+          "result_count": { "type": "integer", "minimum": 0 },
+          "enhanced_search": { "type": "boolean" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

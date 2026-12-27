@@ -1,0 +1,73 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO release approval API",
+    "version": "1.0.0",
+    "description": "Contract for the existing named-administrator release approval operation. Approval records an auditable decision and never deploys an agent."
+  },
+  "paths": {
+    "/admin/speko/agents/{agentId}/releases/{releaseId}/approval": {
+      "post": {
+        "operationId": "recordSpekoReleaseApproval",
+        "summary": "Record a named administrator release decision",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
+          { "name": "releaseId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
+          { "name": "x-request-id", "in": "header", "required": false, "schema": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,80}$" }, "description": "Optional stable callback id; the API request middleware supplies a fallback correlation ID." }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseApprovalRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Decision recorded; deployment was not triggered",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseApprovalResponse" } } }
+          },
+          "200": {
+            "description": "Idempotent replay of the same decision",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseApprovalReplayResponse" } } }
+          },
+          "400": { "description": "Invalid approval request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Named approver identity or separation-of-duties requirement failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "409": { "description": "Release changed, operation unresolved, or request ID was reused", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "503": { "description": "Request correlation or idempotent replay unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "ReleaseApprovalRequest": {
+        "type": "object",
+        "required": ["decision", "manifest_digest"],
+        "properties": {
+          "decision": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+          "manifest_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+          "rejection_reason": { "type": "string", "maxLength": 500 }
+        },
+        "additionalProperties": false,
+        "allOf": [{ "if": { "properties": { "decision": { "const": "rejected" } }, "required": ["decision"] }, "then": { "required": ["rejection_reason"], "properties": { "rejection_reason": { "minLength": 1 } } } }]
+      },
+      "ReleaseApproval": {
+        "type": "object",
+        "required": ["id", "status", "manifest_digest", "approver_id", "approver_source", "deployment_triggered"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+          "manifest_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+          "approver_id": { "type": "string" },
+          "approver_source": { "type": "string" },
+          "deployment_triggered": { "const": false }
+        },
+        "additionalProperties": false
+      },
+      "ReleaseApprovalResponse": { "type": "object", "required": ["success", "approval"], "properties": { "success": { "const": true }, "approval": { "$ref": "#/components/schemas/ReleaseApproval" } }, "additionalProperties": false },
+      "ReleaseApprovalReplayResponse": { "type": "object", "required": ["success", "replayed", "approval"], "properties": { "success": { "const": true }, "replayed": { "const": true }, "approval": { "$ref": "#/components/schemas/ReleaseApproval" } }, "additionalProperties": false },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}

@@ -39,7 +39,11 @@ const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
 const { buildCallScriptSimulationRequest } = require('../utils/scriptApiContracts');
-const { getNamedApprovalToken, buildReleaseApprovalRequest } = require('../utils/releaseApprovalApi');
+const {
+  getNamedApprovalToken,
+  getAdminTokenForTelegramUser,
+  buildReleaseApprovalRequest,
+} = require('../utils/releaseApprovalApi');
 const {
   PROFILE_FLOW_TYPES,
 } = require('../../api/functions/Dating');
@@ -87,8 +91,20 @@ function nonJsonResponseError(endpoint, response) {
 
 async function scriptsApiRequest(options) {
   const endpoint = `${(options.method || 'GET').toUpperCase()} ${options.url}`;
+  const requestOptions = { ...options };
+  delete requestOptions.telegramUserId;
+  if (options.telegramUserId !== undefined && options.telegramUserId !== null) {
+    requestOptions.headers = {
+      ...(options.headers || {}),
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin?.namedApiTokensByTelegramUserId,
+        options.telegramUserId,
+        config.admin.apiToken,
+      ),
+    };
+  }
   try {
-    const response = await withRetry(() => scriptsApi.request(options), options.retry || {});
+    const response = await withRetry(() => scriptsApi.request(requestOptions), options.retry || {});
     const contentType = response.headers?.['content-type'] || '';
     if (!contentType.includes('application/json')) {
       throw nonJsonResponseError(endpoint, response);
@@ -1150,6 +1166,13 @@ async function offerSpekoKnowledgeToolsSetup(conversation, ctx, agentId, ensureA
       method: 'post',
       url: `/admin/speko/agents/${encodeURIComponent(normalizedAgentId)}/tools/sync-knowledge`,
       data: { confirm_agent_tool_sync: normalizedAgentId },
+      headers: {
+        'x-admin-token': getAdminTokenForTelegramUser(
+          config.admin.namedApiTokensByTelegramUserId,
+          ctx.from?.id,
+          config.admin.apiToken,
+        ),
+      },
       retry: { retries: 0 },
     });
     if (typeof ensureActive === 'function') ensureActive();
@@ -1284,7 +1307,7 @@ async function collectSpekoAgentBinding(conversation, ctx, options = {}, ensureA
       ...(voice ? { voice } : {}),
       intent: { language, optimizeFor: optimize.id },
       confirm_create_agent: name,
-    });
+    }, ctx.from?.id);
     safeEnsureActive();
     if (!agent?.id) throw new Error('Agent creation returned no ID; refresh the agent catalog before retrying.');
     await ctx.reply(`✅ Speko agent created: ${escapeMarkdown(agent.id)}.`);
@@ -1461,22 +1484,29 @@ async function fetchInboundDefaultScript() {
   return data || {};
 }
 
-async function setInboundDefaultScript(scriptId) {
+async function setInboundDefaultScript(scriptId, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'put',
     url: '/api/inbound/default-script',
-    data: { script_id: scriptId }
+    data: { script_id: scriptId },
+    telegramUserId,
   });
   return data;
 }
 
-async function clearInboundDefaultScript() {
-  const data = await scriptsApiRequest({ method: 'delete', url: '/api/inbound/default-script' });
+async function clearInboundDefaultScript(telegramUserId) {
+  const data = await scriptsApiRequest({
+    method: 'delete',
+    url: '/api/inbound/default-script',
+    telegramUserId,
+  });
   return data;
 }
 
-async function createCallScript(payload) {
-  const data = await scriptsApiRequest({ method: 'post', url: '/api/call-scripts', data: payload });
+async function createCallScript(payload, telegramUserId) {
+  const data = await scriptsApiRequest({
+    method: 'post', url: '/api/call-scripts', data: payload, telegramUserId,
+  });
   return data.script;
 }
 
@@ -1664,7 +1694,7 @@ async function fetchSpekoAgentLifecycleEvents(agentId, filters = {}) {
   return data.events;
 }
 
-async function recordSpekoAgentReadinessAcknowledgements(agentId, findingKeys, snapshotFingerprint, liveVersion) {
+async function recordSpekoAgentReadinessAcknowledgements(agentId, findingKeys, snapshotFingerprint, liveVersion, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/readiness-acknowledgements`,
@@ -1673,26 +1703,47 @@ async function recordSpekoAgentReadinessAcknowledgements(agentId, findingKeys, s
       snapshot_fingerprint: snapshotFingerprint,
       ...(Number.isSafeInteger(liveVersion) && liveVersion > 0 ? { live_version: liveVersion } : {}),
     },
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     retry: { retries: 0 },
   });
   return data;
 }
 
-async function recordSpekoAgentLifecycleReconciliation(agentId, payload) {
+async function recordSpekoAgentLifecycleReconciliation(agentId, payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/lifecycle-reconciliation`,
     data: payload,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     retry: { retries: 0 },
   });
   return data;
 }
 
-async function recordSpekoAgentEvaluationReport(agentId, payload) {
+async function recordSpekoAgentEvaluationReport(agentId, payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/evaluation-reports`,
     data: payload,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     retry: { retries: 0 },
   });
   return data.report;
@@ -1720,6 +1771,7 @@ async function updateSpekoAgentDraft(
   payload,
   auditReason = 'manual_draft_edit',
   expectedDraftVersion,
+  telegramUserId,
 ) {
   const data = await scriptsApiRequest({
     method: 'put',
@@ -1731,32 +1783,60 @@ async function updateSpekoAgentDraft(
         ? { expected_draft_version: expectedDraftVersion }
         : {}),
     },
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     retry: { retries: 0 },
   });
   return data.draft;
 }
 
-async function deploySpekoAgentDraft(agentId, payload) {
+async function deploySpekoAgentDraft(agentId, payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/deploy`,
     data: payload,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     includeRequestId: true,
     retry: { retries: 0 },
   });
   return { ...data.deployment, operation_id: data.operation_id || null, request_id: data.request_id };
 }
 
-async function previewSpekoAgentRelease(agentId) {
+async function previewSpekoAgentRelease(agentId, telegramUserId) {
   const data = await scriptsApiRequest({ method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases`, data: {},
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     includeRequestId: true, retry: { retries: 0 } });
   return data;
 }
 
-async function revalidateSpekoAgentRelease(agentId, releaseId) {
+async function revalidateSpekoAgentRelease(agentId, releaseId, telegramUserId) {
   return scriptsApiRequest({ method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/revalidate`,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     data: {}, includeRequestId: true, retry: { retries: 0 } });
 }
 
@@ -1767,28 +1847,49 @@ async function fetchSpekoReleaseOperations(agentId, releaseId) {
   return data.operations;
 }
 
-async function reconcileSpekoReleaseOperation(agentId, releaseId, operationId) {
+async function reconcileSpekoReleaseOperation(agentId, releaseId, operationId, telegramUserId) {
   return scriptsApiRequest({ method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/operations/${encodeURIComponent(operationId)}/reconcile`,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     data: {}, includeRequestId: true, retry: { retries: 0 } });
 }
 
-async function rollbackSpekoAgent(agentId, payload) {
+async function rollbackSpekoAgent(agentId, payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/rollback`,
     data: payload,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     includeRequestId: true,
     retry: { retries: 0 },
   });
   return { ...data.rollback, request_id: data.request_id, operation_id: data.operation_id };
 }
 
-async function createSpekoAgentFromScript(payload) {
+async function createSpekoAgentFromScript(payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: '/admin/speko/agents',
     data: payload,
+    headers: {
+      'x-admin-token': getAdminTokenForTelegramUser(
+        config.admin.namedApiTokensByTelegramUserId,
+        telegramUserId,
+        config.admin.apiToken,
+      ),
+    },
     retry: { retries: 0 },
   });
   return data.agent;
@@ -1804,38 +1905,46 @@ async function updateCallScript(id, payload, requestOptions = {}) {
   return data.script;
 }
 
-async function deleteCallScript(id) {
-  await scriptsApiRequest({ method: 'delete', url: `/api/call-scripts/${id}` });
+async function deleteCallScript(id, telegramUserId) {
+  await scriptsApiRequest({
+    method: 'delete', url: `/api/call-scripts/${id}`,
+    telegramUserId,
+  });
 }
 
-async function cloneCallScript(id, payload) {
-  const data = await scriptsApiRequest({ method: 'post', url: `/api/call-scripts/${id}/clone`, data: payload });
+async function cloneCallScript(id, payload, telegramUserId) {
+  const data = await scriptsApiRequest({
+    method: 'post', url: `/api/call-scripts/${id}/clone`, data: payload, telegramUserId,
+  });
   return data.script;
 }
 
-async function submitCallScriptForReview(id, expectedVersion) {
+async function submitCallScriptForReview(id, expectedVersion, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/submit-review`,
     data: { expected_version: expectedVersion },
+    telegramUserId,
   });
   return data.script;
 }
 
-async function reviewCallScript(id, decision, note = null, expectedVersion) {
+async function reviewCallScript(id, decision, note = null, expectedVersion, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/review`,
     data: { expected_version: expectedVersion, decision, note },
+    telegramUserId,
   });
   return data.script;
 }
 
-async function promoteCallScriptLive(id, expectedVersion) {
+async function promoteCallScriptLive(id, expectedVersion, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/promote-live`,
     data: { expected_version: expectedVersion },
+    telegramUserId,
   });
   return data.script;
 }
@@ -1865,11 +1974,12 @@ async function fetchCallScriptGovernanceEvents(id) {
   return data.events || [];
 }
 
-async function saveCallScriptReleaseEvidence(id, payload) {
+async function saveCallScriptReleaseEvidence(id, payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'put',
     url: `/api/call-scripts/${id}/release-evidence`,
     data: payload,
+    telegramUserId,
     retry: { retries: 0 },
   });
   return data.evidence;
@@ -1912,18 +2022,20 @@ async function diffCallScriptApiVersions(id, fromVersion, toVersion) {
   return data;
 }
 
-async function rollbackCallScriptApiVersion(id, version, expectedVersion) {
+async function rollbackCallScriptApiVersion(id, version, expectedVersion, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/call-scripts/${id}/rollback`,
     data: { version, expected_version: expectedVersion },
+    telegramUserId,
   });
   return data.script;
 }
 
-async function simulateCallScriptApi(id, variables = {}, version = null) {
+async function simulateCallScriptApi(id, variables = {}, version = null, telegramUserId) {
+  const request = buildCallScriptSimulationRequest(id, variables, version);
   const data = await scriptsApiRequest(
-    buildCallScriptSimulationRequest(id, variables, version),
+    { ...request, telegramUserId },
   );
   return data.simulation || {};
 }
@@ -2433,7 +2545,7 @@ async function createCallScriptFlow(conversation, ctx, ensureActive) {
     if (!apiPayload.flow_type) {
       delete apiPayload.flow_type;
     }
-    const script = await createCallScript(apiPayload);
+    const script = await createCallScript(apiPayload, ctx.from?.id);
     const needsCaptureUpdate = scriptPayload.requires_otp
       || scriptPayload.default_profile
       || scriptPayload.expected_length
@@ -2448,7 +2560,7 @@ async function createCallScriptFlow(conversation, ctx, ensureActive) {
           allow_terminator: scriptPayload.allow_terminator,
           terminator_char: scriptPayload.terminator_char,
           expected_version: Number(script.version) || 1,
-        }));
+        }), { telegramUserId: ctx.from?.id });
       } catch (updateError) {
         console.warn('Capture settings update failed:', updateError.message);
       }
@@ -2676,7 +2788,7 @@ async function editCallScriptFlow(conversation, ctx, script, ensureActive) {
     if (!apiUpdates.flow_type) {
       delete apiUpdates.flow_type;
     }
-    const updated = await updateCallScript(script.id, apiUpdates);
+    const updated = await updateCallScript(script.id, apiUpdates, { telegramUserId: ctx.from?.id });
     await ctx.reply(`✅ Script *${escapeMarkdown(updated.name)}* updated.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to update script:', error);
@@ -2728,7 +2840,7 @@ async function cloneCallScriptFlow(conversation, ctx, script, ensureActive) {
     const cloned = await cloneCallScript(script.id, {
       name,
       description: description === undefined ? script.description : (description.length ? description : null)
-    });
+    }, ctx.from?.id);
     await ctx.reply(`✅ Script cloned as *${escapeMarkdown(cloned.name)}*.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to clone script:', error);
@@ -2752,7 +2864,7 @@ async function deleteCallScriptFlow(conversation, ctx, script, ensureActive) {
   }
 
   try {
-    await deleteCallScript(script.id);
+    await deleteCallScript(script.id, ctx.from?.id);
     await ctx.reply(`🗑️ Script *${escapeMarkdown(script.name)}* deleted.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to delete script:', error);
@@ -2870,7 +2982,7 @@ async function collectCallScriptReleaseEvidence(conversation, ctx, script, ensur
     rollback_agent_version: rollbackAgentVersion,
     initial_release_no_rollback: initialRelease,
     checks: Object.fromEntries([...checks, ['rollback_ready', '']].map(([key]) => [key, true])),
-  });
+  }, ctx.from?.id);
   safeEnsureActive();
   await ctx.reply(`✅ Version-bound release evidence saved for script v${version}.`);
   return true;
@@ -3151,6 +3263,7 @@ async function rollbackCallScriptVersionFlow(conversation, ctx, script, ensureAc
       script.id,
       versionNumber,
       Number(script.version) || 1,
+      ctx.from?.id,
     );
     await ctx.reply(
       `✅ Rolled back to v${versionNumber} (${escapeMarkdown(updated.name)}).`,
@@ -3270,7 +3383,7 @@ async function simulateCallScriptFlow(conversation, ctx, script, ensureActive) {
       }
       values = collected;
     }
-    const simulation = await simulateCallScriptApi(script.id, values, simulationVersion);
+    const simulation = await simulateCallScriptApi(script.id, values, simulationVersion, ctx.from?.id);
     const missing = Array.isArray(simulation.missing_variables)
       ? simulation.missing_variables
       : [];
@@ -3396,7 +3509,7 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
               safeEnsureActive,
             );
             if (!evidenceSaved) break;
-            script = await submitCallScriptForReview(script.id, Number(script.version) || 1);
+            script = await submitCallScriptForReview(script.id, Number(script.version) || 1, ctx.from?.id);
             await ctx.reply('✅ Script submitted for review.');
           } catch (error) {
             await ctx.reply(formatScriptsApiError(error, 'Failed to submit review'));
@@ -3419,6 +3532,7 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
               'approve',
               note === undefined ? null : note,
               Number(script.version) || 1,
+              ctx.from?.id,
             );
             await ctx.reply('✅ Script approved.');
           } catch (error) {
@@ -3443,6 +3557,7 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
               'reject',
               note === undefined ? null : note,
               Number(script.version) || 1,
+              ctx.from?.id,
             );
             await ctx.reply('↩️ Script returned to draft.');
           } catch (error) {
@@ -3462,7 +3577,7 @@ async function showCallScriptDetail(conversation, ctx, script, ensureActive) {
             break;
           }
           try {
-            script = await promoteCallScriptLive(script.id, Number(script.version) || 1);
+            script = await promoteCallScriptLive(script.id, Number(script.version) || 1, ctx.from?.id);
             await ctx.reply('🚀 Script promoted to live.');
           } catch (error) {
             await ctx.reply(formatScriptsApiError(error, 'Failed to promote script'));
@@ -3675,7 +3790,7 @@ async function inboundDefaultScriptMenu(conversation, ctx, ensureActive) {
         }
 
         try {
-          const result = await setInboundDefaultScript(scriptId);
+          const result = await setInboundDefaultScript(scriptId, ctx.from?.id);
           safeEnsureActive();
           await ctx.reply(`✅ Inbound default set to ${result?.script?.name || 'selected script'}.`);
         } catch (error) {
@@ -3686,7 +3801,7 @@ async function inboundDefaultScriptMenu(conversation, ctx, ensureActive) {
       }
       case 'clear':
         try {
-          await clearInboundDefaultScript();
+          await clearInboundDefaultScript(ctx.from?.id);
           safeEnsureActive();
           await ctx.reply('✅ Inbound default reverted to built-in settings.');
         } catch (error) {
@@ -3803,52 +3918,56 @@ async function fetchSmsScriptByName(name, { detailed = true } = {}) {
   return script;
 }
 
-async function createSmsScript(payload) {
-  const data = await scriptsApiRequest({ method: 'post', url: '/api/sms/scripts', data: payload });
+async function createSmsScript(payload, telegramUserId) {
+  const data = await scriptsApiRequest({ method: 'post', url: '/api/sms/scripts', data: payload, telegramUserId });
   return data.script;
 }
 
-async function updateSmsScript(name, payload) {
-  const data = await scriptsApiRequest({ method: 'put', url: `/api/sms/scripts/${encodeURIComponent(name)}`, data: payload });
+async function updateSmsScript(name, payload, telegramUserId) {
+  const data = await scriptsApiRequest({ method: 'put', url: `/api/sms/scripts/${encodeURIComponent(name)}`, data: payload, telegramUserId });
   return data.script;
 }
 
-async function deleteSmsScript(name) {
-  await scriptsApiRequest({ method: 'delete', url: `/api/sms/scripts/${encodeURIComponent(name)}` });
+async function deleteSmsScript(name, telegramUserId) {
+  await scriptsApiRequest({ method: 'delete', url: `/api/sms/scripts/${encodeURIComponent(name)}`, telegramUserId });
 }
 
-async function requestSmsScriptPreview(name, payload) {
+async function requestSmsScriptPreview(name, payload, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/sms/scripts/${encodeURIComponent(name)}/preview`,
-    data: payload
+    data: payload,
+    telegramUserId
   });
   return data.preview;
 }
 
-async function submitSmsScriptForReview(name) {
+async function submitSmsScriptForReview(name, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/sms/scripts/${encodeURIComponent(name)}/submit-review`,
     data: {},
+    telegramUserId,
   });
   return data.script;
 }
 
-async function reviewSmsScript(name, decision, note = null) {
+async function reviewSmsScript(name, decision, note = null, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/sms/scripts/${encodeURIComponent(name)}/review`,
     data: { decision, note },
+    telegramUserId,
   });
   return data.script;
 }
 
-async function promoteSmsScriptLive(name) {
+async function promoteSmsScriptLive(name, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/sms/scripts/${encodeURIComponent(name)}/promote-live`,
     data: {},
+    telegramUserId,
   });
   return data.script;
 }
@@ -3873,20 +3992,22 @@ async function diffSmsScriptApiVersions(name, fromVersion, toVersion) {
   return data;
 }
 
-async function rollbackSmsScriptApiVersion(name, version) {
+async function rollbackSmsScriptApiVersion(name, version, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/sms/scripts/${encodeURIComponent(name)}/rollback`,
     data: { version },
+    telegramUserId,
   });
   return data.script;
 }
 
-async function simulateSmsScriptApi(name, variables = {}) {
+async function simulateSmsScriptApi(name, variables = {}, telegramUserId) {
   const data = await scriptsApiRequest({
     method: 'post',
     url: `/api/sms/scripts/${encodeURIComponent(name)}/simulate`,
     data: { variables },
+    telegramUserId,
   });
   return data.simulation || {};
 }
@@ -4016,7 +4137,7 @@ async function createSmsScriptFlow(conversation, ctx) {
   };
 
   try {
-    const script = await createSmsScript(payload);
+    const script = await createSmsScript(payload, ctx.from?.id);
     await ctx.reply(`✅ SMS script *${escapeMarkdown(script.name)}* created.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to create SMS script:', error);
@@ -4092,7 +4213,7 @@ async function editSmsScriptFlow(conversation, ctx, script) {
   }
 
   try {
-    const updated = await updateSmsScript(script.name, stripUndefined(updates));
+    const updated = await updateSmsScript(script.name, stripUndefined(updates), ctx.from?.id);
     await ctx.reply(`✅ SMS script *${escapeMarkdown(updated.name)}* updated.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to update SMS script:', error);
@@ -4141,7 +4262,7 @@ async function cloneSmsScriptFlow(conversation, ctx, script) {
   };
 
   try {
-    const cloned = await createSmsScript(payload);
+    const cloned = await createSmsScript(payload, ctx.from?.id);
     await ctx.reply(`✅ Script cloned as *${escapeMarkdown(cloned.name)}*.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to clone SMS script:', error);
@@ -4162,7 +4283,7 @@ async function deleteSmsScriptFlow(conversation, ctx, script) {
   }
 
   try {
-    await deleteSmsScript(script.name);
+    await deleteSmsScript(script.name, ctx.from?.id);
     await ctx.reply(`🗑️ Script *${escapeMarkdown(script.name)}* deleted.`, { parse_mode: 'Markdown' });
   } catch (error) {
     console.error('Failed to delete SMS script:', error);
@@ -4222,7 +4343,7 @@ async function rollbackSmsScriptVersionFlow(conversation, ctx, script) {
       await ctx.reply('Rollback cancelled.');
       return script;
     }
-    const updated = await rollbackSmsScriptApiVersion(script.name, versionNumber);
+    const updated = await rollbackSmsScriptApiVersion(script.name, versionNumber, ctx.from?.id);
     await ctx.reply(
       `✅ Rolled back to v${versionNumber} (${escapeMarkdown(updated.name)}).`,
       { parse_mode: 'Markdown' }
@@ -4300,7 +4421,7 @@ async function simulateSmsScriptFlow(conversation, ctx, script) {
       }
       values = collected;
     }
-    const simulation = await simulateSmsScriptApi(script.name, values);
+    const simulation = await simulateSmsScriptApi(script.name, values, ctx.from?.id);
     const missing = Array.isArray(simulation.missing_variables)
       ? simulation.missing_variables
       : [];
@@ -4362,7 +4483,7 @@ async function previewSmsScript(conversation, ctx, script) {
   }
 
   try {
-    const preview = await requestSmsScriptPreview(script.name, payload);
+    const preview = await requestSmsScriptPreview(script.name, payload, ctx.from?.id);
     const snippet = preview.content.substring(0, 200);
     await ctx.reply(
       `✅ Preview SMS sent!\n\n📱 To: ${preview.to}\n🆔 Message SID: \`${preview.message_sid}\`\n💬 Content: ${escapeMarkdown(snippet)}${preview.content.length > 200 ? '…' : ''}`,
@@ -4455,7 +4576,7 @@ async function showSmsScriptDetail(conversation, ctx, script) {
           break;
         case 'submit_review':
           try {
-            script = await submitSmsScriptForReview(script.name);
+            script = await submitSmsScriptForReview(script.name, ctx.from?.id);
             await ctx.reply('✅ SMS script submitted for review.');
           } catch (error) {
             await ctx.reply(formatScriptsApiError(error, 'Failed to submit review'));
@@ -4476,7 +4597,8 @@ async function showSmsScriptDetail(conversation, ctx, script) {
             script = await reviewSmsScript(
               script.name,
               'approve',
-              note === undefined ? null : note
+              note === undefined ? null : note,
+              ctx.from?.id
             );
             await ctx.reply('✅ SMS script approved.');
           } catch (error) {
@@ -4499,7 +4621,8 @@ async function showSmsScriptDetail(conversation, ctx, script) {
             script = await reviewSmsScript(
               script.name,
               'reject',
-              note === undefined ? null : note
+              note === undefined ? null : note,
+              ctx.from?.id
             );
             await ctx.reply('↩️ SMS script returned to draft.');
           } catch (error) {
@@ -4518,7 +4641,7 @@ async function showSmsScriptDetail(conversation, ctx, script) {
             break;
           }
           try {
-            script = await promoteSmsScriptLive(script.name);
+            script = await promoteSmsScriptLive(script.name, ctx.from?.id);
             await ctx.reply('🚀 SMS script promoted to live.');
           } catch (error) {
             await ctx.reply(formatScriptsApiError(error, 'Failed to promote script'));

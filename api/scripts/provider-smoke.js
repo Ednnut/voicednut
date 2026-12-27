@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
-const twilio = require("twilio");
 const { Vonage } = require("@vonage/server-sdk");
 const config = require("../config");
 const { __testables: smsTestables } = require("../integrations/sms/EnhancedSmsService");
 const PlivoVoiceAdapter = require("../providers/telephony/PlivoVoiceAdapter");
 const VonageVoiceAdapter = require("../providers/telephony/VonageVoiceAdapter");
+const { TwilioVoiceAdapter } = require("../providers/telephony/TwilioVoiceAdapter");
 const {
   resolvePaymentExecutionMode,
   buildCanonicalCallStatusEvent,
@@ -523,12 +523,12 @@ async function runLiveChecks(runner) {
     await runner.runCheck(
       "live.twilio.auth",
       async () => {
-        const client = twilio(config.twilio.accountSid, config.twilio.authToken);
-        const account = await withTimeout(
-          client.api.v2010.accounts(config.twilio.accountSid).fetch(),
-          timeoutMs,
-          "live_twilio_auth_timeout",
-        );
+        const adapter = new TwilioVoiceAdapter({
+          accountSid: config.twilio.accountSid,
+          authToken: config.twilio.authToken,
+          requestTimeoutMs: timeoutMs,
+        });
+        const account = await adapter.fetchAccount(timeoutMs);
         assert(account?.sid, "Twilio account fetch did not return SID");
         return {
           account_sid: account.sid,

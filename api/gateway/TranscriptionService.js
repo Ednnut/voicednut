@@ -4,15 +4,19 @@ const { Buffer } = require('node:buffer');
 const EventEmitter = require('events');
 const config = require('../config');
 
+function safeProviderEventCode(event) {
+  const code = typeof event?.code === 'string' ? event.code.trim() : '';
+  return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(code) ? code : 'provider_event';
+}
 
 class TranscriptionService extends EventEmitter {
   constructor(options = {}) {
     super();
     const apiKey = String(config.deepgram?.apiKey || '').trim();
-    if (!apiKey) {
+    if (!apiKey && !options.deepgramClient) {
       throw new Error('DEEPGRAM_API_KEY is not configured');
     }
-    const deepgram = createClient(apiKey);
+    const deepgram = options.deepgramClient || createClient(apiKey);
     const encoding = options.encoding || 'mulaw';
     const sampleRate = options.sampleRate || 8000;
     const model = options.model || config.deepgram.model;
@@ -28,6 +32,8 @@ class TranscriptionService extends EventEmitter {
     });
 
     this.finalResult = '';
+    this.finalConfidenceTotal = 0;
+    this.finalConfidenceSamples = 0;
     this.speechFinal = false; // used to determine if we have seen speech_final=true indicating that deepgram detected a natural pause in the speakers speech. 
 
     this.dgConnection.on(LiveTranscriptionEvents.Open, () => {
@@ -44,8 +50,10 @@ class TranscriptionService extends EventEmitter {
       // if we receive an UtteranceEnd and speech_final has not already happened then we should consider this the end of of the human speech and emit the transcription
       if (transcriptionEvent.type === 'UtteranceEnd') {
         if (!this.speechFinal) {
-          console.log(`UtteranceEnd received before speechFinal, emit the text collected so far: ${this.finalResult}`.yellow);
+          console.log('STT utterance end received before final speech result');
+          this.emitFinalConfidence();
           this.emit('transcription', this.finalResult);
+          this.finalResult = '';
           return;
         } else {
           console.log('STT -> Speech was already final when UtteranceEnd recevied'.yellow);
@@ -57,9 +65,15 @@ class TranscriptionService extends EventEmitter {
       // if is_final that means that this chunk of the transcription is accurate and we need to add it to the finalResult
       if (transcriptionEvent.is_final === true && text.trim().length > 0) {
         this.finalResult += ` ${text}`;
+        const confidence = Number(alternatives?.[0]?.confidence);
+        if (Number.isFinite(confidence) && confidence >= 0 && confidence <= 1) {
+          this.finalConfidenceTotal += confidence;
+          this.finalConfidenceSamples += 1;
+        }
         // if speech_final and is_final that means this text is accurate and it's a natural pause in the speakers speech. We need to send this to the assistant for processing
         if (transcriptionEvent.speech_final === true) {
           this.speechFinal = true; // this will prevent a utterance end which shows up after speechFinal from sending another response
+          this.emitFinalConfidence();
           this.emit('transcription', this.finalResult);
           this.finalResult = '';
         } else {
@@ -72,20 +86,17 @@ class TranscriptionService extends EventEmitter {
     });
 
     this.dgConnection.on(LiveTranscriptionEvents.Error, (error) => {
-      console.error('STT -> deepgram error');
-      console.error(error);
+      console.error('deepgram_transcription_error', { code: safeProviderEventCode(error) });
       this.emit('error', error);
     });
 
     this.dgConnection.on(LiveTranscriptionEvents.Warning, (warning) => {
-      console.error('STT -> deepgram warning');
-      console.error(warning);
+      console.warn('deepgram_transcription_warning', { code: safeProviderEventCode(warning) });
       this.emit('warning', warning);
     });
 
-    this.dgConnection.on(LiveTranscriptionEvents.Metadata, (metadata) => {
-      console.log('STT -> deepgram metadata');
-      console.log(metadata);
+    this.dgConnection.on(LiveTranscriptionEvents.Metadata, () => {
+      console.log('deepgram_transcription_metadata_received');
     });
 
     this.dgConnection.on(LiveTranscriptionEvents.Close, (event) => {
@@ -97,6 +108,19 @@ class TranscriptionService extends EventEmitter {
       }
       this.emit('close', event);
     });
+  }
+
+  emitFinalConfidence() {
+    if (this.finalResult.trim()) {
+      this.emit('confidence', {
+        value: this.finalConfidenceSamples > 0
+          ? this.finalConfidenceTotal / this.finalConfidenceSamples
+          : null,
+        segments: this.finalConfidenceSamples,
+      });
+    }
+    this.finalConfidenceTotal = 0;
+    this.finalConfidenceSamples = 0;
   }
 
   /**

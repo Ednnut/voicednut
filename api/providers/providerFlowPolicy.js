@@ -524,7 +524,8 @@ function toCanonicalCallStatus(provider, status) {
   const normalizedProvider = normalizeProviderName(provider);
   const normalizedStatus = normalizeCallStatusValue(status);
   const providerMap = CALL_STATUS_MAP[normalizedProvider] || {};
-  return providerMap[normalizedStatus] || normalizedStatus || null;
+  const underscoredStatus = normalizedStatus.replace(/-/g, "_");
+  return providerMap[normalizedStatus] || providerMap[underscoredStatus] || normalizedStatus || null;
 }
 
 function notificationTypeForCallStatus(status) {

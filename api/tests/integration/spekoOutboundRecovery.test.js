@@ -4,6 +4,8 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const Database = require("../../db/db");
+const sqlite3 = require("sqlite3").verbose();
+const { buildCustomerAgentConfiguration, digestAgentConfiguration } = require("../../agents/agentConfiguration");
 
 const config = require("../../config");
 const providerState = require("../../providers/providerState");
@@ -125,6 +127,7 @@ describe("Speko outbound call recovery", () => {
 
     assert.equal(Number(state.script_id), templateId);
     assert.equal(state.script_version, 1);
+    assert.equal(state.speko_agent_id, "agent_test");
     assert.equal(
       state.agent_configuration_snapshot.instructions.system_prompt,
       "Use the saved operator instructions.",
@@ -175,6 +178,7 @@ describe("Speko outbound call recovery", () => {
     assert.equal(adapter.state.callOptions.firstMessage, "Saved v1 greeting.");
     assert.equal(adapter.state.spekoOptions.agentId, "agent_v1");
     assert.equal(createdState.script_version, 1);
+    assert.equal(createdState.speko_agent_id, "agent_v1");
     assert.equal(
       createdState.agent_configuration_snapshot.instructions.system_prompt,
       "Saved v1 instructions.",
@@ -266,9 +270,14 @@ describe("Speko outbound call recovery", () => {
     const claim = await db.claimSpekoWebhookInboxEvent("evt_inbox_replay", 30);
     assert.equal(claim.status, "processing");
     assert.deepEqual(claim.payload, payload);
-    assert.deepEqual(await db.retrySpekoWebhookInboxEvent("evt_inbox_replay", "safe_error", 1), {
+    assert.deepEqual(await db.retrySpekoWebhookInboxEvent("evt_inbox_replay", "safe_error", 1, {
+      leaseToken: claim.lease_token,
+    }), {
       status: "dead_letter", attempts: 1, next_attempt_seconds: null,
     });
+    assert.equal(await db.retrySpekoWebhookInboxEvent("evt_inbox_replay", "worker_generic_error", 8, {
+      leaseToken: claim.lease_token,
+    }), null);
     const deadLetter = await db.listSpekoWebhookInbox({ status: "dead_letter" });
     assert.equal(deadLetter.length, 1);
     assert.equal(deadLetter[0].last_error_code, "safe_error");
@@ -276,8 +285,111 @@ describe("Speko outbound call recovery", () => {
     assert.equal(await db.replaySpekoWebhookInboxEvent("evt_inbox_replay"), 1);
     const replayClaim = await db.claimSpekoWebhookInboxEvent("evt_inbox_replay", 30);
     assert.equal(replayClaim.status, "processing");
-    assert.equal(await db.completeSpekoWebhookInboxEvent("evt_inbox_replay"), 1);
+    assert.equal(await db.completeSpekoWebhookInboxEvent("evt_inbox_replay", replayClaim.lease_token), 1);
     assert.equal((await db.listSpekoWebhookInbox({ status: "processed" })).length, 1);
+  });
+
+  it("fences stale webhook inbox workers after an expired lease is reclaimed", async () => {
+    await db.enqueueSpekoWebhookInbox({
+      event_id: "evt_inbox_lease_fence",
+      event_type: "call.status",
+      payload_json: "{}",
+    });
+    const staleClaim = await db.claimSpekoWebhookInboxEvent("evt_inbox_lease_fence", 30);
+    assert.ok(staleClaim?.lease_token);
+    await new Promise((resolve, reject) => db.db.run(
+      "UPDATE speko_webhook_inbox SET lease_until=datetime('now','-1 second') WHERE event_id=?",
+      ["evt_inbox_lease_fence"],
+      (error) => error ? reject(error) : resolve(),
+    ));
+
+    const currentClaim = await db.claimSpekoWebhookInboxEvent("evt_inbox_lease_fence", 30);
+    assert.ok(currentClaim?.lease_token);
+    assert.notEqual(currentClaim.lease_token, staleClaim.lease_token);
+    assert.equal(await db.completeSpekoWebhookInboxEvent("evt_inbox_lease_fence", staleClaim.lease_token), 0);
+    assert.equal(await db.retrySpekoWebhookInboxEvent("evt_inbox_lease_fence", "stale_worker", 8, {
+      leaseToken: staleClaim.lease_token,
+    }), null);
+    assert.equal(await db.renewSpekoWebhookInboxEventLease(
+      "evt_inbox_lease_fence", staleClaim.lease_token, 30,
+    ), 0);
+
+    const currentRow = await db.getSpekoWebhookInboxEvent("evt_inbox_lease_fence");
+    assert.equal(currentRow.status, "processing");
+    assert.equal(currentRow.attempts, 2);
+    assert.equal(await db.renewSpekoWebhookInboxEventLease(
+      "evt_inbox_lease_fence", currentClaim.lease_token, 30,
+    ), 1);
+    assert.equal(await db.completeSpekoWebhookInboxEvent(
+      "evt_inbox_lease_fence", currentClaim.lease_token,
+    ), 1);
+  });
+
+  it("adds the webhook inbox lease token to an existing database", async () => {
+    const legacyPath = path.join(
+      os.tmpdir(),
+      `voicednut-speko-legacy-inbox-${Date.now()}-${Math.random()}.sqlite`,
+    );
+    const legacyConnection = new sqlite3.Database(legacyPath);
+    await new Promise((resolve, reject) => legacyConnection.run(`
+      CREATE TABLE speko_webhook_inbox (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        session_id TEXT,
+        request_id TEXT,
+        sequence_number INTEGER,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        lease_until DATETIME,
+        last_error_code TEXT,
+        received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        processed_at DATETIME,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `, (error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => legacyConnection.close(
+      (error) => error ? reject(error) : resolve(),
+    ));
+
+    const migrated = new Database();
+    migrated.dbPath = legacyPath;
+    try {
+      await migrated.initialize();
+      const columns = await new Promise((resolve, reject) => migrated.db.all(
+        "PRAGMA table_info(speko_webhook_inbox)",
+        (error, rows) => error ? reject(error) : resolve(rows || []),
+      ));
+      assert.ok(columns.some((column) => column.name === "lease_token"));
+    } finally {
+      if (migrated.db) await new Promise((resolve) => migrated.db.close(() => resolve()));
+      [legacyPath, `${legacyPath}-wal`, `${legacyPath}-shm`].forEach((file) => {
+        try { fs.unlinkSync(file); } catch (_) {}
+      });
+    }
+  });
+
+  it("jitters webhook inbox backoff within bounds and caps the maximum delay", async () => {
+    async function retryAtAttempt(eventId, attempt, random) {
+      await db.enqueueSpekoWebhookInbox({ event_id: eventId, event_type: "call.status", payload_json: "{}" });
+      const claim = await db.claimSpekoWebhookInboxEvent(eventId, 30);
+      await new Promise((resolve, reject) => db.db.run(
+        "UPDATE speko_webhook_inbox SET attempts=? WHERE event_id=?", [attempt, eventId],
+        (error) => error ? reject(error) : resolve(),
+      ));
+      return db.retrySpekoWebhookInboxEvent(eventId, "bounded_error", 12, {
+        random,
+        leaseToken: claim.lease_token,
+      });
+    }
+    const low = await retryAtAttempt("evt_inbox_jitter_low", 4, () => 0);
+    const high = await retryAtAttempt("evt_inbox_jitter_high", 4, () => 1);
+    const capped = await retryAtAttempt("evt_inbox_jitter_cap", 8, () => 1);
+    assert.equal(low.next_attempt_seconds, 13);
+    assert.equal(high.next_attempt_seconds, 19);
+    assert.ok(low.next_attempt_seconds < high.next_attempt_seconds);
+    assert.equal(capped.next_attempt_seconds, 300);
   });
 
   it("looks up a bounded internal support timeline without returning call secrets", async () => {
@@ -662,6 +774,76 @@ describe("Speko outbound call recovery", () => {
     assert.equal(adapter.state.dialCount, 1);
   });
 
+  it("marks a missing customer provider record uncertain without submitting a fresh Speko attempt", async () => {
+    const adapter = fakeAdapter();
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const payload = outboundPayload(`customer_${crypto.createHash("sha256")
+      .update(`${"org_recovery_record_missing"}:customer-recovery-record-missing`).digest("hex")}`);
+    const configuration = buildCustomerAgentConfiguration({
+      name: "Customer recovery test",
+      system_prompt: payload.prompt,
+      first_message: payload.first_message,
+    });
+    const ownership = {
+      organization_id: "org_recovery_record_missing",
+      customer_agent_id: "agent_recovery_record_missing",
+      customer_agent_version_id: "version-1",
+      agent_configuration_snapshot: configuration,
+      agent_configuration_digest: digestAgentConfiguration(configuration),
+      customer_user_id: "user_recovery_record_missing",
+      customer_retry_requires_existing_idempotency: true,
+    };
+
+    await assert.rejects(
+      __testables.placeOutboundCall(payload, "api.example.test", null, ownership),
+      { code: "customer_call_recovery_record_missing", status: 503, uncertain: true },
+    );
+
+    assert.equal(adapter.state.dialCount, 0);
+    const idempotency = await db.getOutboundCallIdempotency(payload.idempotency_key);
+    assert.equal(idempotency.status, "pending");
+    assert.equal(idempotency.outcome_uncertain, 1);
+    assert.equal(idempotency.uncertainty_code, "customer_call_recovery_record_missing");
+  });
+
+  it("recovers an existing uncertain customer attempt through the SPEKO provider idempotency record", async () => {
+    const adapter = fakeAdapter({ uncertainFirst: true });
+    __testables.setSpekoVoiceAdapterForTests(adapter);
+    const organizationId = "org_customer_retry_recovery";
+    const rawKey = "customer-retry-recovery-test";
+    const customerProviderKey = `customer_${crypto.createHash("sha256")
+      .update(`${organizationId}:${rawKey}`).digest("hex")}`;
+    const payload = outboundPayload(customerProviderKey);
+    const configuration = buildCustomerAgentConfiguration({
+      name: "Customer recovery test",
+      system_prompt: payload.prompt,
+      first_message: payload.first_message,
+    });
+    const ownership = {
+      organization_id: organizationId,
+      customer_agent_id: "agent_customer_retry_recovery",
+      customer_agent_version_id: "version-1",
+      agent_configuration_snapshot: configuration,
+      agent_configuration_digest: digestAgentConfiguration(configuration),
+      customer_user_id: "user_customer_retry_recovery",
+    };
+
+    await assert.rejects(
+      __testables.placeOutboundCall(payload, "api.example.test", null, ownership),
+      { code: "speko_dial_timeout", uncertain: true },
+    );
+    const recovered = await __testables.placeOutboundCall(
+      payload,
+      "api.example.test",
+      null,
+      { ...ownership, customer_retry_requires_existing_idempotency: true },
+    );
+
+    assert.equal(recovered.provider, "speko");
+    assert.equal(adapter.state.dialCount, 1);
+    assert.equal(adapter.state.recoveryCount, 1);
+  });
+
   it("scopes an outbound idempotency key to each Telegram operator", async () => {
     const adapter = fakeAdapter();
     __testables.setSpekoVoiceAdapterForTests(adapter);
@@ -760,6 +942,22 @@ describe("Speko outbound call recovery", () => {
         "twilio",
       ),
       { code: "idempotency_conflict", status: 409 },
+    );
+  });
+
+  it("blocks a same-key retry after a non-Speko provider outcome is marked uncertain", async () => {
+    const payload = outboundPayload("uncertain-twilio-attempt");
+    const reservation = await __testables.reserveOutboundCallIdempotency(payload, "twilio");
+    assert.equal(reservation.reserved, true);
+    assert.equal(await db.markOutboundCallIdempotencyUncertain({
+      idempotency_key: reservation.idempotencyKey,
+      provider: "twilio",
+      uncertainty_code: "twilio_provider_timeout",
+    }), 1);
+
+    await assert.rejects(
+      __testables.reserveOutboundCallIdempotency(payload, "twilio"),
+      { code: "outbound_call_outcome_unknown", status: 503, uncertain: true },
     );
   });
 
@@ -1003,6 +1201,10 @@ describe("Speko outbound call recovery", () => {
     assert.deepEqual(
       createdState.agent_configuration_snapshot,
       ownership.agent_configuration_snapshot,
+    );
+    assert.equal(
+      createdState.agent_configuration_digest,
+      digestAgentConfiguration(ownership.agent_configuration_snapshot),
     );
   });
 });

@@ -464,6 +464,37 @@ function resolveDashboardFixtureActionData(
           updated_at: nowIso,
         },
       };
+    case DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE:
+      return {
+        success: true,
+        call_id: requestedCallSid,
+        events: [
+          {
+            event_id: 'fixture-state-2',
+            sequence_number: 2,
+            event_type: 'call.answered',
+            status: 'in-progress',
+            timestamp: nowIso,
+            provider: 'twilio',
+          },
+          {
+            event_id: 'fixture-state-1',
+            sequence_number: 1,
+            event_type: 'call.initiated',
+            status: 'initiated',
+            timestamp: nowIso,
+            provider: 'twilio',
+          },
+        ],
+        pagination: {
+          limit: 25,
+          offset: Number(payload.offset) || 0,
+          has_more: false,
+          next_offset: null,
+          truncated: false,
+          order: 'sequence_desc',
+        },
+      };
     case DASHBOARD_ACTION_CONTRACTS.USERS_LIST:
       return {
         rows: [

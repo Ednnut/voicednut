@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "allowImportingTsExtensions": false,
+    "baseUrl": ".",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "noEmit": false,
@@ -9,11 +10,13 @@
     "rootDir": ".",
     "tsBuildInfoFile": "./.tmp-contract-check/tsconfig.contracts.tsbuildinfo",
     "types": [
-      "node"
+      "node",
+      "vite/client"
     ]
   },
   "include": [
     "scripts/validate-miniapp-contracts.ts",
+    "src/contracts/customerUsageContractFixture.ts",
     "src/contracts/commandPageCatalog.ts",
     "src/contracts/miniappParityContracts.ts"
   ]

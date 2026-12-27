@@ -16,6 +16,8 @@ const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
 const { formatCallQaLines } = require('../utils/callQa');
 const { formatSpekoFeatureLines } = require('../utils/callFeatureStatus');
+const { getCallTimeline } = require('../utils/callTimelineApi');
+const { getCallLogDetails, listCallLogCalls, searchCallLog } = require('../utils/callLogApi');
 
 const CANCEL_KEYWORDS = new Set(['cancel', 'exit', 'quit']);
 
@@ -35,48 +37,42 @@ function parseRecentFilter(input = '') {
 
 async function fetchRecentCalls(ctx, ensureActive, { limit = 10, filter } = {}) {
     const filterParams = parseRecentFilter(filter);
-    const candidates = [
-        {
-            url: `${config.apiUrl}/api/calls/list`,
-            params: { limit, ...(filterParams || {}) },
-            filtered: Boolean(filterParams)
-        },
-        {
-            url: `${config.apiUrl}/api/calls`,
-            params: { limit },
-            filtered: false
-        }
-    ];
-
-    let lastError;
-    for (const candidate of candidates) {
-        try {
-            const res = await guardedGet(ctx, ensureActive, candidate.url, {
-                params: candidate.params
-            });
-            return {
-                calls: res.data?.calls || res.data || [],
-                filtered: candidate.filtered
-            };
-        } catch (error) {
-            lastError = error;
-            if (error.response?.status === 404) {
-                continue;
-            }
-            throw error;
-        }
-    }
-    throw lastError || new Error('Failed to fetch calls');
+    return guardedRequest(ctx, ensureActive, (signal) => listCallLogCalls(
+        httpClient,
+        config.apiUrl,
+        { limit, params: { limit, ...(filterParams || {}) }, signal },
+    ));
 }
 
-async function guardedGet(ctx, ensureActive, url, options = {}) {
+async function guardedRequest(ctx, ensureActive, request) {
     const controller = new AbortController();
     const release = registerAbortController(ctx, controller);
     try {
-        const response = await httpClient.get(null, url, {
-            timeout: 12000,
-            signal: controller.signal,
-            ...options
+        const response = await request(controller.signal);
+        if (typeof ensureActive === 'function') {
+            ensureActive();
+        }
+        return response;
+    } finally {
+        release();
+    }
+}
+
+function guardedGet(ctx, ensureActive, url, options = {}) {
+    return guardedRequest(ctx, ensureActive, (signal) => httpClient.get(null, url, {
+        timeout: 12000,
+        signal,
+        ...options
+    }));
+}
+
+async function guardedCallTimelineGet(ctx, ensureActive, callSid, options) {
+    const controller = new AbortController();
+    const release = registerAbortController(ctx, controller);
+    try {
+        const response = await getCallTimeline(httpClient, config.apiUrl, callSid, {
+            ...options,
+            signal: controller.signal
         });
         if (typeof ensureActive === 'function') {
             ensureActive();
@@ -240,10 +236,13 @@ async function calllogSearchFlow(conversation, ctx) {
         }
 
         await sendEphemeral(ctx, '🔍 Searching call log…');
-        const res = await guardedGet(ctx, ensureActive, `${config.apiUrl}/api/calls/search`, {
-            params: { q: query, limit: 10 },
-        });
-        const results = res.data?.results || [];
+        const res = await guardedRequest(ctx, ensureActive, (signal) => searchCallLog(
+            httpClient,
+            config.apiUrl,
+            query,
+            { limit: 10, signal },
+        ));
+        const results = res.results;
         if (!results.length) {
             await ctx.reply('ℹ️ No matches found.', {
                 reply_markup: buildCalllogResultKeyboard(ctx)
@@ -302,8 +301,13 @@ async function calllogDetailsFlow(conversation, ctx) {
             return;
         }
 
-        const res = await guardedGet(ctx, ensureActive, `${config.apiUrl}/api/calls/${encodeURIComponent(callSid)}`);
-        const call = res.data?.call || res.data;
+        const res = await guardedRequest(ctx, ensureActive, (signal) => getCallLogDetails(
+            httpClient,
+            config.apiUrl,
+            callSid,
+            { signal },
+        ));
+        const call = res.call || res;
         if (!call) {
             await ctx.reply('❌ Call not found.', {
                 reply_markup: buildCalllogResultKeyboard(ctx)
@@ -322,8 +326,8 @@ async function calllogDetailsFlow(conversation, ctx) {
         if (call.call_summary) {
             lines.push(`📝 ${escapeMarkdown(call.call_summary.slice(0, 300))}${call.call_summary.length > 300 ? '…' : ''}`);
         }
-        const report = res.data?.speko_report;
-        const featureLines = formatSpekoFeatureLines(res.data?.speko_features);
+        const report = res.speko_report;
+        const featureLines = formatSpekoFeatureLines(res.speko_features);
         if (report) {
             if (report.summary && report.summary !== call.call_summary) {
                 lines.push(`🧾 ${escapeMarkdown(report.summary.slice(0, 300))}${report.summary.length > 300 ? '…' : ''}`);
@@ -331,7 +335,7 @@ async function calllogDetailsFlow(conversation, ctx) {
             if (report.outcome || report.contact) {
                 lines.push(buildLine('📋', 'Outcome', escapeMarkdown([report.outcome, report.contact].filter(Boolean).join(' · '))));
             }
-            if (!res.data?.speko_features?.recording && (report.recording_available || report.recording_status)) {
+            if (!res.speko_features?.recording && (report.recording_available || report.recording_status)) {
                 const recording = report.recording_available
                     ? `Available${report.recording_status ? ` (${report.recording_status})` : ''}`
                     : (report.recording_status || 'Not available');
@@ -339,8 +343,8 @@ async function calllogDetailsFlow(conversation, ctx) {
             }
         }
         lines.push(...featureLines);
-        lines.push(...formatCallQaLines(res.data?.qa));
-        const timeline = Array.isArray(res.data?.status_timeline) ? res.data.status_timeline : [];
+        lines.push(...formatCallQaLines(res.qa));
+        const timeline = Array.isArray(res.status_timeline) ? res.status_timeline : [];
         if (timeline.length) {
             const timelineLines = timeline.slice(0, 5).map((entry) => {
                 const state = String(entry?.state || '').replace(/[\r\n]/g, ' ').slice(0, 60);
@@ -350,7 +354,7 @@ async function calllogDetailsFlow(conversation, ctx) {
             }).filter(Boolean);
             if (timelineLines.length) lines.push(`🧭 *Recent status events*\n${timelineLines.join('\n')}`);
         }
-        const transcripts = Array.isArray(res.data?.transcripts) ? res.data.transcripts : [];
+        const transcripts = Array.isArray(res.transcripts) ? res.transcripts : [];
         if (transcripts.length) {
             const preview = transcripts.slice(0, 4).map((entry) => {
                 const speaker = String(entry.speaker || '').toLowerCase() === 'ai' ? 'Agent' : 'Customer';
@@ -358,8 +362,8 @@ async function calllogDetailsFlow(conversation, ctx) {
                 return message ? `• ${speaker}: ${escapeMarkdown(message.slice(0, 180))}${message.length > 180 ? '…' : ''}` : null;
             }).filter(Boolean);
             if (preview.length) lines.push(`🗣️ *Transcript*\n${preview.join('\n')}`);
-            if (res.data?.transcript_pagination?.has_more) {
-                const total = Number(res.data?.transcript_count);
+            if (res.transcript_pagination?.has_more) {
+                const total = Number(res.transcript_count);
                 const totalLabel = Number.isSafeInteger(total) ? total : `${transcripts.length}+`;
                 lines.push(`Showing ${preview.length} of ${totalLabel} transcript entries in this bounded page.`);
             } else if (transcripts.length > preview.length) {
@@ -408,23 +412,74 @@ async function calllogEventsFlow(conversation, ctx) {
             return;
         }
 
-        const res = await guardedGet(ctx, ensureActive, `${config.apiUrl}/api/calls/${encodeURIComponent(callSid)}/status`);
-        const states = res.data?.recent_states || [];
-        if (!states.length) {
-            await ctx.reply('ℹ️ No recent events found.', {
-                reply_markup: buildCalllogResultKeyboard(ctx)
+        let offset = 0;
+        let pageNumber = 0;
+        while (true) {
+            ensureActive();
+            const res = await guardedCallTimelineGet(ctx, ensureActive, callSid, {
+                limit: 8,
+                offset,
+                telegramChatId: String(ctx.from?.id || '')
             });
-            return;
-        }
+            const events = res.events;
+            if (!events.length) {
+                await ctx.reply(pageNumber === 0 ? 'ℹ️ No recent events found.' : 'ℹ️ No older events found.', {
+                    reply_markup: buildCalllogResultKeyboard(ctx)
+                });
+                return;
+            }
 
-        const lines = states.slice(0, 8).map((state) => {
-            const when = state.timestamp ? new Date(state.timestamp).toLocaleString() : 'unknown time';
-            return `• ${escapeMarkdown(state.state || 'event')} — ${escapeMarkdown(when)}`;
-        });
-        await ctx.reply(section('🧾 Recent Events', lines), {
-            parse_mode: 'Markdown',
-            reply_markup: buildCalllogResultKeyboard(ctx)
-        });
+            const lines = events.slice(0, 8).map((event) => {
+                const when = event.timestamp ? new Date(event.timestamp).toLocaleString() : 'unknown time';
+                const type = String(event.event_type || 'event').replace(/[\r\n]/g, ' ').slice(0, 60);
+                const speaker = event.event_type === 'transcript'
+                    ? (event.speaker === 'ai' ? 'Agent' : event.speaker === 'user' ? 'Customer' : '')
+                    : '';
+                const status = String(event.status || '').replace(/[\r\n]/g, ' ').slice(0, 32);
+                const provider = String(event.provider || '').replace(/[\r\n]/g, ' ').slice(0, 32);
+                const duration = event.event_type === 'usage_updated' && Number.isSafeInteger(event.duration_seconds)
+                    ? `${event.duration_seconds}s`
+                    : '';
+                const digitCount = event.event_type === 'dtmf_received' && Number.isSafeInteger(event.digit_count)
+                    ? `${event.digit_count} digits`
+                    : '';
+                return `• ${escapeMarkdown(type)}${speaker ? ` (${escapeMarkdown(speaker)})` : ''}${status ? ` — ${escapeMarkdown(status)}` : ''}${duration ? ` · ${escapeMarkdown(duration)}` : ''}${digitCount ? ` · ${escapeMarkdown(digitCount)}` : ''}${provider ? ` · ${escapeMarkdown(provider)}` : ''} · ${escapeMarkdown(when)}`;
+            });
+            const pagination = res.pagination;
+            const nextOffset = Number(pagination?.next_offset);
+            const hasMore = pagination?.has_more === true && Number.isSafeInteger(nextOffset) && nextOffset > offset;
+            if (!hasMore) {
+                if (pagination?.truncated === true) {
+                    lines.push('Timeline reached the maximum supported history window.');
+                }
+                await ctx.reply(section(pageNumber === 0 ? '🧾 Recent Events' : '🧾 Older Events', lines), {
+                    parse_mode: 'Markdown',
+                    reply_markup: buildCalllogResultKeyboard(ctx)
+                });
+                return;
+            }
+
+            lines.push('Reply `more` to load older events, or `done` to finish.');
+            await ctx.reply(section(pageNumber === 0 ? '🧾 Recent Events' : '🧾 Older Events', lines), {
+                parse_mode: 'Markdown'
+            });
+            while (true) {
+                const navigation = String((await conversation.wait())?.message?.text || '').trim().toLowerCase();
+                ensureActive();
+                if (navigation === 'more') break;
+                if (navigation === 'done' || isCancelInput(navigation)) {
+                    await ctx.reply('✅ Timeline review finished.', {
+                        reply_markup: buildCalllogResultKeyboard(ctx)
+                    });
+                    return;
+                }
+                await ctx.reply('Reply `more` to load older events, or `done` to finish.', {
+                    parse_mode: 'Markdown'
+                });
+            }
+            offset = nextOffset;
+            pageNumber += 1;
+        }
     } catch (error) {
         await ctx.reply(httpClient.getUserMessage(error, 'Failed to fetch recent events.'), {
             reply_markup: buildCalllogResultKeyboard(ctx)
@@ -448,5 +503,6 @@ module.exports = {
     calllogSearchFlow,
     calllogDetailsFlow,
     calllogEventsFlow,
-    registerCalllogCommand
+    registerCalllogCommand,
+    guardedCallTimelineGet
 };

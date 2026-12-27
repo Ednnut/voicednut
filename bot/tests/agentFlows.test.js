@@ -2,7 +2,11 @@
 
 const assert = require('node:assert/strict');
 const { createAgentFlowsMenu } = require('../commands/agentFlows');
-const { buildReleaseApprovalRequest, getNamedApprovalToken } = require('../utils/releaseApprovalApi');
+const {
+  buildReleaseApprovalRequest,
+  getNamedApprovalToken,
+  getAdminTokenForTelegramUser,
+} = require('../utils/releaseApprovalApi');
 
 const REQUIRED_FUNCTIONS = [
   'fetchAgentCatalog',
@@ -197,6 +201,15 @@ async function runTest(name, test) {
       agentId: 'agent-1', releaseId: 'release-1', payload: {}, telegramUserId: 123456789,
       tokensByTelegramUserId: {},
     }), /named administrator token is not configured/);
+  });
+
+  await runTest('actor-aware scripts requests prefer a mapped token and preserve shared-token fallback', async () => {
+    const namedToken = 'named-operator-token-that-is-long-enough-123';
+    const sharedToken = 'shared-admin-token';
+    const tokens = { '123456789': namedToken };
+    assert.equal(getAdminTokenForTelegramUser(tokens, 123456789, sharedToken), namedToken);
+    assert.equal(getAdminTokenForTelegramUser(tokens, 999999999, sharedToken), sharedToken);
+    assert.equal(getAdminTokenForTelegramUser({}, 999999999, null), null);
   });
 
   await runTest('constructor rejects missing dependencies', async () => {

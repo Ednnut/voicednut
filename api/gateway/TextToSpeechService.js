@@ -3,6 +3,7 @@ const EventEmitter = require('events');
 const fetch = require('node-fetch');
 const config = require('../config');
 const { sanitizeVoiceOutputText } = require('../utils/voiceOutputGuard');
+const { TWILIO_AUDIO_FORMAT } = require('./twilioAudioFormat');
 
 const TTS_CACHE_TTL_MS = 15 * 60 * 1000;
 const TTS_CACHE_MAX_ITEMS = 200;
@@ -11,9 +12,9 @@ const ttsInflight = new Map(); // key -> Promise
 
 function buildTtsCacheKey(text, voiceModel, audioSpec = {}) {
   const cleanText = String(text || '').trim();
-  const encoding = String(audioSpec.encoding || 'mulaw').toLowerCase();
-  const sampleRate = Number(audioSpec.sampleRate) || 8000;
-  const container = String(audioSpec.container || 'none').toLowerCase();
+  const encoding = String(audioSpec.encoding || TWILIO_AUDIO_FORMAT.encoding).toLowerCase();
+  const sampleRate = Number(audioSpec.sampleRate) || TWILIO_AUDIO_FORMAT.sampleRate;
+  const container = String(audioSpec.container || TWILIO_AUDIO_FORMAT.container).toLowerCase();
   return `${voiceModel || 'default'}::${encoding}:${sampleRate}:${container}::${cleanText}`;
 }
 
@@ -26,17 +27,28 @@ function pruneTtsCache() {
   }
 }
 
+function createSafeTtsError(error) {
+  const safeError = new Error('Text-to-speech generation failed');
+  const code = typeof error?.code === 'string' ? error.code.trim() : '';
+  safeError.code = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(code) ? code : 'tts_generation_failed';
+  const status = Number(error?.status);
+  if (Number.isInteger(status) && status >= 100 && status <= 599) {
+    safeError.status = status;
+  }
+  return safeError;
+}
+
 class TextToSpeechService extends EventEmitter {
   constructor(options = {}) {
     super();
     this.voiceModel = options.voiceModel || null;
-    this.encoding = String(options.encoding || 'mulaw')
+    this.encoding = String(options.encoding || TWILIO_AUDIO_FORMAT.encoding)
       .toLowerCase()
       .trim();
     this.sampleRate = Number.isFinite(Number(options.sampleRate))
       ? Number(options.sampleRate)
-      : 8000;
-    this.container = String(options.container || 'none')
+      : TWILIO_AUDIO_FORMAT.sampleRate;
+    this.container = String(options.container || TWILIO_AUDIO_FORMAT.container)
       .toLowerCase()
       .trim();
     
@@ -69,7 +81,7 @@ class TextToSpeechService extends EventEmitter {
       container,
     });
     const url = `https://api.deepgram.com/v1/speak?${query.toString()}`;
-    console.log(`🌐 Making TTS request to: ${url}`.gray);
+    console.log('TTS provider request started');
     const response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -80,14 +92,12 @@ class TextToSpeechService extends EventEmitter {
       timeout: 10000
     });
 
-    console.log(`📡 TTS Response status: ${response.status}`.blue);
+    console.log('TTS provider response received', { status: response.status });
     if (response.status !== 200) {
-      const errorText = await response.text();
-      console.error('❌ Deepgram TTS error:');
-      console.error('Status:', response.status);
-      console.error('Status Text:', response.statusText);
-      console.error('Error Response:', errorText);
-      throw new Error(`TTS API error: ${response.status} - ${response.statusText}`);
+      const error = new Error('TTS provider request failed');
+      error.code = 'tts_provider_http_error';
+      error.status = response.status;
+      throw error;
     }
 
     const audioBuffer = await response.buffer();
@@ -113,7 +123,7 @@ class TextToSpeechService extends EventEmitter {
       return { ok: false, reason: 'empty_speech_text' };
     }
 
-    console.log(`🎵 TTS generating for: "${speechText.substring(0, 50)}..."`.cyan);
+    console.log('TTS generation started');
 
     try {
       const voiceModel = options.voiceModel || this.voiceModel || config.deepgram.voiceModel || 'aura-2-andromeda-en';
@@ -128,6 +138,7 @@ class TextToSpeechService extends EventEmitter {
       if (cached && now - cached.at < TTS_CACHE_TTL_MS) {
         if (!silent) {
           this.emit('speech', partialResponseIndex, cached.audio, speechText, interactionCount);
+          this.emit('generation', { success: Boolean(cached.audio) });
         }
         return {
           ok: true,
@@ -144,6 +155,9 @@ class TextToSpeechService extends EventEmitter {
         const sharedAudio = await ttsInflight.get(key);
         if (sharedAudio && !silent) {
           this.emit('speech', partialResponseIndex, sharedAudio, speechText, interactionCount);
+        }
+        if (!silent) {
+          this.emit('generation', { success: Boolean(sharedAudio) });
         }
         return {
           ok: Boolean(sharedAudio),
@@ -196,27 +210,35 @@ class TextToSpeechService extends EventEmitter {
         console.log(`✅ TTS audio generated, size: ${base64String.length} chars`.green);
         this.emit('speech', partialResponseIndex, base64String, speechText, interactionCount);
       }
+      if (!silent) {
+        this.emit('generation', { success: Boolean(base64String) });
+      }
       return {
         ok: Boolean(base64String),
         voiceModel,
         text: speechText
       };
     } catch (err) {
-      console.error('❌ Error occurred in TextToSpeech service:', err.message);
-      console.error('Error stack:', err.stack);
+      const safeError = createSafeTtsError(err);
+      console.error('tts_generation_failed', {
+        code: safeError.code,
+        status: safeError.status || null,
+      });
 
       // Keep runtime behavior deterministic:
       // - Throw only when caller explicitly asks for strict failure semantics.
       // - Emit error only when a listener exists to avoid unhandled EventEmitter errors.
       if (options.throwOnError === true) {
-        throw err;
+        if (!silent) this.emit('generation', { success: false });
+        throw safeError;
       }
+      if (!silent) this.emit('generation', { success: false });
       if (this.listenerCount('error') > 0) {
-        this.emit('error', err);
+        this.emit('error', safeError);
       }
       return {
         ok: false,
-        error: err
+        error: safeError
       };
     }
   }

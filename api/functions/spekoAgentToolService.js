@@ -3,12 +3,14 @@ const { connectorPackTools } = require("../functions/ConnectorPacks");
 const {
   FunctionExecutionService,
   SPEKO_INITIAL_TOOL_SET,
+  recordCallToolExecutionEvent,
   validateFunctionArguments,
 } = require("../functions/FunctionExecutionService");
 const { verifySpekoAgentToolWebhook } = require("../providers/telephony/spekoWebhookSecurity");
-const { isCustomerOwnedCall } = require("../core/callToolAuthorization");
+const { isCustomerOwnedCall, isTerminalCall } = require("../core/callToolAuthorization");
 
 const TOOL_TIMEOUT_MS = 3500;
+const TOOL_ALLOWLIST_LOOKUP_TIMEOUT_MS = 1500;
 const MAX_REQUEST_BYTES = 32 * 1024;
 const MAX_RESULT_BYTES = 8 * 1024;
 const ALLOWED_TOOL_NAMES = SPEKO_INITIAL_TOOL_SET;
@@ -78,9 +80,55 @@ function validateToolEnvelope(payload) {
   return { toolName, sessionId, idempotencyKey };
 }
 
-function isTerminalCall(call) {
-  const status = String(call?.status || call?.call_status || "").trim().toLowerCase();
-  return ["completed", "failed", "busy", "no-answer", "canceled", "cancelled", "ended"].includes(status);
+function normalizeWebhookUrl(value) {
+  try {
+    const url = new URL(String(value || "").trim());
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return null;
+    return url.toString().replace(/\/$/, "");
+  } catch (_error) {
+    return null;
+  }
+}
+
+function isCustomerProviderToolsetAllowed(tools, options = {}) {
+  if (!Array.isArray(tools)) return false;
+  if (options.knowledgeToolsEnabled !== true) return tools.length === 0;
+  if (tools.length !== 1 || String(tools[0]?.name || "").trim() !== "kb_search") return false;
+  const expectedWebhookUrl = normalizeWebhookUrl(options.webhookUrl);
+  const source = tools[0]?.source && typeof tools[0].source === "object" ? tools[0].source : {};
+  const sourceType = String(source.kind || source.type || "").trim().toLowerCase();
+  return expectedWebhookUrl !== null && sourceType === "webhook" &&
+    normalizeWebhookUrl(source.url) === expectedWebhookUrl;
+}
+
+function createSpekoAgentToolAllowlistResolver(options = {}) {
+  const listAgentTools = options.listAgentTools;
+  const expectedWebhookUrl = normalizeWebhookUrl(options.webhookUrl);
+  const allowedNames = options.allowedNames instanceof Set
+    ? options.allowedNames
+    : new Set(Array.isArray(options.allowedNames) ? options.allowedNames : []);
+  return async function resolveSpekoAgentToolAllowlist(call) {
+    const agentId = String(call?.speko_agent_id || "").trim();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) || !expectedWebhookUrl || typeof listAgentTools !== "function") {
+      throw fail("speko_tool_agent_allowlist_unavailable", 503);
+    }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), TOOL_ALLOWLIST_LOOKUP_TIMEOUT_MS);
+    let rows;
+    try {
+      rows = await listAgentTools(agentId, { available: true, signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    if (!Array.isArray(rows)) throw fail("speko_tool_agent_allowlist_unavailable", 503);
+    return new Set(rows.filter((tool) => {
+      const source = tool?.source && typeof tool.source === "object" ? tool.source : {};
+      const sourceType = String(source.kind || source.type || "").trim().toLowerCase();
+      const sourceUrl = normalizeWebhookUrl(source.url);
+      const name = String(tool?.name || "").trim();
+      return sourceType === "webhook" && sourceUrl === expectedWebhookUrl && allowedNames.has(name);
+    }).map((tool) => String(tool.name).trim()));
+  };
 }
 
 function createSpekoAgentToolHandler(ctx = {}) {
@@ -131,13 +179,46 @@ function createSpekoAgentToolHandler(ctx = {}) {
     } catch (_error) {
       return res.status(503).json({ error: "speko_tool_call_lookup_failed" });
     }
+    const customerOwned = isCustomerOwnedCall(call);
     if (
       !call ||
       String(call.provider || "").toLowerCase() !== "speko" ||
       isTerminalCall(call) ||
-      isCustomerOwnedCall(call)
+      (customerOwned && ctx.customerKnowledgeToolsEnabled !== true)
     ) {
       return res.status(403).json({ error: "speko_tool_session_not_authorized" });
+    }
+    if (customerOwned && [call.organization_id, call.customer_agent_id, call.customer_agent_version_id]
+      .some((value) => typeof value !== "string" || !value.trim())) {
+      return res.status(403).json({ error: "speko_tool_session_not_authorized" });
+    }
+
+    if (typeof ctx.resolveAllowedTools !== "function") {
+      return res.status(503).json({ error: "speko_tool_agent_allowlist_unavailable" });
+    }
+    let allowedTools;
+    try {
+      allowedTools = await ctx.resolveAllowedTools(call);
+    } catch (_error) {
+      return res.status(503).json({ error: "speko_tool_agent_allowlist_unavailable" });
+    }
+    if (!(allowedTools instanceof Set) || !allowedTools.has(envelope.toolName)) {
+      return res.status(403).json({ error: "speko_tool_not_allowed_for_agent" });
+    }
+    if (customerOwned) {
+      if (envelope.toolName !== "kb_search") {
+        return res.status(403).json({ error: "speko_tool_not_allowed_for_agent" });
+      }
+      if (typeof ctx.hasCustomerKnowledgeToolAccess !== "function") {
+        return res.status(503).json({ error: "speko_tool_agent_allowlist_unavailable" });
+      }
+      try {
+        if (await ctx.hasCustomerKnowledgeToolAccess(call) !== true) {
+          return res.status(403).json({ error: "speko_tool_not_allowed_for_agent" });
+        }
+      } catch (_error) {
+        return res.status(503).json({ error: "speko_tool_agent_allowlist_unavailable" });
+      }
     }
 
     let reserved = false;
@@ -156,6 +237,10 @@ function createSpekoAgentToolHandler(ctx = {}) {
         name: envelope.toolName,
         args: payload.args,
         callSid: call.call_sid,
+        onExecutionEvent: (event) => {
+          const db = typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
+          return recordCallToolExecutionEvent(db, event);
+        },
         handler: ({ callSid, tool, args }) => ctx.executeTool({
           call,
           callSid,
@@ -197,6 +282,9 @@ function createSpekoAgentToolHandler(ctx = {}) {
 module.exports = {
   ALLOWED_TOOL_NAMES,
   createSpekoAgentToolHandler,
+  createSpekoAgentToolAllowlistResolver,
+  isCustomerProviderToolsetAllowed,
+  normalizeWebhookUrl,
   validateJsonValue,
   validateToolEnvelope,
   functionExecutionService,

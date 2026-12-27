@@ -5,6 +5,11 @@ const { getAccessProfile, getDeniedAuditSummary } = require('../utils/capabiliti
 const { getDeadLetterStatusFields } = require('../utils/deadLetterStatus');
 const { getProviderStatusFields } = require('../utils/providerStatus');
 const { buildCallbackData } = require('../utils/actions');
+const {
+    getOperatorReadiness,
+    listOperatorSpekoWebhookInbox,
+    listOperatorCallJobDlqSummaries,
+} = require('../utils/operatorReadinessApi');
 
 async function replyApiError(ctx, error, fallback, options = {}) {
     const message = httpClient.getUserMessage(error, fallback);
@@ -34,12 +39,6 @@ function formatPhoneSuffix(value) {
     return digits.slice(-4);
 }
 
-function getArrayPayload(response, key) {
-    if (Array.isArray(response?.data?.[key])) return response.data[key];
-    if (Array.isArray(response?.data?.data?.[key])) return response.data.data[key];
-    return [];
-}
-
 function formatCallbackTaskLine(task) {
     const id = escapeMarkdown(String(task?.id ?? 'unknown'));
     const status = escapeMarkdown(String(task?.status || 'unknown'));
@@ -51,6 +50,15 @@ function formatCallbackTaskLine(task) {
 function formatDeadLetterLine(entry) {
     const { id, jobType, reason } = getDeadLetterStatusFields(entry);
     return `• #${escapeMarkdown(id)} ${escapeMarkdown(jobType)} — ${escapeMarkdown(reason)}`;
+}
+
+function formatSpekoWebhookTriageLine(entry) {
+    const eventId = String(entry?.event_id || '').trim();
+    if (!/^[A-Za-z0-9._:-]{1,512}$/.test(eventId)) return null;
+    const eventType = String(entry?.event_type || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80) || 'unknown';
+    const attempts = Math.max(0, Math.min(99, Number(entry?.attempts) || 0));
+    const action = entry?.replay_eligible === true ? 'guarded replay available' : 'review required';
+    return `• ${escapeMarkdown(eventId)} · ${escapeMarkdown(eventType)} · ${attempts} attempt(s) · ${action}`;
 }
 
 function formatReviewCaseLine(reviewCase) {
@@ -98,13 +106,18 @@ async function handleStatusCommand(ctx) {
         if (config.admin?.apiToken) {
             healthHeaders['x-admin-token'] = config.admin.apiToken;
         }
-        const response = await httpClient.get(null, `${config.apiUrl}/ready`, {
-            timeout: 15000,
-            headers: healthHeaders
-        });
+        const health = await getOperatorReadiness(httpClient, config.apiUrl, healthHeaders);
         const responseTime = Date.now() - startTime;
 
-        const health = response.data;
+        let spekoWebhookTriage = [];
+        try {
+            const inboxResponse = await listOperatorSpekoWebhookInbox(httpClient, config.apiUrl, healthHeaders);
+            spekoWebhookTriage = inboxResponse.rows
+                .map(formatSpekoWebhookTriageLine)
+                .filter(Boolean);
+        } catch (_) {
+            // Status remains useful if the optional webhook triage endpoint is unavailable.
+        }
 
         const apiHealthStatus = health.status || 'healthy';
         let message = `🔍 *System Status Report*\n\n`;
@@ -165,12 +178,8 @@ async function handleStatusCommand(ctx) {
                 message += `${buildLine(dlqCount > 0 ? '⚠️' : '✅', 'Open dead letters', dlqCount)}\n`;
                 if (dlqCount > 0) {
                     try {
-                        const dlqResponse = await httpClient.get(
-                            null,
-                            `${config.apiUrl}/admin/call-jobs/dlq/summary?status=open&limit=3&provider_details=true`,
-                            { timeout: 8000, headers: healthHeaders },
-                        );
-                        const entries = getArrayPayload(dlqResponse, 'rows');
+                        const dlqResponse = await listOperatorCallJobDlqSummaries(httpClient, config.apiUrl, healthHeaders);
+                        const entries = dlqResponse.rows;
                         spekoDlqEntries = entries.filter((entry) =>
                             ['outbound_call', 'callback_call'].includes(String(entry?.job_type || '')) &&
                             String(entry?.provider || '').toLowerCase() === 'speko'
@@ -190,6 +199,10 @@ async function handleStatusCommand(ctx) {
             }
 
             message += `\n`;
+        }
+
+        if (spekoWebhookTriage.length) {
+            message += `\n*📨 SPEKO webhook dead letters requiring review:*\n${spekoWebhookTriage.join('\n')}\n`;
         }
 
         message += `*📊 Call Statistics:*\n`;
@@ -464,5 +477,6 @@ module.exports = {
     handleCallbackTasksCommand,
     handleReviewCasesCommand,
     handleDomainStatsCommand,
-    formatDeadLetterLine
+    formatDeadLetterLine,
+    formatSpekoWebhookTriageLine,
 };

@@ -7,6 +7,8 @@ const { app, __testables } = require("../../app");
 describe("SPEKO release manifest routes", () => {
   const previousToken = config.admin.apiToken;
   const previousUserTokens = config.admin.userTokens;
+  const previousUserScopes = config.admin.userScopes;
+  const previousScopesEnforced = config.admin.namedScopesEnforced;
   const token = "speko-release-manifest-test-token";
   const reviewerToken = "speko-release-reviewer-token";
   let database;
@@ -100,6 +102,8 @@ describe("SPEKO release manifest routes", () => {
     __testables.setSpekoVoiceAdapterForTests(null);
     config.admin.apiToken = previousToken;
     config.admin.userTokens = previousUserTokens;
+    config.admin.userScopes = previousUserScopes;
+    config.admin.namedScopesEnforced = previousScopesEnforced;
     await new Promise((resolve) => database.close(resolve));
   });
 
@@ -300,6 +304,47 @@ describe("SPEKO release manifest routes", () => {
       assert.equal(detail.body.release.approval.status, "invalidated");
     } finally {
       await finishReleaseOperation(operationId);
+    }
+  });
+
+  it("requires the release approval scope only when the named-scope rollout is enabled", async () => {
+    const preview = await createPreviewWithOperatorPass("release-scope-gate");
+    const approvalPath = `/admin/speko/agents/agent_1/releases/${preview.body.release_id}/approval`;
+    config.admin.namedScopesEnforced = true;
+    config.admin.userScopes = {};
+    try {
+      const denied = await request(app).post(approvalPath).set("x-admin-token", reviewerToken)
+        .send({ decision: "approved", manifest_digest: preview.body.digest });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.body.error, "admin_scope_required");
+
+      config.admin.userScopes = { reviewer: ["speko:release:approve"] };
+      const approved = await request(app).post(approvalPath).set("x-admin-token", reviewerToken)
+        .send({ decision: "approved", manifest_digest: preview.body.digest });
+      assert.equal(approved.status, 201);
+    } finally {
+      config.admin.namedScopesEnforced = previousScopesEnforced;
+      config.admin.userScopes = previousUserScopes;
+    }
+  });
+
+  it("requires a dedicated named-admin scope to create SPEKO releases when enforcement is enabled", async () => {
+    config.admin.namedScopesEnforced = true;
+    config.admin.userScopes = {};
+    try {
+      const sharedDenied = await request(app).post("/admin/speko/agents/agent_1/releases")
+        .set("x-admin-token", token).send({});
+      assert.equal(sharedDenied.status, 403);
+      assert.equal(sharedDenied.body.error, "named_admin_token_required");
+
+      const actorDenied = await request(app).post("/admin/speko/agents/agent_1/releases")
+        .set("x-admin-token", reviewerToken).send({});
+      assert.equal(actorDenied.status, 403);
+      assert.equal(actorDenied.body.error, "admin_scope_required");
+      assert.equal(actorDenied.body.required_scope, "speko:agent:release-manage");
+    } finally {
+      config.admin.namedScopesEnforced = previousScopesEnforced;
+      config.admin.userScopes = previousUserScopes;
     }
   });
 

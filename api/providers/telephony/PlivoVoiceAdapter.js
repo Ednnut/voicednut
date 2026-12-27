@@ -124,11 +124,20 @@ class PlivoVoiceAdapter {
       1,
       { min: 0 },
     );
-    this.createRetryAttempts = normalizePositiveInteger(
+    const configuredCreateRetryAttempts = normalizePositiveInteger(
       voice.createRetryAttempts ?? config.createRetryAttempts,
       0,
       { min: 0 },
     );
+    if (configuredCreateRetryAttempts > 0) {
+      this.logger?.warn?.("plivo_voice_create_retries_disabled", {
+        provider: "plivo",
+        operation: "create_outbound_call",
+        configured_attempts: configuredCreateRetryAttempts,
+        reason: "provider_acceptance_can_be_uncertain",
+      });
+    }
+    this.createRetryAttempts = 0;
     this.retryBaseMs = normalizePositiveInteger(
       voice.retryBaseMs ?? config.retryBaseMs,
       250,
@@ -226,8 +235,6 @@ class PlivoVoiceAdapter {
           retriable,
           will_retry: willRetry,
           status_code: Number.isFinite(statusCode) ? statusCode : null,
-          code: code || null,
-          error: error?.message || String(error || "unknown_error"),
           ...(options.meta || {}),
         });
         if (!willRetry) {

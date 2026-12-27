@@ -1,6 +1,8 @@
 const { runPostCallQaEvaluation } = require("../evaluation/postCallQaService");
 const { scopeOutboundCallIdempotencyKey } = require("../utils/outboundCallIdempotency");
 
+const MAX_CALL_TIMELINE_OFFSET = 1000000;
+
 function createOutboundCallHandler(ctx = {}) {
   const {
     sendApiError,
@@ -1022,6 +1024,90 @@ function createGetCallDetailsHandler(ctx = {}) {
   };
 }
 
+function createGetCallTimelineHandler(ctx = {}) {
+  const { isSafeId, allowAdminRead = false } = ctx;
+  return async function handleGetCallTimeline(req, res) {
+    const callSid = String(req.params?.callSid || "").trim();
+    if (!isSafeId(callSid, { max: 128 })) {
+      return res.status(400).json({ success: false, error: "invalid_call_id" });
+    }
+    const db = typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
+    if (!db?.getCall || typeof db.getCallStates !== "function") {
+      return res.status(503).json({ success: false, error: "call_timeline_unavailable" });
+    }
+    try {
+      const call = await db.getCall(callSid);
+      if (!call) return res.status(404).json({ success: false, error: "call_not_found" });
+      const requesterChatId = getRequesterChatId(req);
+      if (!allowAdminRead && call.user_chat_id && (!requesterChatId || isOwnedByDifferentChat(call, requesterChatId))) {
+        return res.status(403).json({ success: false, error: "call_not_authorized" });
+      }
+
+      const limitValue = Number(req.query?.limit);
+      const limit = Number.isFinite(limitValue) ? Math.max(1, Math.min(99, Math.floor(limitValue))) : 25;
+      const offsetValue = Number(req.query?.offset);
+      const offset = Number.isFinite(offsetValue)
+        ? Math.max(0, Math.min(MAX_CALL_TIMELINE_OFFSET, Math.floor(offsetValue)))
+        : 0;
+      const rows = await db.getCallStates(callSid, { limit: limit + 1, offset });
+      const page = Array.isArray(rows) ? rows.slice(0, limit) : [];
+      const events = page.map((entry) => {
+        const data = entry?.data && typeof entry.data === "object" && !Array.isArray(entry.data)
+          ? entry.data
+          : {};
+        const state = String(entry?.state || "").trim().replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 80);
+        if (!state) return null;
+        const transcriptSpeaker = state === "user_spoke"
+          ? "user"
+          : state === "ai_responded"
+            ? "ai"
+            : null;
+        const rawSequence = Number(entry?.sequence_number);
+        const sequenceNumber = Number.isSafeInteger(rawSequence) && rawSequence >= 0 ? rawSequence : null;
+        const rawId = Number(entry?.id);
+        const stableId = Number.isSafeInteger(rawId) && rawId > 0 ? rawId : sequenceNumber;
+        const parsedTimestamp = Date.parse(String(entry?.timestamp || ""));
+        const timestamp = Number.isFinite(parsedTimestamp) ? new Date(parsedTimestamp).toISOString() : null;
+        return {
+          event_id: stableId === null ? null : `${callSid}:${stableId}`,
+          sequence_number: sequenceNumber,
+          event_type: transcriptSpeaker ? "transcript" : state,
+          ...(transcriptSpeaker ? { speaker: transcriptSpeaker } : {}),
+          status: String(data.status || data.call_status || "").trim().replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 40) || null,
+          provider: String(data.provider || "").trim().replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 32) || null,
+          ...(state === "usage_updated" && Number.isSafeInteger(data.duration_seconds) && data.duration_seconds >= 0 && data.duration_seconds <= 86400
+            ? { duration_seconds: data.duration_seconds }
+            : {}),
+          ...(state === "dtmf_received" && Number.isSafeInteger(data.digits_length) && data.digits_length >= 0 && data.digits_length <= 32
+            ? { digit_count: data.digits_length }
+            : {}),
+          timestamp,
+          correlation_id: String(data.correlation_id || data.request_id || "").replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 80) || null,
+        };
+      }).filter(Boolean);
+      const hasAdditionalRows = Array.isArray(rows) && rows.length > limit;
+      const nextOffset = offset + page.length;
+      const hasMore = hasAdditionalRows && nextOffset <= MAX_CALL_TIMELINE_OFFSET;
+      return res.json({
+        success: true,
+        call_id: callSid,
+        events,
+        pagination: {
+          limit,
+          offset,
+          has_more: hasMore,
+          next_offset: hasMore ? nextOffset : null,
+          truncated: hasAdditionalRows && !hasMore,
+          order: "sequence_desc",
+        },
+      });
+    } catch (error) {
+      console.error("Call timeline lookup failed:", { code: error?.code || "call_timeline_lookup_failed" });
+      return res.status(500).json({ success: false, error: "call_timeline_lookup_failed" });
+    }
+  };
+}
+
 function createGetSpekoRecordingHandler(ctx = {}) {
   const { isSafeId } = ctx;
   return async function handleGetSpekoRecording(req, res) {
@@ -1415,6 +1501,9 @@ function createGetQaSummaryHandler(ctx = {}) {
       const callQualityMetrics = typeof db.getCallQualityMetricsSummary === "function"
         ? await db.getCallQualityMetricsSummary(hours).catch(() => null)
         : null;
+      const webhookAckMetrics = typeof db.getWebhookAckMetricsSummary === "function"
+        ? await db.getWebhookAckMetricsSummary(hours).catch(() => null)
+        : null;
       const qaConfig = ctx.config?.postCallQa || {};
       const normalizeThreshold = (value) => {
         const numeric = Number(value);
@@ -1441,7 +1530,12 @@ function createGetQaSummaryHandler(ctx = {}) {
       }
       const enrichedSummary = {
         ...(summary && typeof summary === "object" ? summary : {}),
-        ...(callQualityMetrics ? { call_quality_slos: callQualityMetrics } : {}),
+        ...((callQualityMetrics || webhookAckMetrics) ? {
+          call_quality_slos: {
+            ...(callQualityMetrics || {}),
+            ...(webhookAckMetrics ? { webhook_acknowledgement: webhookAckMetrics } : {}),
+          },
+        } : {}),
         profile_thresholds: profileThresholds,
         updated_at: new Date().toISOString(),
       };
@@ -2517,6 +2611,13 @@ function registerCallRoutes(app, ctx = {}) {
       : (_req, _res, next) => next();
   const handleOutboundCall = createOutboundCallHandler(ctx);
   const handleGetCallDetails = createGetCallDetailsHandler(ctx);
+  const handleGetCallTimeline = createGetCallTimelineHandler(ctx);
+  const requireAdminTimelineScope = typeof ctx.requireAdminScope === "function"
+    ? ctx.requireAdminScope("admin:calls:timeline:read")
+    : null;
+  const handleGetAdminCallTimeline = requireAdminTimelineScope
+    ? createGetCallTimelineHandler({ ...ctx, allowAdminRead: true })
+    : null;
   const handleGetSpekoRecording = createGetSpekoRecordingHandler(ctx);
   const handleGetOutboundIdempotency = createGetOutboundIdempotencyHandler(ctx);
   const handleReconcileSpekoCall = createReconcileSpekoCallHandler(ctx);
@@ -2542,6 +2643,14 @@ function registerCallRoutes(app, ctx = {}) {
     handleOutboundCall,
   );
   app.get("/api/calls/:callSid", requireOutboundAuthorization, handleGetCallDetails);
+  app.get("/api/calls/:callSid/timeline", requireOutboundAuthorization, handleGetCallTimeline);
+  if (requireAdminTimelineScope && handleGetAdminCallTimeline) {
+    app.get(
+      "/admin/calls/:callSid/timeline",
+      requireAdminTimelineScope,
+      handleGetAdminCallTimeline,
+    );
+  }
   app.get(
     "/api/call-attempts/:idempotencyKey",
     requireOutboundAuthorization,
@@ -2610,6 +2719,7 @@ module.exports = {
     createOutboundCallHandler,
     createUpdateCallbackTaskStatusHandler,
     createGetCallDetailsHandler,
+    createGetCallTimelineHandler,
     createGetSpekoRecordingHandler,
     createGetOutboundIdempotencyHandler,
     createReconcileSpekoCallHandler,

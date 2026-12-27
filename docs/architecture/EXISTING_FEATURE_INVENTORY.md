@@ -51,7 +51,7 @@ The customer model is `customer_agents` plus immutable `customer_agent_versions`
 
 The first implementation slice now routes those use cases through [`api/agents/AgentService.js`](../../api/agents/AgentService.js) and [`api/agents/AgentVersionManager.js`](../../api/agents/AgentVersionManager.js). The service owns the current customer-agent configuration use cases; the version manager owns immutable revision creation/listing, publication markers and rollback-as-new-revision. These are backed by the existing tables and make no schema change.
 
-The customer test call loads a saved version under the authenticated organization, reserves a workspace usage/idempotency row, and invokes the existing call function with trusted ownership. Provider choice is fixed to the globally configured Speko path; customer tools are deny-all. The code path is tested locally, but real audio and live provider acceptance are not verified. The current saved revision used for staging execution is a snapshot; the publication marker does not deploy it.
+The customer test call loads a saved version under the authenticated organization, reserves a workspace usage/idempotency row, and invokes the existing call function with trusted ownership. Provider choice is fixed to the globally configured Speko path. Customer tools are deny-all by default; a separately gated staging `kb_search` webhook uses only active knowledge bases assigned to the exact saved revision. The code path is tested locally, but provider webhook setup, real audio, and live provider acceptance are not verified. The current saved revision used for staging execution is a snapshot; the publication marker does not deploy it.
 
 ### Operator scripts and workflow settings
 
@@ -120,7 +120,7 @@ Provider support below means application code and capability declarations exist,
 ### Existing controls
 
 - Customer bearer sessions are distinct from Telegram/admin auth. Organization/membership status is checked server-side, and customer agent/call/transcript/recording-metadata/usage routes scope reads to the selected organization.
-- Customer call initiation is a narrow, disabled-by-default staging test path: owner role, allowlisted test numbers, idempotency and workspace daily cap, fixed provider/agent configuration, provider toolset preflight, and deny-all Voicednut tools for customer-owned calls.
+- Customer call initiation is a narrow, disabled-by-default staging test path: owner role, allowlisted test numbers, idempotency and workspace daily cap, fixed provider/agent configuration, and provider toolset preflight. Customer tools remain off unless the separate staging knowledge-tools flag is enabled; then only the exact read-only knowledge webhook can run against the persisted agent revision's tenant-owned active knowledge bases. Legacy runtime tools remain deny-all.
 - Provider webhook validation, Speko replay/event idempotency and out-of-order sequence handling, protected recording metadata, outbound authentication, rate limits, and call-attempt recovery exist in separate established boundaries.
 
 ### Gaps relevant to the target

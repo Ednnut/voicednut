@@ -10,6 +10,7 @@ const {
 const stagingEnv = {
   NODE_ENV: "test",
   SPEKO_WORKSPACE_ENV: "staging",
+  SPEKO_BASE_URL: "https://api.speko.dev",
   SPEKO_STAGING_API_BASE_URL: "https://voice-api-staging.example.test",
   SPEKO_STAGING_TEST_NUMBER: "+12015550123",
 };
@@ -31,6 +32,26 @@ const stagingServer = {
 };
 
 describe("offline Speko staging preflight", () => {
+  it("requires the provider API origin to be explicit and match the resolved adapter origin", () => {
+    const implicitDefault = buildSpekoStagingPreflight({
+      env: {},
+      speko: { baseUrl: "https://api.speko.dev" },
+    });
+    assert.equal(implicitDefault.checks.find((item) => item.name === "api_base_url")?.status, "fail");
+
+    const explicitlyConfigured = buildSpekoStagingPreflight({
+      env: { SPEKO_BASE_URL: "https://api.speko.dev" },
+      speko: { baseUrl: "https://api.speko.dev" },
+    });
+    assert.equal(explicitlyConfigured.checks.find((item) => item.name === "api_base_url")?.status, "pass");
+
+    const mismatch = buildSpekoStagingPreflight({
+      env: { SPEKO_BASE_URL: "https://provider-stage.example.test" },
+      speko: { baseUrl: "https://api.speko.dev" },
+    });
+    assert.equal(mismatch.checks.find((item) => item.name === "api_base_url")?.status, "fail");
+  });
+
   it("reports missing setup without making network requests or echoing values", () => {
     const report = buildSpekoStagingPreflight({
       env: { NODE_ENV: "development" },

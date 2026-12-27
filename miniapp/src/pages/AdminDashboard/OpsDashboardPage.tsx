@@ -147,6 +147,7 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
   const [reviewCaseRows, setReviewCaseRows] = useState<ReviewCaseRow[]>([]);
   const [callExplorerDetails, setCallExplorerDetails] = useState<Record<string, unknown> | null>(null);
   const [callExplorerEvents, setCallExplorerEvents] = useState<Array<Record<string, unknown>>>([]);
+  const [callExplorerEventsPagination, setCallExplorerEventsPagination] = useState<Record<string, unknown> | null>(null);
   const [callExplorerValidationError, setCallExplorerValidationError] = useState<string>('');
   const {
     investigationBusy,
@@ -163,7 +164,7 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
   const hasSuccessfulPoll = lastSuccessfulPollLabel !== '—';
   const callExplorerRecentStates = useMemo(() => {
     if (!Array.isArray(callExplorerEvents)) return [];
-    return callExplorerEvents.slice(0, 12);
+    return callExplorerEvents;
   }, [callExplorerEvents]);
   const isInitialSyncing = loading && !hasMeaningfulData;
   const opsPulseTone: 'info' | 'success' | 'warning' | 'error' = callExplorerError
@@ -241,19 +242,24 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
     });
   };
 
-  const loadCallExplorerEvents = async (): Promise<void> => {
+  const loadCallExplorerEvents = async (offset = 0): Promise<void> => {
     const callSid = callExplorerCallSid.trim();
     if (!callSid) {
       setCallExplorerValidationError('Provide a call SID before loading events.');
       return;
     }
     setCallExplorerValidationError('');
-    await runInvestigationAction(DASHBOARD_ACTION_CONTRACTS.CALLS_EVENTS, { call_sid: callSid }, (data) => {
+    await runInvestigationAction(DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE, {
+      call_sid: callSid,
+      limit: 25,
+      offset,
+    }, (data) => {
       const payload = asRecord(data);
-      const states = Array.isArray(payload.recent_states)
-        ? payload.recent_states as Array<Record<string, unknown>>
+      const states = Array.isArray(payload.events)
+        ? payload.events as Array<Record<string, unknown>>
         : [];
       setCallExplorerEvents(states);
+      setCallExplorerEventsPagination(asRecord(payload.pagination));
     });
   };
 
@@ -894,13 +900,34 @@ export function OpsDashboardPage({ visible, vm }: OpsDashboardPageProps) {
               ) : (
                 <ul className="va-list">
                   {callExplorerRecentStates.map((state, index) => (
-                    <li key={`call-explorer-state-${index}`}>
-                      <span>{toText(state.state, 'event')}</span>
+                    <li key={toText(state.event_id, `call-explorer-state-${index}`)}>
+                      <span>{toText(state.event_type, 'event')}</span>
                       <span>{formatTime(state.timestamp)}</span>
                     </li>
                   ))}
                 </ul>
               )}
+              {callExplorerEventsPagination ? (
+                <div className="va-inline-tools">
+                  <UiButton
+                    type="button"
+                    variant="secondary"
+                    disabled={controlsBusy || toInt(callExplorerEventsPagination.offset) <= 0}
+                    onClick={() => { void loadCallExplorerEvents(Math.max(0, toInt(callExplorerEventsPagination.offset) - toInt(callExplorerEventsPagination.limit, 25))); }}
+                  >
+                    Previous events
+                  </UiButton>
+                  <UiButton
+                    type="button"
+                    variant="secondary"
+                    disabled={controlsBusy || callExplorerEventsPagination.has_more !== true || !Number.isFinite(Number(callExplorerEventsPagination.next_offset))}
+                    onClick={() => { void loadCallExplorerEvents(toInt(callExplorerEventsPagination.next_offset)); }}
+                  >
+                    Next events
+                  </UiButton>
+                  <span className="va-muted">Page offset {toInt(callExplorerEventsPagination.offset)}</span>
+                </div>
+              ) : null}
             </UiCard>
           </div>
           <div className="va-inline-tools">

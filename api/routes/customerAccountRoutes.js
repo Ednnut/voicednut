@@ -232,6 +232,39 @@ function generateCustomerAuthToken() {
   return crypto.randomBytes(32).toString("base64url");
 }
 
+function customerResourceReadAuditTarget(req = {}) {
+  if (String(req.method || "").toUpperCase() !== "GET") return null;
+  const routePath = req.route?.path;
+  const organizationId = String(req.customer?.organizationId || "").trim();
+  const userId = String(req.customer?.userId || "").trim();
+  const params = req.params || {};
+  const targets = {
+    "/me": ["user", userId],
+    "/organization": ["organization", organizationId],
+    "/organization/members": ["organization_members", organizationId],
+    "/knowledge-bases": ["knowledge_base_collection", organizationId],
+    "/knowledge-bases/:knowledgeBaseId/documents": ["knowledge_base_documents", params.knowledgeBaseId],
+    "/agents/:agentId/knowledge-bases": ["agent_knowledge_bases", params.agentId],
+    "/agents": ["agent_collection", organizationId],
+    "/agents/:agentId": ["agent", params.agentId],
+    "/agents/:agentId/versions": ["agent_versions", params.agentId],
+    "/agents/:agentId/releases": ["agent_releases", params.agentId],
+    "/agents/:agentId/releases/:releaseId": ["agent_release", params.releaseId],
+    "/agents/:agentId/releases/:releaseId/evaluations": ["agent_release_evaluations", params.releaseId],
+    "/agents/:agentId/evaluations": ["agent_evaluations", params.agentId],
+    "/agents/:agentId/evaluations/summary": ["agent_evaluation_summary", params.agentId],
+    "/calls": ["call_collection", organizationId],
+    "/calls/:callSid": ["call", params.callSid],
+    "/calls/:callSid/transcript": ["transcript", params.callSid],
+    "/calls/:callSid/recording": ["recording_metadata", params.callSid],
+    "/usage": ["usage", organizationId],
+  };
+  const target = targets[routePath];
+  if (!target || !organizationId || !userId) return null;
+  const resourceId = String(target[1] || "").trim();
+  return resourceId ? { resourceType: target[0], resourceId } : null;
+}
+
 function serializeUser(row) {
   return {
     id: row.user_id || row.id,
@@ -276,6 +309,21 @@ function createCustomerAccountRouter(options = {}) {
 
   function rawDb() {
     return getSqlite(getDatabase());
+  }
+
+  async function auditCustomerResourceRead(req, resourceType, resourceId) {
+    await execute(rawDb(), `
+      INSERT INTO customer_resource_access_audit (
+        id, organization_id, actor_id, resource_type, resource_id, action, request_id
+      ) VALUES (?, ?, ?, ?, ?, 'read', ?)
+    `, [
+      crypto.randomUUID(),
+      req.customer.organizationId,
+      req.customer.userId,
+      resourceType,
+      resourceId,
+      typeof req.requestId === "string" ? req.requestId.slice(0, 128) : null,
+    ]);
   }
 
   const agentService = options.agentService || createAgentService({
@@ -752,6 +800,36 @@ function createCustomerAccountRouter(options = {}) {
   });
 
   router.use(requireCustomerSession);
+
+  router.use((req, res, next) => {
+    if (String(req.method || "").toUpperCase() !== "GET" || typeof res.json !== "function") {
+      return next();
+    }
+    const sendJson = res.json.bind(res);
+    res.json = (body) => {
+      const target = customerResourceReadAuditTarget(req);
+      if (!target || Number(res.statusCode || 200) < 200 || Number(res.statusCode || 200) >= 300 ||
+          body?.success === false) {
+        return sendJson(body);
+      }
+      return auditCustomerResourceRead(req, target.resourceType, target.resourceId)
+        .then(() => sendJson(body))
+        .catch((error) => {
+          console.error("customer_resource_access_audit_failed", {
+            request_id: req.requestId || null,
+            code: error?.code || "database_error",
+          });
+          res.status(503);
+          return sendJson({
+            success: false,
+            error: "customer_resource_audit_unavailable",
+            message: "Unable to complete the authorized resource read",
+            request_id: req.requestId || null,
+          });
+        });
+    };
+    return next();
+  });
 
   // Expose only capabilities declared by the installed provider flow policy.
   // This is a support catalogue, not an availability or deployment check.
@@ -2061,4 +2139,4 @@ function createCustomerAccountRouter(options = {}) {
   return router;
 }
 
-module.exports = { createCustomerAccountRouter };
+module.exports = { createCustomerAccountRouter, customerResourceReadAuditTarget };

@@ -1,6 +1,25 @@
 "use strict";
 
+const crypto = require("crypto");
+const { canonicalize } = require("./releaseManifest");
 const AGENT_CONFIGURATION_SCHEMA_VERSION = 1;
+const AGENT_CONFIGURATION_V2_SCHEMA_VERSION = 2;
+const { validateTemplateVariables } = require("./templateVariables");
+
+// V2 limits follow the existing agent authoring limits and keep canonical
+// snapshots bounded. V1 remains permissive so historical records stay readable.
+const AGENT_CONFIGURATION_V2_LIMITS = Object.freeze({
+  name: 120,
+  description: 2000,
+  businessId: 120,
+  instructions: 12000,
+  objectiveTag: 120,
+  objectiveTags: 50,
+  profile: 120,
+  modelPreference: 120,
+  paymentText: 12000,
+  serializedBytes: 65536,
+});
 
 function nullableString(value) {
   if (value === null || value === undefined || value === "") return null;
@@ -158,14 +177,30 @@ function withCustomerAgentConfiguration(agent) {
   if (!agent || typeof agent !== "object") return agent;
   const { template_variables_json: _templateVariablesJson, ...result } = agent;
   let templateVariables = agent.template_variables ?? agent.template_variables_json;
+  let templateVariablesValid = true;
   if (typeof templateVariables === "string") {
-    try { templateVariables = JSON.parse(templateVariables); } catch (_) { templateVariables = []; }
+    try { templateVariables = JSON.parse(templateVariables); } catch (_) {
+      templateVariables = [];
+      templateVariablesValid = false;
+    }
   }
-  if (!Array.isArray(templateVariables)) templateVariables = [];
+  if (!Array.isArray(templateVariables)) {
+    templateVariables = [];
+    templateVariablesValid = false;
+  }
+  const configuration = buildCustomerAgentConfiguration(agent);
+  const configurationV2 = templateVariablesValid
+    ? upgradeAgentConfigurationV1ToV2(configuration, templateVariables, {
+      workspace_id: agent.organization_id ?? null,
+      agent_type: "customer",
+      lifecycle_status: agent.status ?? null,
+    })
+    : { ok: false };
   return {
     ...result,
     template_variables: templateVariables,
-    agent_configuration: buildCustomerAgentConfiguration(agent),
+    agent_configuration: configuration,
+    agent_configuration_v2: configurationV2.ok ? configurationV2.value : null,
   };
 }
 
@@ -191,6 +226,46 @@ function isNullableBoolean(value) {
 
 function isNullableFiniteNumber(value) {
   return value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isNullableStringWithin(value, maxLength) {
+  return value === null || (typeof value === "string" && value.length <= maxLength);
+}
+
+function isAgentConfigurationV2WithinLimits(value) {
+  if (!isRecord(value)) return false;
+  const { identity, context, instructions, objectives, voice, workflows } = value;
+  if (!isRecord(identity) || !isRecord(context) || !isRecord(instructions) ||
+      !isRecord(objectives) || !isRecord(voice) || !isRecord(workflows) ||
+      !isRecord(workflows.payment) || !isRecord(workflows.payment.messages)) return false;
+  if (
+    !hasExactKeys(identity, ["name", "description", "workspace_id", "agent_type", "lifecycle_status"]) ||
+    !isNullableStringWithin(identity.name, AGENT_CONFIGURATION_V2_LIMITS.name) ||
+    !isNullableStringWithin(identity.description, AGENT_CONFIGURATION_V2_LIMITS.description) ||
+    !isNullableStringWithin(identity.workspace_id, AGENT_CONFIGURATION_V2_LIMITS.businessId) ||
+    !isNullableStringWithin(identity.agent_type, AGENT_CONFIGURATION_V2_LIMITS.profile) ||
+    !isNullableStringWithin(identity.lifecycle_status, AGENT_CONFIGURATION_V2_LIMITS.profile) ||
+    !isNullableStringWithin(context.business_id, AGENT_CONFIGURATION_V2_LIMITS.businessId) ||
+    !isNullableStringWithin(instructions.system_prompt, AGENT_CONFIGURATION_V2_LIMITS.instructions) ||
+    !isNullableStringWithin(instructions.greeting, AGENT_CONFIGURATION_V2_LIMITS.instructions) ||
+    !Array.isArray(objectives.tags) ||
+    objectives.tags.length > AGENT_CONFIGURATION_V2_LIMITS.objectiveTags ||
+    !objectives.tags.every((tag) => typeof tag === "string" && tag.length <= AGENT_CONFIGURATION_V2_LIMITS.objectiveTag) ||
+    !isNullableStringWithin(objectives.profile, AGENT_CONFIGURATION_V2_LIMITS.profile) ||
+    !isNullableStringWithin(voice.model_preference, AGENT_CONFIGURATION_V2_LIMITS.modelPreference) ||
+    !isNullableStringWithin(workflows.payment.connector, AGENT_CONFIGURATION_V2_LIMITS.profile) ||
+    !isNullableStringWithin(workflows.payment.amount, 200) ||
+    !isNullableStringWithin(workflows.payment.currency, 16) ||
+    !isNullableStringWithin(workflows.payment.description, AGENT_CONFIGURATION_V2_LIMITS.paymentText) ||
+    !Object.values(workflows.payment.messages).every((message) =>
+      isNullableStringWithin(message, AGENT_CONFIGURATION_V2_LIMITS.paymentText))
+  ) return false;
+
+  try {
+    return Buffer.byteLength(JSON.stringify(value), "utf8") <= AGENT_CONFIGURATION_V2_LIMITS.serializedBytes;
+  } catch (_) {
+    return false;
+  }
 }
 
 function isAgentConfigurationV1(value) {
@@ -268,10 +343,102 @@ function isAgentConfigurationV1(value) {
   return true;
 }
 
+function upgradeAgentConfigurationV1ToV2(configuration, templateVariables = [], identityMetadata = {}) {
+  if (!isAgentConfigurationV1(configuration)) {
+    return {
+      ok: false,
+      code: "agent_configuration_invalid",
+      message: "A valid v1 agent configuration is required for conversion",
+    };
+  }
+  const declarations = validateTemplateVariables(templateVariables);
+  if (!declarations.ok) {
+    return {
+      ok: false,
+      code: declarations.code,
+      message: declarations.message,
+    };
+  }
+  const normalizedConfiguration = cloneSerializableValue(configuration);
+  const normalizedDeclarations = cloneSerializableValue(declarations.values);
+  if (!isRecord(normalizedConfiguration) || !Array.isArray(normalizedDeclarations)) {
+    return {
+      ok: false,
+      code: "agent_configuration_not_serializable",
+      message: "Agent configuration cannot be safely converted to a canonical JSON value",
+    };
+  }
+  const value = {
+    ...normalizedConfiguration,
+    identity: {
+      ...normalizedConfiguration.identity,
+      workspace_id: identityMetadata.workspace_id ?? null,
+      agent_type: identityMetadata.agent_type ?? null,
+      lifecycle_status: identityMetadata.lifecycle_status ?? null,
+    },
+    schema_version: AGENT_CONFIGURATION_V2_SCHEMA_VERSION,
+    template_variables: normalizedDeclarations,
+  };
+  if (!isAgentConfigurationV2WithinLimits(value)) {
+    return {
+      ok: false,
+      code: "agent_configuration_limits_exceeded",
+      message: "Agent configuration exceeds one or more v2 field or size limits",
+    };
+  }
+  return {
+    ok: true,
+    value,
+  };
+}
+
+function isAgentConfigurationV2(value) {
+  if (!hasExactKeys(value, [
+    "schema_version",
+    "identity",
+    "context",
+    "instructions",
+    "objectives",
+    "voice",
+    "workflows",
+    "template_variables",
+  ]) || value.schema_version !== AGENT_CONFIGURATION_V2_SCHEMA_VERSION) {
+    return false;
+  }
+  const { template_variables: templateVariables, ...configurationV1 } = value;
+  const { workspace_id: _workspaceId, agent_type: _agentType,
+    lifecycle_status: _lifecycleStatus, ...identityV1 } = configurationV1.identity || {};
+  const supportedLifecycleStatuses = new Set(["draft", "active", "archived"]);
+  return isAgentConfigurationV1({
+    ...configurationV1,
+    identity: identityV1,
+    schema_version: AGENT_CONFIGURATION_SCHEMA_VERSION,
+  }) && isAgentConfigurationV2WithinLimits(value) &&
+    (value.identity.lifecycle_status === null || supportedLifecycleStatuses.has(value.identity.lifecycle_status)) &&
+    validateTemplateVariables(templateVariables).ok;
+}
+
+function digestAgentConfiguration(configuration) {
+  if (!isAgentConfigurationV1(configuration) && !isAgentConfigurationV2(configuration)) {
+    return null;
+  }
+  try {
+    return `sha256:${crypto.createHash("sha256")
+      .update(JSON.stringify(canonicalize(configuration)), "utf8")
+      .digest("hex")}`;
+  } catch (_) {
+    return null;
+  }
+}
+
 module.exports = {
   AGENT_CONFIGURATION_SCHEMA_VERSION,
+  AGENT_CONFIGURATION_V2_SCHEMA_VERSION,
   buildCustomerAgentConfiguration,
   buildLegacyCallTemplateAgentConfiguration,
+  digestAgentConfiguration,
   isAgentConfigurationV1,
+  isAgentConfigurationV2,
+  upgradeAgentConfigurationV1ToV2,
   withCustomerAgentConfiguration,
 };

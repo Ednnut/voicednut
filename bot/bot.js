@@ -41,6 +41,7 @@ const {
 } = require("./utils/actions");
 const { normalizeReply, logCommandError } = require("./utils/ui");
 const { formatSpekoMetricsMessage, formatSpekoUsageMessage } = require("./utils/spekoUsage");
+const { getAdminTokenForTelegramUser } = require("./utils/releaseApprovalApi");
 const {
   getAccessProfile,
   getCapabilityForCommand,
@@ -820,7 +821,13 @@ bot.on("callback_query:data", async (ctx) => {
         return;
       }
       try {
-        const headers = { "x-admin-token": config.admin?.apiToken };
+        const headers = {
+          "x-admin-token": getAdminTokenForTelegramUser(
+            config.admin?.namedApiTokensByTelegramUserId,
+            ctx.from?.id,
+            config.admin?.apiToken,
+          ),
+        };
         const response = await httpClient.post(
           ctx,
           `${config.apiUrl}/admin/call-jobs/dlq/${Number(dlqId)}/reconcile/speko`,

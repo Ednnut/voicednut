@@ -886,7 +886,7 @@ function CallCommandPageContent() {
     setCallConsoleError('');
 
     try {
-      const [detailsPayload, statusPayload] = await Promise.all([
+      const [detailsPayload, statusPayload, timelinePayload] = await Promise.all([
         invokeAction<Record<string, unknown>>(
           DASHBOARD_ACTION_CONTRACTS.CALLS_GET,
           { call_sid: normalizedSid },
@@ -895,11 +895,22 @@ function CallCommandPageContent() {
           DASHBOARD_ACTION_CONTRACTS.CALLS_EVENTS,
           { call_sid: normalizedSid },
         ),
+        invokeAction<Record<string, unknown>>(
+          DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE,
+          { call_sid: normalizedSid, limit: 25, offset: 0 },
+        ).catch(() => null),
       ]);
 
       const detailsRecord = toOptionalRecord(detailsPayload?.call) || toOptionalRecord(detailsPayload);
       const statusRecord = toOptionalRecord(statusPayload);
-      const recentStates = toEventRows(statusRecord?.recent_states);
+      const timelineStates = toEventRows(timelinePayload?.events).map((event) => ({
+        ...event,
+        id: event.event_id,
+        state: event.event_type,
+      }));
+      const recentStates = timelineStates.length > 0
+        ? timelineStates
+        : toEventRows(statusRecord?.recent_states);
       const notificationRows = toEventRows(statusRecord?.notification_status);
       const liveSnapshot = toOptionalRecord(statusRecord?.live_console);
 

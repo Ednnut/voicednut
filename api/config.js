@@ -2,6 +2,7 @@ require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
 const { isSpekoWebhookSecret } = require("./providers/telephony/spekoWebhookSecurity");
+const { parseNamedAdminScopes, parseNamedAdminTokens } = require("./security/namedAdminTokens");
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -537,20 +538,21 @@ const spekoAgentVersion = spekoAgentVersionRaw
 const apiSecret = readEnv("API_SECRET");
 const adminApiToken = apiSecret || readEnv("ADMIN_API_TOKEN");
 function parseAdminUserTokens(rawValue) {
-  if (!rawValue) return {};
-  try {
-    const parsed = JSON.parse(rawValue);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(Object.entries(parsed).filter(([actor, token]) =>
-      /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(actor) &&
-      typeof token === "string" && token.length >= 32,
-    ));
-  } catch (_) {
-    console.warn('ADMIN_API_USER_TOKENS must be a JSON object of actor IDs to tokens');
-    return {};
+  const result = parseNamedAdminTokens(rawValue, { sharedToken: adminApiToken });
+  if (result.rejected) {
+    console.warn(`ADMIN_API_USER_TOKENS rejected ${result.rejected} invalid, duplicate, or shared-token entr${result.rejected === 1 ? "y" : "ies"}`);
   }
+  return result.tokens;
 }
 const adminUserTokens = parseAdminUserTokens(readEnv("ADMIN_API_USER_TOKENS"));
+function parseAdminUserScopes(rawValue) {
+  const result = parseNamedAdminScopes(rawValue, { allowedActors: Object.keys(adminUserTokens) });
+  if (result.rejected) {
+    console.warn(`ADMIN_API_USER_SCOPES rejected ${result.rejected} invalid or unknown actor entr${result.rejected === 1 ? "y" : "ies"}`);
+  }
+  return result.scopes;
+}
+const adminUserScopes = parseAdminUserScopes(readEnv("ADMIN_API_USER_SCOPES"));
 const complianceModeRaw = (
   readEnv("CONFIG_COMPLIANCE_MODE") || "safe"
 ).toLowerCase();
@@ -630,6 +632,9 @@ const customerStagingCallsEnabled =
   Number.isFinite(spekoMaxDurationSeconds) &&
   spekoMaxDurationSeconds >= 30 &&
   spekoMaxDurationSeconds <= 300;
+const customerStagingKnowledgeToolsEnabled =
+  customerStagingCallsEnabled &&
+  readBooleanEnv("CUSTOMER_STAGING_KNOWLEDGE_TOOLS_ENABLED", false);
 const miniAppAllowUnknownUsers = readBooleanEnv("MINI_APP_ALLOW_UNKNOWN_USERS", false);
 const miniAppSessionTtlSeconds = Number(
   readEnv("MINI_APP_SESSION_TTL_SECONDS") || "900",
@@ -1616,6 +1621,7 @@ module.exports = {
     registrationEnabled: customerRegistrationEnabled,
     stagingCalls: {
       enabled: customerStagingCallsEnabled,
+      knowledgeToolsEnabled: customerStagingKnowledgeToolsEnabled,
       allowedNumbers: customerStagingCallNumbersValid
         ? customerStagingCallNumbers
         : [],
@@ -1654,6 +1660,8 @@ module.exports = {
   admin: {
     apiToken: adminApiToken,
     userTokens: adminUserTokens,
+    userScopes: adminUserScopes,
+    namedScopesEnforced: String(readEnv("ADMIN_NAMED_SCOPES_ENFORCED") || "false").toLowerCase() === "true",
   },
   compliance: {
     mode: complianceMode,

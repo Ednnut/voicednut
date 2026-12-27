@@ -22,11 +22,12 @@ function get(db, sql, params = []) {
 describe("stale call job quarantine", () => {
   let db;
   let dbPath;
+  let backupPath;
   let otherDb;
 
-  async function openDatabase() {
+  async function openDatabase(databasePath = dbPath) {
     const instance = new Database();
-    instance.dbPath = dbPath;
+    instance.dbPath = databasePath;
     await instance.initialize();
     return instance;
   }
@@ -36,6 +37,7 @@ describe("stale call job quarantine", () => {
       os.tmpdir(),
       `voicednut-call-job-recovery-${Date.now()}-${Math.random()}.sqlite`,
     );
+    backupPath = `${dbPath}.backup`;
     db = await openDatabase();
   });
 
@@ -44,9 +46,68 @@ describe("stale call job quarantine", () => {
       if (instance?.db) await new Promise((resolve) => instance.db.close(() => resolve()));
     }
     otherDb = null;
-    for (const suffix of ["", "-wal", "-shm"]) {
-      try { fs.unlinkSync(`${dbPath}${suffix}`); } catch (_) {}
+    for (const basePath of [dbPath, backupPath]) {
+      for (const suffix of ["", "-wal", "-shm"]) {
+        try { fs.unlinkSync(`${basePath}${suffix}`); } catch (_) {}
+      }
     }
+  });
+
+  it("recovers a durable due job after the database is reopened", async () => {
+    const payload = {
+      number: "+12015550123",
+      idempotency_key: "restart-recovery-call-0001",
+    };
+    const jobId = await db.createCallJob(
+      "outbound_call",
+      payload,
+      new Date(Date.now() - 1000).toISOString(),
+    );
+    await new Promise((resolve, reject) => {
+      db.db.close((error) => error ? reject(error) : resolve());
+    });
+    db.db = null;
+    db = await openDatabase();
+
+    const claimed = await db.claimDueCallJobs(1);
+    assert.equal(claimed.length, 1);
+    assert.equal(claimed[0].id, jobId);
+    assert.deepEqual(JSON.parse(claimed[0].payload), payload);
+    assert.equal(claimed[0].status, "pending");
+    assert.equal(claimed[0].attempts, 1);
+  });
+
+  it("restores a SQLite backup with due job payload and idempotency intact", async () => {
+    const payload = {
+      number: "+12015550123",
+      idempotency_key: "backup-recovery-call-0001",
+    };
+    const jobId = await db.createCallJob(
+      "outbound_call",
+      payload,
+      new Date(Date.now() - 1000).toISOString(),
+    );
+
+    const backup = db.db.backup(backupPath);
+    await new Promise((resolve, reject) => {
+      backup.step(-1, (error) => error ? reject(error) : resolve());
+    });
+    await new Promise((resolve, reject) => {
+      backup.finish((error) => error ? reject(error) : resolve());
+    });
+    await new Promise((resolve, reject) => {
+      db.db.close((error) => error ? reject(error) : resolve());
+    });
+    db.db = null;
+    db = await openDatabase(backupPath);
+
+    const claimed = await db.claimDueCallJobs(1);
+    assert.equal(claimed.length, 1);
+    assert.equal(claimed[0].id, jobId);
+    assert.deepEqual(JSON.parse(claimed[0].payload), payload);
+    assert.equal(claimed[0].status, "pending");
+    assert.equal(claimed[0].attempts, 1);
+    assert.deepEqual(await db.claimDueCallJobs(1), []);
   });
 
   it("moves only stale running jobs into review without making them runnable", async () => {

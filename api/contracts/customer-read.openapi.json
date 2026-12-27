@@ -1,0 +1,238 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut customer read API",
+    "version": "1.0.0",
+    "description": "Contract snapshot for the existing tenant-scoped customer call reads. The current URL space is not path-versioned; this document version identifies the contract snapshot and does not imply a /v1 route."
+  },
+  "servers": [
+    { "url": "/api/customer", "description": "Existing customer API mount" }
+  ],
+  "security": [{ "customerBearer": [] }],
+  "paths": {
+    "/calls": {
+      "get": {
+        "operationId": "listCustomerCalls",
+        "summary": "List calls in the authenticated workspace",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Workspace calls ordered newest first.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallListResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/usage": {
+      "get": {
+        "operationId": "getCustomerWorkspaceUsage",
+        "summary": "Read call usage totals for the authenticated workspace",
+        "responses": {
+          "200": {
+            "description": "Call counts and duration by workspace and agent revision. This response contains no monetary charges or provider cost attribution.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsageResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/calls/{callSid}/transcript": {
+      "get": {
+        "operationId": "getCustomerCallTranscript",
+        "summary": "Read an owned call transcript",
+        "parameters": [{ "$ref": "#/components/parameters/CallSid" }],
+        "responses": {
+          "200": {
+            "description": "Transcript turns for a call in the authenticated workspace.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TranscriptResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/calls/{callSid}/recording": {
+      "get": {
+        "operationId": "getCustomerCallRecordingMetadata",
+        "summary": "Read recording availability metadata for an owned call",
+        "parameters": [{ "$ref": "#/components/parameters/CallSid" }],
+        "responses": {
+          "200": {
+            "description": "Sanitized recording status and duration; no recording URL is returned.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RecordingMetadataResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "customerBearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" }
+    },
+    "parameters": {
+      "CallSid": {
+        "name": "callSid",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Customer authentication is required.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Forbidden": {
+        "description": "The authenticated customer cannot access this operation.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "NotFound": {
+        "description": "The call does not exist in the authenticated workspace.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "InternalError": {
+        "description": "The read could not be completed.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    },
+    "schemas": {
+      "RequestId": { "type": ["string", "null"] },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["success", "error", "message", "request_id"],
+        "properties": {
+          "success": { "const": false },
+          "error": { "type": "string" },
+          "message": { "type": "string" },
+          "request_id": { "$ref": "#/components/schemas/RequestId" }
+        },
+        "additionalProperties": true
+      },
+      "CallSummary": {
+        "type": "object",
+        "required": ["call_sid", "phone_number", "status", "direction", "created_at", "started_at", "ended_at", "duration", "call_summary", "customer_agent_id", "customer_agent_version_id", "agent_name"],
+        "properties": {
+          "call_sid": { "type": "string" },
+          "phone_number": { "type": ["string", "null"] },
+          "status": { "type": "string" },
+          "direction": { "type": ["string", "null"] },
+          "created_at": { "type": ["string", "null"] },
+          "started_at": { "type": ["string", "null"] },
+          "ended_at": { "type": ["string", "null"] },
+          "duration": { "type": ["number", "null"] },
+          "call_summary": { "type": ["string", "null"] },
+          "customer_agent_id": { "type": ["string", "null"] },
+          "customer_agent_version_id": { "type": ["string", "null"] },
+          "agent_name": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "CallListResponse": {
+        "type": "object",
+        "required": ["success", "calls", "request_id"],
+        "properties": {
+          "success": { "const": true },
+          "calls": { "type": "array", "items": { "$ref": "#/components/schemas/CallSummary" } },
+          "request_id": { "$ref": "#/components/schemas/RequestId" }
+        },
+        "additionalProperties": false
+      },
+      "AgentVersionUsage": {
+        "type": "object",
+        "required": ["agent_id", "agent_name", "agent_version_id", "version_number", "total_calls", "completed_calls", "total_duration_seconds"],
+        "properties": {
+          "agent_id": { "type": ["string", "null"] },
+          "agent_name": { "type": ["string", "null"] },
+          "agent_version_id": { "type": ["string", "null"] },
+          "version_number": { "type": ["integer", "null"], "minimum": 1 },
+          "total_calls": { "type": "integer", "minimum": 0 },
+          "completed_calls": { "type": "integer", "minimum": 0 },
+          "total_duration_seconds": { "type": "number", "minimum": 0 }
+        },
+        "additionalProperties": false
+      },
+      "WorkspaceUsage": {
+        "type": "object",
+        "required": ["total_calls", "completed_calls", "total_duration_seconds", "by_agent_version"],
+        "properties": {
+          "total_calls": { "type": "integer", "minimum": 0 },
+          "completed_calls": { "type": "integer", "minimum": 0 },
+          "total_duration_seconds": { "type": "number", "minimum": 0 },
+          "by_agent_version": { "type": "array", "items": { "$ref": "#/components/schemas/AgentVersionUsage" } }
+        },
+        "additionalProperties": false
+      },
+      "UsageResponse": {
+        "type": "object",
+        "required": ["success", "usage", "request_id"],
+        "properties": {
+          "success": { "const": true },
+          "usage": { "$ref": "#/components/schemas/WorkspaceUsage" },
+          "request_id": { "$ref": "#/components/schemas/RequestId" }
+        },
+        "additionalProperties": false
+      },
+      "TranscriptTurn": {
+        "type": "object",
+        "required": ["id", "speaker", "message", "interaction_count", "timestamp"],
+        "properties": {
+          "id": { "type": "integer" },
+          "speaker": { "type": "string" },
+          "message": { "type": "string" },
+          "interaction_count": { "type": ["integer", "null"] },
+          "timestamp": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "TranscriptResponse": {
+        "type": "object",
+        "required": ["success", "call_sid", "transcript", "request_id"],
+        "properties": {
+          "success": { "const": true },
+          "call_sid": { "type": "string" },
+          "transcript": { "type": "array", "items": { "$ref": "#/components/schemas/TranscriptTurn" } },
+          "request_id": { "$ref": "#/components/schemas/RequestId" }
+        },
+        "additionalProperties": false
+      },
+      "RecordingMetadata": {
+        "type": "object",
+        "required": ["status", "available", "duration_ms"],
+        "properties": {
+          "status": { "enum": ["pending", "processing", "ready", "failed", "not_recorded"] },
+          "available": { "type": "boolean" },
+          "duration_ms": { "type": ["number", "null"], "minimum": 0, "maximum": 14400000 }
+        },
+        "additionalProperties": false
+      },
+      "RecordingMetadataResponse": {
+        "type": "object",
+        "required": ["success", "recording", "request_id"],
+        "properties": {
+          "success": { "const": true },
+          "recording": { "$ref": "#/components/schemas/RecordingMetadata" },
+          "request_id": { "$ref": "#/components/schemas/RequestId" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

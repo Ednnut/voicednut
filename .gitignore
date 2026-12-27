@@ -36,6 +36,10 @@ tests/
 bot/tests/*
 !bot/tests/callCommand.test.js
 !bot/tests/agentFlows.test.js
+!bot/tests/operatorReadinessApi.test.js
+!bot/tests/operatorReadinessContract.test.js
+!bot/tests/callTimelineApi.test.js
+!bot/tests/callLogApi.test.js
 
 # Local overrides/secrets
 *.local

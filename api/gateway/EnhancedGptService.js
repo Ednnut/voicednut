@@ -25,6 +25,38 @@ function stableHash(value) {
   return crypto.createHash('sha256').update(body).digest('hex');
 }
 
+const GPT_LOG_STRING_KEYS = new Set([
+  'code', 'error_code', 'reason_code', 'provider', 'model', 'runtime',
+  'stage', 'phase', 'direction', 'status', 'mode',
+]);
+const GPT_LOG_NUMBER_KEYS = new Set([
+  'count', 'tool_count', 'tool_depth', 'max_tool_loops', 'duration_ms', 'elapsed_ms',
+  'ttfb_ms', 'rtt_ms', 'input_chars', 'output_chars', 'tool_exec_total',
+  'tool_exec_failed', 'failure_rate', 'status_code',
+]);
+const GPT_LOG_BOOLEAN_KEYS = new Set(['success', 'fallback', 'cache_hit', 'sanitized']);
+
+function sanitizeGptLogPayload(payload = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
+  const sanitized = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (GPT_LOG_STRING_KEYS.has(key) && typeof value === 'string' &&
+        /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(value)) {
+      sanitized[key] = value;
+    } else if (GPT_LOG_NUMBER_KEYS.has(key) && typeof value === 'number' && Number.isFinite(value)) {
+      sanitized[key] = value;
+    } else if (GPT_LOG_BOOLEAN_KEYS.has(key) && typeof value === 'boolean') {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
+function safeErrorCode(error) {
+  const code = typeof error?.code === 'string' ? error.code.trim() : '';
+  return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(code) ? code : 'operation_failed';
+}
+
 const LEGACY_ESCALATION_TOOL_FALLBACKS = Object.freeze({
   route_to_agent: 'route_to_agent',
   routetoagent: 'route_to_agent',
@@ -253,7 +285,7 @@ class EnhancedGptService extends EventEmitter {
 
     console.log('🎭 Enhanced GPT Service initialized with adaptive capabilities'.green);
     if (this.isCustomConfiguration) {
-      console.log(`Custom prompt preview: ${this.baseSystemPrompt.substring(0, 100)}...`.cyan);
+      console.log('Custom GPT configuration loaded');
     }
   }
 
@@ -328,7 +360,7 @@ class EnhancedGptService extends EventEmitter {
     this.personalityEngine.setPersonaContext({ domain: profile.name });
     this.systemPrompt = this.composeSystemPrompt();
     this.updateSystemPromptWithPersonality(this.personalityPrompt);
-    console.log(`💪 Call profile set: ${this.currentProfileName}`.blue);
+    console.log('Call profile updated');
   }
 
   setResponsePolicyGate(policyGate = null) {
@@ -653,12 +685,14 @@ class EnhancedGptService extends EventEmitter {
   }
 
   logEvent(eventName, payload = {}) {
-    const traceId = this.executionContext.traceId || this.callSid || 'n/a';
+    const traceId = String(this.executionContext.traceId || this.callSid || 'n/a')
+      .replace(/[^A-Za-z0-9._:-]/g, '')
+      .slice(0, 128) || 'n/a';
     const body = {
       trace_id: traceId,
       call_sid: this.callSid || null,
-      event: eventName,
-      ...payload
+      event: String(eventName || 'unknown_event').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64) || 'unknown_event',
+      ...sanitizeGptLogPayload(payload),
     };
     console.log('gpt_event', body);
   }
@@ -832,7 +866,7 @@ class EnhancedGptService extends EventEmitter {
     try {
       return JSON.parse(raw);
     } catch (error) {
-      console.log('Warning: Double function arguments returned by OpenRouter:', raw);
+      console.warn('gpt_tool_arguments_invalid', { code: 'json_parse_failed', raw_length: raw.length });
       if (raw.indexOf('{') !== raw.lastIndexOf('{')) {
         const start = raw.indexOf('{');
         const end = raw.lastIndexOf('}');
@@ -1873,7 +1907,7 @@ class EnhancedGptService extends EventEmitter {
       }
       
       if (adaptation.personalityChanged) {
-        console.log(`🎭 Personality: ${adaptation.previousPersonality} → ${adaptation.currentPersonality}`.magenta);
+        console.log('Personality adaptation completed');
         
         // Update system prompt with new personality
         this.updateSystemPromptWithPersonality(adaptation.adaptedPrompt);
@@ -1904,7 +1938,7 @@ class EnhancedGptService extends EventEmitter {
         urgency: adaptation.analysis?.urgency || adaptation.context?.urgencyLevel || 'normal'
       });
 
-      console.log(`🎯 Current: ${adaptation.currentPersonality} | Mood: ${adaptation.context.customerMood}`.cyan);
+      console.log('Personality context updated');
       this.logEvent('persona_adapted', {
         personality: adaptation.currentPersonality,
         mood: adaptation.context.customerMood,
@@ -1966,9 +2000,9 @@ class EnhancedGptService extends EventEmitter {
     };
     const handleFailure = (err) => {
       clearTimers();
-      console.error('GPT completion error:', err);
+      console.error('gpt_completion_failed', { code: safeErrorCode(err) });
       this.logEvent('completion_failed', {
-        error: err?.message || 'unknown_error',
+        error_code: safeErrorCode(err),
         model: currentModel
       });
       this.emit('gpterror', err);
@@ -2192,8 +2226,7 @@ class EnhancedGptService extends EventEmitter {
                 tool: planned.name,
                 metadata: execution.metadata || {}
               });
-              console.log(`🔧 Executed dynamic function: ${planned.name}`.green);
-              console.log('🧰 Tool envelope:', execution.metadata);
+              console.log('gpt_tool_execution_completed');
             }
 
             if (planned.name === 'collect_digits' || planned.name === 'collect_multiple_digits') {
@@ -2376,7 +2409,7 @@ class EnhancedGptService extends EventEmitter {
     this.userContext.push({'role': 'assistant', 'content': finalAssistantText});
     this.addToPhaseWindow({ role: 'assistant', content: finalAssistantText });
     
-    console.log(`🧠 Context: ${this.userContext.length} | Personality: ${this.personalityEngine.currentPersonality} | Functions: ${Object.keys(this.availableFunctions).length}`.green);
+    console.log(`GPT context updated | items: ${this.userContext.length} | functions: ${Object.keys(this.availableFunctions).length}`.green);
 
     // Record latency metrics
     const finishedAt = Date.now();
@@ -2560,7 +2593,7 @@ class EnhancedGptService extends EventEmitter {
         manual: true
       });
 
-      console.log(`🎭 Manually switched personality: ${oldPersonality} → ${personalityName}`.yellow);
+      console.log('Personality switched manually');
       
       return {
         success: true,
@@ -2569,7 +2602,7 @@ class EnhancedGptService extends EventEmitter {
         adaptedPrompt: adaptedPrompt
       };
     } else {
-      console.log(`❌ Unknown personality: ${personalityName}`.red);
+      console.log('Unknown personality selection rejected');
       return { success: false, error: 'Unknown personality' };
     }
   }
@@ -2584,7 +2617,7 @@ class EnhancedGptService extends EventEmitter {
     this.availableFunctions[registered.tool.function.name] = implementation;
     this.toolRegistry.set(registered.tool.function.name, registered.meta);
     
-    console.log(`🔧 Added dynamic function: ${registered.tool.function.name}`.green);
+    console.log('Dynamic function added');
   }
 
   // Remove dynamic function
@@ -2593,7 +2626,7 @@ class EnhancedGptService extends EventEmitter {
     delete this.availableFunctions[functionName];
     this.toolRegistry.delete(functionName);
     
-    console.log(`🔧 Removed dynamic function: ${functionName}`.yellow);
+    console.log('Dynamic function removed');
   }
 
   // Get function usage statistics
@@ -2703,11 +2736,11 @@ class EnhancedGptService extends EventEmitter {
 
     try {
       const result = await this.availableFunctions[functionName](args);
-      console.log(`🧪 Test result for ${functionName}:`, result);
+      console.log('gpt_dynamic_function_test_completed');
       return { success: true, result: result };
     } catch (error) {
-      console.error(`❌ Test failed for ${functionName}:`, error);
-      return { success: false, error: error.message };
+      console.error('gpt_dynamic_function_test_failed', { code: safeErrorCode(error) });
+      return { success: false, error: 'Function test failed' };
     }
   }
 
@@ -2766,4 +2799,4 @@ class EnhancedGptService extends EventEmitter {
   }
 }
 
-module.exports = { EnhancedGptService };
+module.exports = { EnhancedGptService, sanitizeGptLogPayload };

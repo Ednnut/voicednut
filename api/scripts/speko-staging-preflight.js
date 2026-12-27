@@ -31,7 +31,12 @@ function buildSpekoStagingPreflight(options = {}) {
   const speko = options.speko || {};
   const server = options.server || {};
   const adminApiToken = String(options.adminApiToken || env.ADMIN_API_TOKEN || env.API_SECRET || "").trim();
-  const apiOrigin = safeOrigin(speko.baseUrl, ["https:"]);
+  const configuredProviderApiOrigin = safeOrigin(env.SPEKO_BASE_URL, ["https:"]);
+  const resolvedProviderApiOrigin = safeOrigin(speko.baseUrl, ["https:"]);
+  const apiOrigin = configuredProviderApiOrigin &&
+    configuredProviderApiOrigin === resolvedProviderApiOrigin
+    ? configuredProviderApiOrigin
+    : null;
   const stagingApiOrigin = safeOrigin(env.SPEKO_STAGING_API_BASE_URL, ["https:"]);
   const httpOrigin = safeOrigin(server.publicHttpBaseUrl, ["https:"]);
   const wsOrigin = safeOrigin(server.publicWsBaseUrl, ["wss:"]);
@@ -59,7 +64,7 @@ function buildSpekoStagingPreflight(options = {}) {
     check("api_key", String(speko.apiKey || "").trim() ? "pass" : "fail", String(speko.apiKey || "").trim() ? "configured; value redacted" : "SPEKO_API_KEY is missing"),
     check("agent_id", String(speko.agentId || "").trim() ? "pass" : "fail", String(speko.agentId || "").trim() ? "configured; value redacted" : "SPEKO_AGENT_ID is missing"),
     check("admin_api_token", adminApiToken ? "pass" : "fail", adminApiToken ? "configured; value redacted" : "ADMIN_API_TOKEN/API_SECRET is missing for the existing admin preflight routes"),
-    check("api_base_url", apiOrigin ? "pass" : "fail", apiOrigin ? "HTTPS origin is syntactically valid" : "SPEKO_BASE_URL must be an HTTPS origin"),
+    check("api_base_url", apiOrigin ? "pass" : "fail", apiOrigin ? "explicit provider HTTPS origin matches the resolved adapter origin" : "SPEKO_BASE_URL must be explicitly configured as the provider-approved HTTPS origin used by the adapter"),
     check("voicednut_staging_api_origin", stagingApiOrigin ? "pass" : "fail", stagingApiOrigin ? "HTTPS origin is syntactically valid" : "SPEKO_STAGING_API_BASE_URL must be the HTTPS origin of the non-production Voicednut API"),
     check("http_callback_origin", httpOrigin ? "pass" : "fail", httpOrigin ? "HTTPS origin is configured" : "PUBLIC_HTTP_BASE_URL is missing or invalid"),
     check("websocket_origin", wsOrigin ? "pass" : "fail", wsOrigin ? "WSS origin is configured" : "PUBLIC_WS_BASE_URL is missing or invalid"),

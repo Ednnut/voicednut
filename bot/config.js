@@ -18,6 +18,7 @@ if (missing.length > 0) {
 const apiSecret = process.env.API_SECRET;
 const adminApiToken = apiSecret || process.env.ADMIN_API_TOKEN;
 const apiHmacSecret = apiSecret || process.env.API_HMAC_SECRET;
+const { parseNamedAdminTokens } = require('../api/security/namedAdminTokens');
 if (!adminApiToken || !apiHmacSecret) {
   console.error('❌ Bot environment is missing API credentials. Set API_SECRET (preferred) or both ADMIN_API_TOKEN + API_HMAC_SECRET.');
   process.exit(1);
@@ -25,17 +26,14 @@ if (!adminApiToken || !apiHmacSecret) {
 
 const scriptsApiUrl = process.env.SCRIPTS_API_URL || process.env.TEMPLATES_API_URL || process.env.API_URL;
 function parseTelegramNamedAdminTokens(rawValue) {
-  if (!rawValue) return {};
-  try {
-    const parsed = JSON.parse(rawValue);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return Object.fromEntries(Object.entries(parsed).filter(([telegramUserId, token]) =>
-      /^\d{1,20}$/.test(telegramUserId) && typeof token === 'string' && token.length >= 32,
-    ));
-  } catch (_error) {
-    console.warn('TELEGRAM_ADMIN_API_USER_TOKENS must be a JSON object mapping Telegram user IDs to named admin tokens');
-    return {};
+  const result = parseNamedAdminTokens(rawValue, {
+    actorPattern: /^\d{1,20}$/,
+    sharedToken: adminApiToken,
+  });
+  if (result.rejected) {
+    console.warn(`TELEGRAM_ADMIN_API_USER_TOKENS rejected ${result.rejected} invalid, duplicate, or shared-token entr${result.rejected === 1 ? 'y' : 'ies'}`);
   }
+  return result.tokens;
 }
 const namedAdminTokensByTelegramUserId = parseTelegramNamedAdminTokens(
   process.env.TELEGRAM_ADMIN_API_USER_TOKENS,

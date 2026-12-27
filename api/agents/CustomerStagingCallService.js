@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("crypto");
+const { digestAgentConfiguration } = require("./agentConfiguration");
 const { resolveTemplatePreview } = require("./templateVariables");
 
 function queryOne(db, sql, values = []) {
@@ -199,6 +200,15 @@ class CustomerStagingCallService {
       );
     }
 
+    if (!["reserved", "uncertain", "submitted", "completed"].includes(existingUsageStatus)) {
+      return errorResult(
+        503,
+        "customer_call_outcome_unknown",
+        "The saved call outcome could not be verified; retry with the same Idempotency-Key",
+        requestId,
+      );
+    }
+
     if (["submitted", "completed"].includes(existingUsageStatus)) {
       try {
         const existingCall = await queryOne(this.getRawDatabase(), `
@@ -261,7 +271,9 @@ class CustomerStagingCallService {
           customer_agent_id: agent.id,
           customer_agent_version_id: reservation.row.customer_agent_version_id || null,
           agent_configuration_snapshot: agent.agent_configuration,
+          agent_configuration_digest: digestAgentConfiguration(agent.agent_configuration),
           customer_user_id: userId,
+          customer_retry_requires_existing_idempotency: reservation.reserved !== true,
         },
       });
       providerAccepted = true;

@@ -1,4 +1,4 @@
-const twilio = require("twilio");
+const { TwilioVoiceAdapter } = require("./telephony/TwilioVoiceAdapter");
 const fetch = require("node-fetch");
 const { Vonage } = require("@vonage/server-sdk");
 const {
@@ -688,20 +688,12 @@ async function runTwilioCredentialCheck(channel, config, options = {}) {
   }
 
   try {
-    const client = twilio(config.twilio.accountSid, config.twilio.authToken);
-    const account = await runWithTimeout(
-      client.api.v2010.accounts(config.twilio.accountSid).fetch(),
-      {
-        timeoutMs: options.timeoutMs,
-        label: "provider_preflight_twilio_auth_probe",
-        timeoutCode: "twilio_auth_probe_timeout",
-        logger: console,
-        meta: {
-          provider: "twilio",
-          scope: "provider_preflight",
-        },
-      },
-    );
+    const adapter = new TwilioVoiceAdapter({
+      accountSid: config.twilio.accountSid,
+      authToken: config.twilio.authToken,
+      requestTimeoutMs: options.timeoutMs,
+    });
+    const account = await adapter.fetchAccount(options.timeoutMs);
     if (!account?.sid) {
       return {
         status: CHECK_STATUS.FAIL,

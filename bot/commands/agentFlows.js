@@ -717,6 +717,7 @@ function createAgentFlowsMenu({
               [selectedFinding.key],
               snapshotFingerprint,
               Number(profile?.version_number ?? profile?.versionNumber),
+              ctx.from?.id,
             );
             selectedFinding.isAddressed = true;
           } catch (error) {
@@ -917,6 +918,7 @@ function createAgentFlowsMenu({
         { [selectedField.field]: value },
         'manual_draft_edit',
         expectedDraftVersion,
+        ctx.from?.id,
       );
       const changedFields = describeChangedFields(draft?.changed_fields || [selectedField.field]);
       await ctx.reply(`✅ Saved ${selectedField.label.toLowerCase()} to a Speko draft${Number.isInteger(Number(draft?.draft_version_number)) ? ` (draft v${draft.draft_version_number})` : ''}. Draft changes: ${changedFields}. The live agent was not changed.`);
@@ -1027,7 +1029,7 @@ function createAgentFlowsMenu({
         target: targetRecord.status,
         version_number: targetRecord.version,
         outcome: outcomeSelection.id,
-      });
+      }, ctx.from?.id);
       if (!report?.report_id) {
         await ctx.reply('Speko evaluation report was submitted but returned no report ID. Refresh report history before recording it again.');
         return;
@@ -1296,6 +1298,7 @@ function createAgentFlowsMenu({
         template.settings,
         'template_import',
         getDraftVersion(summary),
+        ctx.from?.id,
       );
       const draftVersion = Number(draft?.draft_version_number);
       await ctx.reply(`✅ Applied ${Object.keys(template.settings).join(', ')} to the draft${Number.isSafeInteger(draftVersion) && draftVersion > 0 ? ` v${draftVersion}` : ''}. The live agent was not changed.`);
@@ -1678,7 +1681,7 @@ function createAgentFlowsMenu({
     const agentId = safeAgentId(agent);
     let releasePreview;
     try {
-      releasePreview = await previewAgentRelease(agentId);
+      releasePreview = await previewAgentRelease(agentId, ctx.from?.id);
       ensureActive();
     } catch (error) {
       rethrowIfCancelled(error);
@@ -2514,7 +2517,7 @@ function createAgentFlowsMenu({
       if (action.id === 'refresh') await refresh();
       if (action.id === 'reconcile') {
         try {
-          const result = await reconcileReleaseOperation(agentId, releaseId, operationId);
+          const result = await reconcileReleaseOperation(agentId, releaseId, operationId, ctx.from?.id);
           ensureActive();
           releaseOperation = result?.operation || null;
           await ctx.reply(`Release operation reconciliation: ${escape(releaseOperation?.reconciliation_outcome || releaseOperation?.status || 'unresolved')}.`);
@@ -2635,7 +2638,7 @@ function createAgentFlowsMenu({
         ...(draft?.has_draft === true && Number.isSafeInteger(Number(draft.draft_version_number))
           ? { observed_draft_version: Number(draft.draft_version_number) }
           : {}),
-      });
+      }, ctx.from?.id);
       ensureActive();
       await ctx.reply(outcome.id === 'unresolved'
         ? 'Reconciliation outcome saved as unresolved. Do not retry the provider operation.'
@@ -2726,7 +2729,7 @@ function createAgentFlowsMenu({
 
     let releasePreview;
     try {
-      releasePreview = await previewAgentRelease(agentId);
+      releasePreview = await previewAgentRelease(agentId, ctx.from?.id);
       ensureActive();
       if (!releasePreview?.release_id || releasePreview.preview?.risk === 'blocking') {
         await ctx.reply(`Deployment blocked by release preview: ${escape(releasePreview?.preview?.issues?.map((issue) => issue.code).join(', ') || 'release is not ready')}.`);
@@ -2865,7 +2868,7 @@ function createAgentFlowsMenu({
         await ctx.reply('Script bindings changed during review. No deployment was made; review the impact and confirm again.');
         return;
       }
-      const currentReleaseReview = await revalidateAgentRelease(agentId, releasePreview.release_id);
+      const currentReleaseReview = await revalidateAgentRelease(agentId, releasePreview.release_id, ctx.from?.id);
       ensureActive();
       if (currentReleaseReview?.review_valid !== true) {
         await ctx.reply('Release dependencies or draft changed during review. Deployment was blocked; create a fresh preview and review the changes again.');
@@ -2878,7 +2881,7 @@ function createAgentFlowsMenu({
         confirm_live_deploy: agentId,
         confirmed_draft_version_number: version,
         release_gate: releaseGate,
-      });
+      }, ctx.from?.id);
       const deployment = await (typeof conversation.external === 'function'
         ? conversation.external(deploymentTask)
         : deploymentTask());
@@ -3008,7 +3011,7 @@ function createAgentFlowsMenu({
       const rollbackTask = () => rollbackAgent(agentId, {
         confirm_live_rollback: phrase,
         target_version_number: targetVersion,
-      });
+      }, ctx.from?.id);
       const rollback = await (typeof conversation.external === 'function'
         ? conversation.external(rollbackTask)
         : rollbackTask());

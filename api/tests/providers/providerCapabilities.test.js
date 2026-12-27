@@ -62,4 +62,25 @@ describe("provider capability registry", () => {
     ]);
     assert.deepEqual(plan.attempt_order, ["twilio"]);
   });
+
+  it("blocks Plivo and Vonage before dialing when they lack a required capability", () => {
+    const plan = resolveProviderExecutionOrder({
+      channel: "call",
+      providers: ["plivo", "vonage"],
+      readiness: { plivo: true, vonage: true },
+      requestedFlow: "outbound_voice",
+      requiredCapabilities: ["transfer"],
+      failoverEnabled: false,
+    });
+
+    assert.deepEqual(plan.blocked_providers.map(({ provider, reason, capability }) => ({
+      provider,
+      reason,
+      capability,
+    })), [
+      { provider: "plivo", reason: "capability_unsupported", capability: "transfer" },
+      { provider: "vonage", reason: "capability_unsupported", capability: "transfer" },
+    ]);
+    assert.deepEqual(plan.attempt_order, []);
+  });
 });

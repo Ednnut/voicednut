@@ -1,5 +1,16 @@
 "use strict";
 
+const TERMINAL_CALL_STATUSES = new Set([
+  "completed",
+  "failed",
+  "busy",
+  "no-answer",
+  "canceled",
+  "cancelled",
+  "ended",
+  "expired",
+]);
+
 function createAuthorizationError(code, status) {
   const error = new Error(code);
   error.code = code;
@@ -13,6 +24,11 @@ function isCustomerOwnedCall(call) {
     (call?.organization_id !== null && call?.organization_id !== undefined) ||
     (call?.customer_agent_id !== null && call?.customer_agent_id !== undefined)
   );
+}
+
+function isTerminalCall(call) {
+  const status = String(call?.status || call?.call_status || "").trim().toLowerCase();
+  return TERMINAL_CALL_STATUSES.has(status);
 }
 
 function createDenyAllFunctionSystem(functionSystem = {}) {
@@ -43,6 +59,9 @@ function createPersistedCallToolAuthorizer({ getCall } = {}) {
     if (isCustomerOwnedCall(call)) {
       throw createAuthorizationError("customer_call_tools_disabled", 403);
     }
+    if (isTerminalCall(call)) {
+      throw createAuthorizationError("tool_call_terminal", 403);
+    }
     return call;
   };
 }
@@ -51,4 +70,5 @@ module.exports = {
   createPersistedCallToolAuthorizer,
   createDenyAllFunctionSystem,
   isCustomerOwnedCall,
+  isTerminalCall,
 };

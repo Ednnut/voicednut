@@ -404,6 +404,10 @@ const ACTION_POLICIES: Record<string, DashboardActionPolicy> = {
     capability: 'dashboard_view',
     risk: 'safe',
   },
+  [DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE]: {
+    capability: 'dashboard_view',
+    risk: 'safe',
+  },
   [DASHBOARD_ACTION_CONTRACTS.SMS_MESSAGES_RECENT]: {
     capability: 'users_manage',
     risk: 'safe',

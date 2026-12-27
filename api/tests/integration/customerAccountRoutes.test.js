@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const Ajv = require("ajv");
 const crypto = require("node:crypto");
 const express = require("express");
 const fs = require("node:fs");
@@ -9,6 +10,12 @@ const path = require("node:path");
 const sqlite3 = require("sqlite3").verbose();
 const request = require("supertest");
 const Database = require("../../db/db");
+const { digestAgentConfiguration } = require("../../agents/agentConfiguration");
+const {
+  hasCustomerAgentKnowledgeAccess,
+  searchCustomerAgentKnowledge,
+} = require("../../agents/CustomerKnowledgeService");
+const customerReadContract = require("../../contracts/customer-read.openapi.json");
 const { createMiniAppSessionToken, verifyMiniAppSessionToken } = require("../../middleware/miniappAuth");
 const { createCustomerAccountRouter } = require("../../routes/customerAccountRoutes");
 
@@ -16,6 +23,8 @@ const CUSTOMER_SECRET = "customer-test-session-secret-which-is-not-an-admin-key"
 
 describe("customer account and tenant routes", function () {
   this.timeout(15000);
+  const openapiValidator = new Ajv({ allErrors: true, schemaId: "auto" });
+  openapiValidator.addSchema(customerReadContract, "customer-read");
   let database;
   let app;
   let stagingCalls;
@@ -106,12 +115,24 @@ describe("customer account and tenant routes", function () {
       .set(auth(owner.token));
     assert.equal(detail.status, 200);
     assert.equal(detail.body.release.events[0].event_type, "preview_created");
+    const releaseEvaluations = await request(app)
+      .get(`/api/customer/agents/${agent.id}/releases/${response.body.release_id}/evaluations`)
+      .set(auth(owner.token));
+    assert.equal(releaseEvaluations.status, 200);
+    assert.equal(releaseEvaluations.body.release_id, response.body.release_id);
     const foreign = await request(app).post(`/api/customer/agents/${agent.id}/release-preview`)
       .set(auth(other.token)).send({ version: 1 });
     assert.equal(foreign.status, 404);
+    const foreignHistory = await request(app).get(`/api/customer/agents/${agent.id}/releases`)
+      .set(auth(other.token));
+    assert.equal(foreignHistory.status, 404);
     const foreignRelease = await request(app).get(`/api/customer/agents/${agent.id}/releases/${response.body.release_id}`)
       .set(auth(other.token));
     assert.equal(foreignRelease.status, 404);
+    const foreignReleaseEvaluations = await request(app)
+      .get(`/api/customer/agents/${agent.id}/releases/${response.body.release_id}/evaluations`)
+      .set(auth(other.token));
+    assert.equal(foreignReleaseEvaluations.status, 404);
   });
 
   it("rejects approval decisions that do not match the immutable release digest", async () => {
@@ -693,6 +714,30 @@ describe("customer account and tenant routes", function () {
     assert.equal(versions.status, 200);
     assert.deepEqual(versions.body.versions[0].knowledge_bases.map((base) => base.id), [baseId]);
     assert.deepEqual(versions.body.versions[1].knowledge_bases, []);
+    const exactAgentVersionId = versions.body.versions[0].id;
+    assert.equal(await hasCustomerAgentKnowledgeAccess(database.db, {
+      organizationId: owner.organization.id,
+      agentId: agent.id,
+      agentVersionId: exactAgentVersionId,
+    }), true);
+    const exactRevisionResults = await searchCustomerAgentKnowledge(database.db, {
+      organizationId: owner.organization.id,
+      agentId: agent.id,
+      agentVersionId: exactAgentVersionId,
+      query: "refund invoice",
+    });
+    assert.equal(exactRevisionResults.length, 1);
+    assert.equal(exactRevisionResults[0].version_number, 2);
+    assert.equal(await hasCustomerAgentKnowledgeAccess(database.db, {
+      organizationId: other.organization.id,
+      agentId: agent.id,
+      agentVersionId: exactAgentVersionId,
+    }), false);
+    assert.equal(await hasCustomerAgentKnowledgeAccess(database.db, {
+      organizationId: owner.organization.id,
+      agentId: agent.id,
+      agentVersionId: versions.body.versions[1].id,
+    }), false);
     const search = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
       .set(auth(owner.token)).send({ query: "refund invoice" });
     assert.equal(search.status, 200);
@@ -735,6 +780,19 @@ describe("customer account and tenant routes", function () {
     const restoredKnowledge = await request(app).post(`/api/customer/agents/${agent.id}/knowledge-search`)
       .set(auth(owner.token)).send({ query: "refund invoice" });
     assert.equal(restoredKnowledge.body.results.length, 1);
+
+    await run("UPDATE customer_knowledge_bases SET status = 'archived' WHERE id = ?", [baseId]);
+    assert.equal(await hasCustomerAgentKnowledgeAccess(database.db, {
+      organizationId: owner.organization.id,
+      agentId: agent.id,
+      agentVersionId: exactAgentVersionId,
+    }), false);
+    assert.deepEqual(await searchCustomerAgentKnowledge(database.db, {
+      organizationId: owner.organization.id,
+      agentId: agent.id,
+      agentVersionId: exactAgentVersionId,
+      query: "refund invoice",
+    }), []);
 
     const oversized = await request(app).post(`/api/customer/knowledge-bases/${baseId}/documents`)
       .set(auth(owner.token)).send({ title: "Too large", content: "x".repeat(70000) });
@@ -1162,6 +1220,7 @@ describe("customer account and tenant routes", function () {
 
     const firstCalls = await request(app).get("/api/customer/calls").set(auth(first.token));
     assert.equal(firstCalls.status, 200);
+    assert.equal(openapiValidator.getSchema("customer-read#/components/schemas/CallListResponse")(firstCalls.body), true);
     assert.deepEqual(firstCalls.body.calls.map((call) => call.call_sid), ["call-a"]);
     const foreignCall = await request(app).get("/api/customer/calls/call-b").set(auth(first.token));
     assert.equal(foreignCall.status, 404);
@@ -1183,6 +1242,13 @@ describe("customer account and tenant routes", function () {
     assert.equal(foreignTranscript.status, 404);
     const foreignRecording = await request(app).get("/api/customer/calls/call-b/recording").set(auth(first.token));
     assert.equal(foreignRecording.status, 404);
+    const deniedReadAuditCount = await new Promise((resolve, reject) => {
+      database.db.get(
+        "SELECT COUNT(*) AS count FROM customer_resource_access_audit",
+        (error, row) => error ? reject(error) : resolve(Number(row?.count || 0)),
+      );
+    });
+    assert.equal(deniedReadAuditCount, 2, "successful list/detail reads are audited while foreign reads add no event");
     const firstUsage = await request(app).get("/api/customer/usage").set(auth(first.token));
     assert.deepEqual(firstUsage.body.usage, {
       total_calls: 1,
@@ -1200,11 +1266,66 @@ describe("customer account and tenant routes", function () {
     });
     const secondCall = await request(app).get("/api/customer/calls/call-b/transcript").set(auth(second.token));
     assert.equal(secondCall.status, 200);
+    assert.equal(openapiValidator.getSchema("customer-read#/components/schemas/TranscriptResponse")(secondCall.body), true);
     assert.equal(secondCall.body.transcript[0].message, "B says private words");
     const recording = await request(app).get("/api/customer/calls/call-b/recording").set(auth(second.token));
     assert.equal(recording.status, 200);
+    assert.equal(openapiValidator.getSchema("customer-read#/components/schemas/RecordingMetadataResponse")(recording.body), true);
     assert.equal(recording.body.recording.available, true);
     assert(!JSON.stringify(recording.body).includes("recording_url"));
+    const accessAudit = await new Promise((resolve, reject) => {
+      database.db.all(`
+        SELECT organization_id, actor_id, resource_type, resource_id, action, created_at
+        FROM customer_resource_access_audit
+        ORDER BY resource_type
+      `, (error, rows) => error ? reject(error) : resolve(rows || []));
+    });
+    assert.deepEqual(accessAudit.map((event) => ({
+      organization_id: event.organization_id,
+      actor_id: event.actor_id,
+      resource_type: event.resource_type,
+      resource_id: event.resource_id,
+      action: event.action,
+    })), [
+      {
+        organization_id: first.organization.id,
+        actor_id: first.user.id,
+        resource_type: "call",
+        resource_id: "call-a",
+        action: "read",
+      },
+      {
+        organization_id: first.organization.id,
+        actor_id: first.user.id,
+        resource_type: "call_collection",
+        resource_id: first.organization.id,
+        action: "read",
+      },
+      {
+        organization_id: second.organization.id,
+        actor_id: second.user.id,
+        resource_type: "recording_metadata",
+        resource_id: "call-b",
+        action: "read",
+      },
+      {
+        organization_id: second.organization.id,
+        actor_id: second.user.id,
+        resource_type: "transcript",
+        resource_id: "call-b",
+        action: "read",
+      },
+      {
+        organization_id: first.organization.id,
+        actor_id: first.user.id,
+        resource_type: "usage",
+        resource_id: first.organization.id,
+        action: "read",
+      },
+    ]);
+    assert(accessAudit.every((event) => typeof event.created_at === "string"));
+    assert(!JSON.stringify(accessAudit).includes("B says private words"));
+    assert(!JSON.stringify(accessAudit).includes("recording_url"));
     const secondUsage = await request(app).get("/api/customer/usage").set(auth(second.token));
     assert.deepEqual(secondUsage.body.usage.by_agent_version.map((entry) => entry.agent_id), [secondAgent.id]);
     const evaluations = await request(app).get(`/api/customer/agents/${firstAgent.id}/evaluations`)
@@ -1301,6 +1422,10 @@ describe("customer account and tenant routes", function () {
     assert.equal(lastCustomerCallPayload.prompt, "Answer Ari clearly.");
     assert.equal(lastCustomerCallPayload.first_message, "Hello Ari.");
     assert.deepEqual(lastCustomerCallOwnership.agent_configuration_snapshot, agent.agent_configuration);
+    assert.equal(
+      lastCustomerCallOwnership.agent_configuration_digest,
+      digestAgentConfiguration(agent.agent_configuration),
+    );
 
     const invalidVariable = await request(app).post(endpoint).set(auth(owner.token))
       .set("Idempotency-Key", "staging-invalid-values-01")
@@ -1333,6 +1458,12 @@ describe("customer account and tenant routes", function () {
       database.db.get("SELECT status, duration_seconds FROM customer_call_usage WHERE call_sid = ?", [first.body.call.call_sid], (error, row) => error ? reject(error) : resolve(row));
     });
     assert.deepEqual(completedUsage, { status: "completed", duration_seconds: 37 });
+    const usageTimeline = await database.getCallStates(first.body.call.call_sid, { limit: 10 });
+    assert.equal(usageTimeline[0].state, "usage_updated");
+    assert.deepEqual(usageTimeline[0].data, { status: "completed", duration_seconds: 37 });
+    await database.updateCallStatus(first.body.call.call_sid, "completed", { duration: 37 });
+    const deduplicatedUsageTimeline = await database.getCallStates(first.body.call.call_sid, { limit: 10 });
+    assert.equal(deduplicatedUsageTimeline.filter((event) => event.state === "usage_updated").length, 1);
 
     const replay = await request(app).post(endpoint).set(auth(owner.token))
       .set("Idempotency-Key", key).send({ number: "+15550001111", variables: { customer_name: "Ari" } });
@@ -1351,6 +1482,40 @@ describe("customer account and tenant routes", function () {
     assert.equal(capped.status, 429);
     assert.equal(capped.body.error, "customer_staging_daily_limit_reached");
     assert.equal(initiationCount, 1);
+  });
+
+  it("does not overspend the workspace daily call cap under concurrent admissions", async () => {
+    enableStagingCalls({ dailyLimit: 1 });
+    acceptCustomerCall();
+    let initiationCount = 0;
+    const baseInitiator = customerCallInitiator;
+    customerCallInitiator = async (requestData) => {
+      initiationCount += 1;
+      return baseInitiator(requestData);
+    };
+    const owner = await register("staging-concurrent-metered@example.test");
+    const agent = await createAgent(owner.token, "Concurrent staging agent");
+    const endpoint = `/api/customer/agents/${agent.id}/test-call`;
+
+    const responses = await Promise.all([
+      request(app).post(endpoint).set(auth(owner.token))
+        .set("Idempotency-Key", "staging-concurrent-request-0001")
+        .send({ number: "+15550001111" }),
+      request(app).post(endpoint).set(auth(owner.token))
+        .set("Idempotency-Key", "staging-concurrent-request-0002")
+        .send({ number: "+15550001111" }),
+    ]);
+
+    assert.deepEqual(responses.map((response) => response.status).sort(), [201, 429]);
+    assert.equal(initiationCount, 1);
+    const reservations = await new Promise((resolve, reject) => {
+      database.db.get(
+        "SELECT COUNT(*) AS count FROM customer_call_usage WHERE organization_id = ?",
+        [owner.organization.id],
+        (error, row) => error ? reject(error) : resolve(Number(row?.count || 0)),
+      );
+    });
+    assert.equal(reservations, 1);
   });
 
   it("requires workspace ownership for customer staging calls and preserves retry keys for uncertain provider outcomes", async () => {

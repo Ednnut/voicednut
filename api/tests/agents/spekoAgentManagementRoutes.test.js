@@ -8,6 +8,8 @@ const { createDraftUpdateOperation } = require("../../agents/spekoDraftUpdateSto
 describe("Speko agent management routes", () => {
   const priorAdminToken = config.admin.apiToken;
   const priorAdminUserTokens = config.admin.userTokens;
+  const priorAdminUserScopes = config.admin.userScopes;
+  const priorNamedScopesEnforced = config.admin.namedScopesEnforced;
   const priorSpekoConfig = {
     callControlEnabled: config.speko.callControlEnabled,
     brokerId: config.speko.brokerId,
@@ -54,6 +56,8 @@ describe("Speko agent management routes", () => {
   after(() => {
     config.admin.apiToken = priorAdminToken;
     config.admin.userTokens = priorAdminUserTokens;
+    config.admin.userScopes = priorAdminUserScopes;
+    config.admin.namedScopesEnforced = priorNamedScopesEnforced;
     config.speko.callControlEnabled = priorSpekoConfig.callControlEnabled;
     config.speko.brokerId = priorSpekoConfig.brokerId;
     config.speko.agentId = priorSpekoConfig.agentId;
@@ -1621,6 +1625,137 @@ describe("Speko agent management routes", () => {
       });
     } finally {
       __testables.setDbForTests(null);
+    }
+  });
+
+  it("enforces configured named-admin scopes for broker ownership changes when rollout is enabled", async () => {
+    const actorToken = "scope-test-admin-token-with-at-least-32-characters";
+    config.admin.userTokens = { "ops-scoped": actorToken };
+    config.admin.userScopes = {};
+    config.admin.namedScopesEnforced = true;
+    config.speko.callControlEnabled = true;
+    config.speko.brokerId = "broker-test";
+    config.telegram.operatorUserIds = ["12345"];
+    const dbCalls = [];
+    __testables.setDbForTests({
+      startSpekoHumanCallControlAudit: async () => (dbCalls.push("audit"), 15),
+      finishSpekoHumanCallControlAudit: async () => {},
+      setSpekoHumanBrokerOwner: async (entry) => (dbCalls.push("owner"), entry),
+    });
+    try {
+      const denied = await request(app)
+        .put("/admin/speko/call-control/brokers/broker-test/owner")
+        .set("x-admin-token", actorToken)
+        .send({ telegramUserId: "12345" });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.body.error, "admin_scope_required");
+      assert.deepEqual(dbCalls, []);
+
+      config.admin.userScopes = { "ops-scoped": ["speko:call-control:broker-admin"] };
+      const allowed = await request(app)
+        .put("/admin/speko/call-control/brokers/broker-test/owner")
+        .set("x-admin-token", actorToken)
+        .send({ telegramUserId: "12345" });
+      assert.equal(allowed.status, 200);
+      assert.ok(dbCalls.includes("owner"));
+    } finally {
+      __testables.setDbForTests(null);
+      config.admin.userTokens = priorAdminUserTokens;
+      config.admin.userScopes = priorAdminUserScopes;
+      config.admin.namedScopesEnforced = priorNamedScopesEnforced;
+    }
+  });
+
+  it("requires dedicated named-admin scopes for draft writes and deployment when enabled", async () => {
+    const actorToken = "speko-agent-management-scope-token-with-32-plus-chars";
+    const calls = [];
+    config.admin.userTokens = { "agent-operator": actorToken };
+    config.admin.userScopes = {};
+    config.admin.namedScopesEnforced = true;
+    __testables.setSpekoVoiceAdapterForTests({
+      getAgentDraft: async () => (calls.push("get_draft"), { has_draft: true, draft_version_number: 4 }),
+      deployAgentDraft: async () => (calls.push("deploy"), { version_number: 5 }),
+    });
+    try {
+      const draftWrite = await request(app).put("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", actorToken).send({ systemPrompt: "changed" });
+      assert.equal(draftWrite.status, 403);
+      assert.equal(draftWrite.body.required_scope, "speko:agent:draft-write");
+
+      const draftDelete = await request(app).delete("/admin/speko/agents/agent_1/draft")
+        .set("x-admin-token", actorToken);
+      assert.equal(draftDelete.status, 403);
+      assert.equal(draftDelete.body.required_scope, "speko:agent:draft-write");
+
+      const sharedDeploy = await request(app).post("/admin/speko/agents/agent_1/deploy")
+        .set("x-admin-token", adminToken);
+      assert.equal(sharedDeploy.status, 403);
+      assert.equal(sharedDeploy.body.error, "named_admin_token_required");
+
+      const deploy = await request(app).post("/admin/speko/agents/agent_1/deploy")
+        .set("x-admin-token", actorToken);
+      assert.equal(deploy.status, 403);
+      assert.equal(deploy.body.required_scope, "speko:agent:deploy");
+
+      const rollback = await request(app).post("/admin/speko/agents/agent_1/rollback")
+        .set("x-admin-token", actorToken);
+      assert.equal(rollback.status, 403);
+      assert.equal(rollback.body.required_scope, "speko:agent:deploy");
+      assert.deepEqual(calls, []);
+    } finally {
+      config.admin.userTokens = priorAdminUserTokens;
+      config.admin.userScopes = priorAdminUserScopes;
+      config.admin.namedScopesEnforced = priorNamedScopesEnforced;
+    }
+  });
+
+  it("enforces named scopes before global SPEKO call-control operations", async () => {
+    const actorToken = "call-control-scope-test-token-with-at-least-32-characters";
+    config.admin.userTokens = { "ops-call-control": actorToken };
+    config.admin.userScopes = {};
+    config.admin.namedScopesEnforced = true;
+    const calls = [];
+    __testables.setSpekoCallControlServiceForTests({
+      dial: async (params) => (calls.push(params), { call: { id: "scoped-call-1" } }),
+      reconcileCallEvents: async (callId) => (calls.push(callId), { call: { id: callId }, events: [] }),
+    });
+    try {
+      const sharedDenied = await request(app)
+        .post("/admin/speko/call-control/dial")
+        .set("x-admin-token", adminToken)
+        .send({ to: "+12015550123", confirm_to: "+12015550123" });
+      assert.equal(sharedDenied.status, 403);
+      assert.equal(sharedDenied.body.error, "named_admin_token_required");
+
+      const reconcileMissingScope = await request(app)
+        .post("/admin/speko/call-control/calls/call-1/reconcile")
+        .set("x-admin-token", actorToken);
+      assert.equal(reconcileMissingScope.status, 403);
+      assert.equal(reconcileMissingScope.body.error, "admin_scope_required");
+      assert.equal(reconcileMissingScope.body.required_scope, "speko:call-control:reconcile");
+
+      const missingScope = await request(app)
+        .post("/admin/speko/call-control/dial")
+        .set("x-admin-token", actorToken)
+        .send({ to: "+12015550123", confirm_to: "+12015550123" });
+      assert.equal(missingScope.status, 403);
+      assert.equal(missingScope.body.error, "admin_scope_required");
+      assert.equal(missingScope.body.required_scope, "speko:call-control:operate");
+      assert.deepEqual(calls, []);
+
+      config.admin.userScopes = { "ops-call-control": ["speko:call-control:operate"] };
+      const allowed = await request(app)
+        .post("/admin/speko/call-control/dial")
+        .set("x-admin-token", actorToken)
+        .send({ to: "+12015550123", confirm_to: "+12015550123" });
+      assert.equal(allowed.status, 200);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].to, "+12015550123");
+    } finally {
+      __testables.setSpekoCallControlServiceForTests(null);
+      config.admin.userTokens = priorAdminUserTokens;
+      config.admin.userScopes = priorAdminUserScopes;
+      config.admin.namedScopesEnforced = priorNamedScopesEnforced;
     }
   });
 

@@ -63,6 +63,7 @@
 
 .customer-form input,
 .customer-form textarea,
+.customer-form select,
 .customer-workspace-switch select {
   width: 100%;
   border: 1px solid var(--customer-border);
@@ -77,8 +78,15 @@
 .customer-form textarea { resize: vertical; line-height: 1.45; }
 .customer-form input:focus,
 .customer-form textarea:focus,
+.customer-form select:focus,
 .customer-workspace-switch select:focus { outline: 3px solid var(--customer-focus-ring); border-color: var(--customer-accent); }
 .customer-form input[readonly] { color: var(--customer-muted-text); background: var(--customer-surface-soft); }
+.customer-form input[type="checkbox"] { width: 18px; min-height: 18px; padding: 0; accent-color: var(--customer-accent); }
+.customer-form__group { display: grid; gap: 12px; min-width: 0; margin: 4px 0 0; border: 1px solid var(--customer-border); border-radius: 12px; padding: 12px; }
+.customer-form__group legend { padding: 0 5px; color: var(--customer-text); font-size: 0.88rem; font-weight: 750; }
+.customer-form__group > p { margin: 0; }
+.customer-agent-variable { display: grid; gap: 10px; min-width: 0; border-top: 1px solid var(--customer-border); padding-top: 12px; }
+.customer-agent-variable__required { display: flex !important; grid-template-columns: auto 1fr; align-items: center; gap: 8px !important; }
 .customer-field-hint { color: var(--customer-muted-text); font-size: 0.76rem; font-weight: 500; }
 .customer-field-optional { color: var(--customer-muted-text); font-size: 0.78rem; font-weight: 500; }
 
@@ -227,6 +235,9 @@
 .customer-agent-card__actions,
 .customer-agent-form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .customer-agent-versions { display: grid; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--customer-border); }
+.customer-agent-preview { display: grid; gap: 6px; margin-top: 14px; border: 1px solid var(--customer-border); border-radius: 10px; padding: 10px; background: var(--customer-surface); }
+.customer-agent-preview h4,
+.customer-agent-preview p { margin: 0; }
 .customer-agent-versions h4 { margin: 0; font-size: 0.9rem; }
 .customer-agent-version { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--customer-border); border-radius: 10px; background: var(--customer-surface); }
 .customer-agent-version p { margin: 0; }
@@ -234,7 +245,10 @@
 .customer-agent-version__text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--customer-muted-text); font-size: 0.8rem !important; }
 .customer-test-call-form { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--customer-border); }
 .customer-test-call-form label { display: grid; gap: 6px; flex: 1 1 220px; color: var(--customer-text); font-size: 0.8rem; font-weight: 650; }
-.customer-test-call-form input { width: 100%; border: 1px solid var(--customer-border); border-radius: 10px; padding: 10px 12px; color: var(--customer-text); background: var(--customer-surface); font: inherit; }
+.customer-test-call-form input,
+.customer-test-call-form select { width: 100%; border: 1px solid var(--customer-border); border-radius: 10px; padding: 10px 12px; color: var(--customer-text); background: var(--customer-surface); font: inherit; }
+.customer-test-call-form .customer-test-call-form__checkbox { display: inline-flex; align-items: center; gap: 8px; }
+.customer-test-call-form .customer-test-call-form__checkbox input { width: 18px; min-height: 18px; margin: 0; accent-color: var(--customer-accent); }
 .customer-empty { margin: 14px 0 0; border: 1px dashed var(--customer-border); border-radius: 12px; padding: 18px; color: var(--customer-muted-text); background: var(--customer-surface-soft); font-size: 0.88rem; line-height: 1.5; }
 
 .customer-call-row { display: grid; grid-template-columns: minmax(180px, 1fr) auto auto; align-items: center; gap: 12px; border-bottom: 1px solid var(--customer-border); padding: 12px 4px; }

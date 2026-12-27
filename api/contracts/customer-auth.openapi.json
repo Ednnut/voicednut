@@ -1,0 +1,136 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut customer authentication API",
+    "version": "1.0.0",
+    "description": "Contract snapshot for existing customer registration, sign-in, email verification, password recovery, logout, and workspace-switch session routes. The current URL space is not path-versioned; this document version identifies the contract snapshot and does not imply a /v1 route."
+  },
+  "servers": [{ "url": "/api/customer", "description": "Existing customer API mount" }],
+  "paths": {
+    "/register": {
+      "post": {
+        "operationId": "registerCustomer",
+        "summary": "Register an account and request email verification",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegistrationRequest" } } } },
+        "responses": {
+          "202": { "description": "Generic registration acknowledgement; account existence is not disclosed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegistrationResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/email/verification/resend": {
+      "post": {
+        "operationId": "resendCustomerVerification",
+        "summary": "Request another email verification message",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailRequest" } } } },
+        "responses": {
+          "202": { "description": "Generic acknowledgement that avoids disclosing account state.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MessageResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/email/verify": {
+      "post": {
+        "operationId": "verifyCustomerEmail",
+        "summary": "Consume an email verification token and create a session",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenRequest" } } } },
+        "responses": {
+          "200": { "description": "Verified account and customer session.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/password/forgot": {
+      "post": {
+        "operationId": "requestCustomerPasswordReset",
+        "summary": "Request a password reset email",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailRequest" } } } },
+        "responses": {
+          "202": { "description": "Generic acknowledgement that avoids disclosing account state.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MessageResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/password/reset": {
+      "post": {
+        "operationId": "resetCustomerPassword",
+        "summary": "Consume a reset token and replace the account password",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PasswordResetRequest" } } } },
+        "responses": {
+          "200": { "description": "Password was updated; a new sign-in is required.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MessageResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/login": {
+      "post": {
+        "operationId": "loginCustomer",
+        "summary": "Authenticate an existing customer account",
+        "security": [],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LoginRequest" } } } },
+        "responses": {
+          "200": { "description": "Customer session and selected workspace.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "429": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/logout": {
+      "post": {
+        "operationId": "logoutCustomer",
+        "security": [{ "customerBearer": [] }],
+        "responses": {
+          "200": { "description": "Revokes the current customer session when it has a revocation ID.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LogoutResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/workspace/switch": {
+      "post": {
+        "operationId": "switchCustomerWorkspace",
+        "security": [{ "customerBearer": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceSwitchRequest" } } } },
+        "responses": {
+          "200": { "description": "Issues a customer session scoped to the requested active workspace membership.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WorkspaceSwitchResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "customerBearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } },
+    "responses": {
+      "Error": { "description": "The request could not be completed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "RequestId": { "type": ["string", "null"] },
+      "RegistrationRequest": {
+        "type": "object", "additionalProperties": true,
+        "required": ["email", "password", "display_name", "organization_name"],
+        "properties": {
+          "email": { "type": "string", "format": "email", "maxLength": 254 },
+          "password": { "type": "string", "minLength": 12, "maxLength": 256, "description": "Maximum is enforced in UTF-8 bytes by the API." },
+          "display_name": { "type": "string", "minLength": 2, "maxLength": 80 },
+          "organization_name": { "type": "string", "minLength": 2, "maxLength": 100 }
+        }
+      },
+      "EmailRequest": { "type": "object", "additionalProperties": true, "required": ["email"], "properties": { "email": { "type": "string", "format": "email", "maxLength": 254 } } },
+      "TokenRequest": { "type": "object", "additionalProperties": true, "required": ["token"], "properties": { "token": { "type": "string", "minLength": 1 } } },
+      "PasswordResetRequest": { "type": "object", "additionalProperties": true, "required": ["token", "password"], "properties": { "token": { "type": "string", "minLength": 1 }, "password": { "type": "string", "minLength": 12, "maxLength": 256, "description": "Maximum is enforced in UTF-8 bytes by the API." } } },
+      "LoginRequest": { "type": "object", "additionalProperties": true, "required": ["email", "password"], "properties": { "email": { "type": "string", "format": "email", "maxLength": 254 }, "password": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Maximum is enforced in UTF-8 bytes by the API." }, "organization_id": { "type": "string", "maxLength": 80 } } },
+      "WorkspaceSwitchRequest": { "type": "object", "required": ["organization_id"], "properties": { "organization_id": { "type": "string", "minLength": 1, "maxLength": 80 } }, "additionalProperties": false },
+      "RegistrationResponse": { "type": "object", "required": ["success", "verification_required", "message", "request_id"], "properties": { "success": { "const": true }, "verification_required": { "const": true }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "MessageResponse": { "type": "object", "required": ["success", "message", "request_id"], "properties": { "success": { "const": true }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "LogoutResponse": { "type": "object", "required": ["success", "revoked", "request_id"], "properties": { "success": { "const": true }, "revoked": { "type": "boolean" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "WorkspaceSwitchResponse": { "type": "object", "required": ["success", "token_type", "token", "expires_in", "expires_at", "organization", "request_id"], "properties": { "success": { "const": true }, "token_type": { "const": "Bearer" }, "token": { "type": "string", "minLength": 1 }, "expires_in": { "type": "integer", "minimum": 1 }, "expires_at": { "type": "integer", "minimum": 1 }, "organization": { "$ref": "#/components/schemas/CustomerOrganization" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "CustomerUser": { "type": "object", "required": ["id", "email", "display_name", "status"], "properties": { "id": { "type": "string" }, "email": { "type": "string", "format": "email" }, "display_name": { "type": "string" }, "status": { "type": "string" }, "created_at": { "type": ["string", "null"] } }, "additionalProperties": false },
+      "CustomerOrganization": { "type": "object", "required": ["id", "name", "status", "role", "created_at"], "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "status": { "type": "string" }, "role": { "type": ["string", "null"], "enum": ["owner", "member", null] }, "created_at": { "type": ["string", "null"] } }, "additionalProperties": false },
+      "SessionResponse": { "type": "object", "required": ["success", "token_type", "token", "expires_in", "expires_at", "user", "organization", "request_id"], "properties": { "success": { "const": true }, "token_type": { "const": "Bearer" }, "token": { "type": "string", "minLength": 1 }, "expires_in": { "type": "integer", "minimum": 1 }, "expires_at": { "type": "integer", "minimum": 1 }, "user": { "$ref": "#/components/schemas/CustomerUser" }, "organization": { "$ref": "#/components/schemas/CustomerOrganization" }, "memberships": { "type": "array", "items": { "$ref": "#/components/schemas/CustomerOrganization" } }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "ErrorResponse": { "type": "object", "required": ["success", "error", "request_id"], "properties": { "success": { "const": false }, "error": { "type": "string" }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false }
+    }
+  }
+}

@@ -4,6 +4,7 @@ const { InlineKeyboard } = require('grammy');
 const { buildLine, section, escapeMarkdown, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
+const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
 const { startOperation, ensureOperationActive } = require('../utils/sessionState');
 const { normalizeSupportReference, formatSpekoSupportReference } = require('../utils/spekoSupportReference');
 const {
@@ -255,7 +256,7 @@ function formatProviderError(error, actionLabel) {
     return `❌ Error: ${escapeMarkdown(error.message || 'Unknown error')}`;
 }
 
-async function updateProvider(provider) {
+async function updateProvider(provider, telegramUserId = null) {
     const response = await httpClient.post(
         null,
         `${config.apiUrl}/admin/provider`,
@@ -263,7 +264,11 @@ async function updateProvider(provider) {
         {
             timeout: 15000,
             headers: {
-                [ADMIN_HEADER_NAME]: config.admin.apiToken,
+                [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+                    config.admin?.namedApiTokensByTelegramUserId,
+                    telegramUserId,
+                    config.admin.apiToken,
+                ),
                 'Content-Type': 'application/json',
             },
         }
@@ -389,7 +394,7 @@ async function handleProviderSwitch(ctx, requestedProvider) {
             return;
         }
 
-        const result = await updateProvider(normalized);
+        const result = await updateProvider(normalized, ctx.from?.id);
         const refreshed = await fetchProviderStatus({ force: true });
         const activeLabel = (refreshed.provider || normalized).toUpperCase();
         const notice = result.changed === false

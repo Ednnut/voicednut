@@ -9,6 +9,21 @@ const {
 const {
   evaluatePaymentConnectorPolicy,
 } = require("../integrations/payments/paymentConnectorPolicy");
+const { createKnowledgeToolResponseBuilder } = require("./knowledgeToolResponses");
+const { hasSensitiveCardData } = require("./sensitivePaymentData");
+const {
+  normalizeText,
+  normalizeEmailAddress,
+  isLikelyEmailAddress,
+  getEmailDomain,
+  normalizeObject,
+  parseCsvDomains,
+  sanitizeDomain,
+  extractDomainFromUrl,
+  clampNumber,
+  isTruthyFlag,
+  truncateWords,
+} = require("./connectorPackUtilities");
 
 const DEFAULT_TRUSTED_DOMAINS = Object.freeze([
   "openrouter.ai",
@@ -33,40 +48,6 @@ const PAYMENT_WRITE_ACTIONS = new Set([
   "refund_request_initiate",
 ]);
 
-function normalizeText(value, maxLength = 240) {
-  const text = String(value || "").trim();
-  if (!text) return "";
-  return text.slice(0, maxLength);
-}
-
-function normalizeEmailAddress(value) {
-  return String(value || "").trim().toLowerCase();
-}
-
-function isLikelyEmailAddress(value) {
-  const email = normalizeEmailAddress(value);
-  if (!email || !email.includes("@")) return false;
-  const parts = email.split("@");
-  return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
-}
-
-function getEmailDomain(value) {
-  const email = normalizeEmailAddress(value);
-  const parts = email.split("@");
-  return parts.length === 2 ? parts[1] : "";
-}
-
-function normalizeObject(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
-
-function parseCsvDomains(value) {
-  return String(value || "")
-    .split(",")
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean);
-}
-
 function toIsoTimestamp(dateValue) {
   const date = dateValue instanceof Date ? dateValue : new Date(dateValue || Date.now());
   if (Number.isNaN(date.getTime())) return new Date().toISOString();
@@ -76,80 +57,6 @@ function toIsoTimestamp(dateValue) {
 function createId(prefix) {
   const randomSuffix = crypto.randomBytes(3).toString("hex");
   return `${prefix}_${Date.now().toString(36)}_${randomSuffix}`;
-}
-
-function sanitizeDomain(raw = "") {
-  return String(raw || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .replace(/\/.*$/, "");
-}
-
-function extractDomainFromUrl(raw = "") {
-  try {
-    const parsed = new URL(String(raw || "").trim());
-    return sanitizeDomain(parsed.hostname || "");
-  } catch (_) {
-    return sanitizeDomain(raw);
-  }
-}
-
-function clampNumber(value, min, max, fallback) {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(max, parsed));
-}
-
-function isTruthyFlag(value) {
-  return value === true || String(value || "").trim().toLowerCase() === "true";
-}
-
-function truncateWords(value = "", maxWords = DEFAULT_QUOTE_WORD_LIMIT) {
-  const words = String(value || "").trim().split(/\s+/).filter(Boolean);
-  return words.slice(0, Math.max(1, Math.floor(maxWords))).join(" ");
-}
-
-function collectStringValues(value, bag = []) {
-  if (value === null || value === undefined) return bag;
-  if (typeof value === "string") {
-    bag.push(value);
-    return bag;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    bag.push(String(value));
-    return bag;
-  }
-  if (Array.isArray(value)) {
-    value.forEach((entry) => collectStringValues(entry, bag));
-    return bag;
-  }
-  if (typeof value === "object") {
-    Object.values(value).forEach((entry) => collectStringValues(entry, bag));
-  }
-  return bag;
-}
-
-function hasSensitiveCardData(payload = {}) {
-  const forbiddenKeys = new Set([
-    "card_number",
-    "cardnumber",
-    "cvv",
-    "cvc",
-    "expiry",
-    "exp",
-    "exp_month",
-    "exp_year",
-    "security_code",
-  ]);
-  const containsForbiddenKey = Object.keys(payload || {}).some((key) =>
-    forbiddenKeys.has(String(key || "").trim().toLowerCase()),
-  );
-  if (containsForbiddenKey) return true;
-
-  const values = collectStringValues(payload, []);
-  const cardRegex = /\b\d{13,19}\b/;
-  return values.some((entry) => cardRegex.test(String(entry || "").replace(/\s|-/g, "")));
 }
 
 function makeConnectorTools() {
@@ -1612,67 +1519,12 @@ function buildConnectorPackImplementations(options = {}) {
     },
   ];
 
-  const queryDocs = (query = "", tags = [], maxResults = 3) => {
-    const needle = normalizeText(query, 220).toLowerCase();
-    const requestedTags = Array.isArray(tags)
-      ? tags.map((entry) => normalizeText(entry, 50).toLowerCase()).filter(Boolean)
-      : [];
-    const scored = defaultDocs
-      .map((doc) => {
-        const haystack = `${doc.title} ${doc.body} ${doc.tags.join(" ")}`.toLowerCase();
-        let score = 0;
-        if (needle && haystack.includes(needle)) score += 2;
-        requestedTags.forEach((tag) => {
-          if (doc.tags.includes(tag)) score += 1;
-        });
-        return { doc, score };
-      })
-      .filter((entry) => entry.score > 0 || (!needle && requestedTags.length === 0))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, maxResults)
-      .map((entry) => entry.doc);
-    return scored;
-  };
-
-  const buildKnowledgePayload = (action, query, tags = []) => {
-    const policy = getPolicy();
-    const maxResults = 4;
-    const docs = queryDocs(query, tags, maxResults).map((doc) => {
-      const ageHours = Math.max(
-        0,
-        Math.round((Date.now() - new Date(doc.updated_at).getTime()) / (3600 * 1000)),
-      );
-      const stale = ageHours > policy.stale_doc_hours;
-      return {
-        id: doc.id,
-        title: doc.title,
-        version: doc.version,
-        updated_at: doc.updated_at,
-        stale,
-        age_hours: ageHours,
-        url: doc.url,
-        summary: truncateWords(doc.body, 26),
-        citation: `${doc.title} (${doc.version})`,
-      };
-    });
-    const citations = docs.map((doc) => doc.citation);
-    const requiresCitation = action === "policy_lookup" || action === "contract_lookup";
-    if (requiresCitation && citations.length === 0) {
-      return {
-        error: "citation_required",
-        message: "No citation-backed knowledge documents found for this high-risk query.",
-      };
-    }
-    return {
-      status: "ok",
-      connector_mode: "stub",
-      action,
-      query: normalizeText(query, 220),
-      citation_required: requiresCitation,
-      documents: docs,
-      citations,
-    };
-  };
+  const buildKnowledgePayload = createKnowledgeToolResponseBuilder({
+    docs: defaultDocs,
+    getPolicy,
+    normalizeText,
+    truncateWords,
+  });
 
   return {
     web_search: async (args = {}) => {
@@ -2710,7 +2562,7 @@ function buildConnectorPackImplementations(options = {}) {
     kb_search: async (args = {}) => {
       const payload = buildKnowledgePayload("kb_search", args.query, ["kb", "support"]);
       await logAudit("kb_search", payload.error ? "blocked" : "ok", {
-        query: normalizeText(args.query, 120),
+        query_length: normalizeText(args.query, 120).length,
       });
       return payload;
     },
@@ -2722,7 +2574,7 @@ function buildConnectorPackImplementations(options = {}) {
         ["runbook", "support"],
       );
       await logAudit("runbook_lookup", payload.error ? "blocked" : "ok", {
-        incident_type: normalizeText(args.incident_type, 80),
+        query_length: normalizeText(args.incident_type, 80).length,
       });
       return payload;
     },
@@ -2733,7 +2585,7 @@ function buildConnectorPackImplementations(options = {}) {
         "compliance",
       ]);
       await logAudit("policy_lookup", payload.error ? "blocked" : "ok", {
-        policy_name: normalizeText(args.policy_name, 80),
+        query_length: normalizeText(args.policy_name, 80).length,
       });
       return payload;
     },
@@ -2745,7 +2597,8 @@ function buildConnectorPackImplementations(options = {}) {
         "docs",
       ]);
       await logAudit("product_doc_lookup", payload.error ? "blocked" : "ok", {
-        product: normalizeText(args.product, 80),
+        product_length: normalizeText(args.product, 80).length,
+        query_length: normalizeText(args.query, 120).length,
       });
       return payload;
     },

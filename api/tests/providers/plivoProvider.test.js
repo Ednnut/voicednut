@@ -91,6 +91,31 @@ describe("Plivo provider integration", () => {
     });
   });
 
+  it("does not replay an outbound call after an uncertain provider failure", async () => {
+    let attempts = 0;
+    const adapter = new PlivoVoiceAdapter({
+      authId: "auth-id",
+      authToken: "auth-token",
+      createRetryAttempts: 3,
+      voice: { fromNumber: "+15555550100" },
+      fetch: async () => {
+        attempts += 1;
+        return {
+          ok: false,
+          status: 503,
+          text: async () => JSON.stringify({ message: "provider timeout after possible acceptance" }),
+        };
+      },
+    }, { info() {}, warn() {} });
+
+    await assert.rejects(adapter.createOutboundCall({
+      to: "+15555550123",
+      callSid: "internal-call-sid",
+      answerUrl: "https://api.example.test/plivo/answer",
+    }));
+    assert.equal(attempts, 1);
+  });
+
   it("returns Plivo Stream XML for outbound answer callbacks", async () => {
     const handler = createPlivoAnswerWebhookHandler({
       requireValidPlivoWebhook: () => true,

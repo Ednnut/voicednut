@@ -18,17 +18,31 @@ const { TranscriptionService } = require("./gateway/TranscriptionService");
 const { TextToSpeechService } = require("./gateway/TextToSpeechService");
 const { VoiceAgentBridge } = require("./gateway/VoiceAgentBridge");
 const { recordingService } = require("./gateway/recordingService");
-const { EnhancedSmsService } = require("./integrations/sms/EnhancedSmsService");
+const {
+  EnhancedSmsService,
+  getSafeSmsErrorDetails,
+} = require("./integrations/sms/EnhancedSmsService");
 const { EmailService } = require("./integrations/email/EmailService");
 const { createTwilioGatherHandler } = require("./gateway/twilioGatherHandler");
+const { TwilioVoiceAdapter } = require("./providers/telephony/TwilioVoiceAdapter");
 const { registerCallRoutes } = require("./routes/calls");
 const { registerStatusRoutes } = require("./routes/statusRoutes");
 const { registerWebhookRoutes } = require("./routes/webhookRoutes");
+const {
+  createSpekoAgentToolAllowlistResolver,
+  isCustomerProviderToolsetAllowed,
+  normalizeWebhookUrl,
+} = require("./functions/spekoAgentToolService");
+const {
+  hasCustomerAgentKnowledgeAccess,
+  searchCustomerAgentKnowledge,
+} = require("./agents/CustomerKnowledgeService");
 const { registerSpekoReadinessRoutes } = require("./routes/providers");
 const { registerAdminRuntimeStatusRoutes } = require("./routes/adminRuntimeStatusRoutes");
 const { createCustomerAccountRouter } = require("./routes/customerAccountRoutes");
 const {
   buildLegacyCallTemplateAgentConfiguration,
+  digestAgentConfiguration,
   isAgentConfigurationV1,
 } = require("./agents/agentConfiguration");
 const { createDatabaseRateLimiter } = require("./middleware/databaseRateLimit");
@@ -57,7 +71,17 @@ const {
   getOutboundCallIdempotencyScope,
   scopeOutboundCallIdempotencyKey,
 } = require("./utils/outboundCallIdempotency");
-const { recordFirstAssistantAudioMetric } = require("./observability/callQualityMetrics");
+const {
+  recordFirstAssistantAudioMetric,
+  recordMissingFirstAssistantAudioMetric,
+  recordVoiceResponseLatencyMetric,
+  recordMissingVoiceResponseAudioMetric,
+  recordTtsGenerationMetric,
+  recordAsrConfidenceMetric,
+  recordMissingAsrConfidenceMetric,
+  recordToolExecutionLatencyMetric,
+} = require("./observability/callQualityMetrics");
+const { AssistantResponseTimingTracker } = require("./observability/assistantResponseTiming");
 const { createSpekoSupportReferenceLookupHandler } = require("./observability/spekoSupportReference");
 const Database = require("./db/db");
 const { webhookService } = require("./gateway/statusWebhookService");
@@ -76,6 +100,7 @@ const {
 } = require("./functions/ConnectorPacks");
 const {
   FunctionExecutionService,
+  recordCallToolExecutionEvent,
   getProviderFunctionManifest,
 } = require("./functions/FunctionExecutionService");
 const {
@@ -182,6 +207,7 @@ const {
   evaluateCallCanarySloGuardrail,
 } = require("./observability/callCanary");
 const { runPostCallQaEvaluation } = require("./evaluation/postCallQaService");
+const { VoiceAgentRuntimeSupervisor } = require("./services/voiceAgentRuntimeSupervisor");
 const { PostCallAutomationService } = require("./integrations/postCallAutomation/postCallAutomationService");
 const {
   buildCallCompletionAutomationPayload,
@@ -190,16 +216,9 @@ const {
 const { CrmContactSyncService } = require("./integrations/crm/crmContactSyncService");
 const { assertWebhookAuthConfiguration } = require("./middleware/webhookAuthConfig");
 const {
-  VOICE_RUNTIME_CONTROL_SETTING_KEY,
   clampCanaryPercent: clampVoiceRuntimeCanaryPercent,
   normalizeVoiceRuntimeMode: normalizeVoiceRuntimeModeShared,
-  normalizeVoiceAgentAutoCanaryConfig,
-  sanitizePersistedVoiceRuntimeControls,
-  buildPersistedVoiceRuntimeControlsPayload,
   shouldFallbackVoiceAgentOnDtmf,
-  pruneVoiceAgentAutoCanaryEvents,
-  summarizeVoiceAgentAutoCanaryEvents,
-  evaluateVoiceAgentAutoCanaryDecision,
   applyVoiceRuntimeControlMutation,
 } = require("./core/voiceRuntimeControl");
 
@@ -309,6 +328,10 @@ const inboundRateBuckets = new Map();
 const streamStartTimes = new Map();
 const firstAssistantAudioTiming = new Map();
 const firstAssistantAudioRecorded = new Set();
+const firstAssistantAudioTimingStartedCalls = new Set();
+const firstAssistantAudioObservedCalls = new Set();
+const firstAssistantAudioCallMetadata = new Map();
+const assistantResponseTimingTracker = new AssistantResponseTimingTracker();
 const sttFailureCounts = new Map();
 const activeStreamConnections = new Map();
 const streamStartSeen = new Map(); // callSid -> streamSid (dedupe starts)
@@ -367,6 +390,8 @@ const MINI_APP_REPLAY_CACHE_MAX = 5000;
 const MINI_APP_SESSION_REVOCATION_MAX = 5000;
 const MINI_APP_INTERNAL_REQUEST_TIMEOUT_MS = 10000;
 const MINI_APP_SESSION_REVOCATION_TTL_SECONDS = 365 * 24 * 60 * 60;
+const MINI_APP_SESSION_CLOCK_SKEW_SECONDS = 30;
+const MINI_APP_SESSION_MAX_TTL_SECONDS = 24 * 60 * 60 - MINI_APP_SESSION_CLOCK_SKEW_SECONDS;
 const VONAGE_MAPPING_RECONCILE_BATCH_LIMIT = 250;
 const CALL_RUNTIME_PERSIST_DEBOUNCE_MS = 150;
 const CALL_RUNTIME_STATE_STALE_MS = 6 * 60 * 60 * 1000;
@@ -392,15 +417,6 @@ const GREETING_RECOVERY_DEFAULT_PROMPT =
   "Just checking audio on your side. If you can hear me, say hello.";
 const GREETING_RECOVERY_DEFAULT_FALLBACK =
   "I am having trouble with the audio connection, so I will end this call now. Please call again in a moment.";
-const voiceAgentCircuitEvents = []; // { kind, callSid, at, reason }
-const voiceAgentRuntimeEvents = []; // { kind, callSid, at, reason }
-let voiceAgentForcedLegacyUntilMs = 0;
-let voiceRuntimeModeOverride = null;
-let voiceRuntimeCanaryPercentOverride = null;
-let voiceRuntimeCanaryPercentOverrideSource = null;
-let voiceRuntimeOverrideUpdatedAtMs = 0;
-let voiceAgentAutoCanaryCooldownUntilMs = 0;
-let voiceAgentAutoCanaryLastEvalAtMs = 0;
 
 const defaultPaymentFeatureConfig = Object.freeze({
   enabled: config.payment?.enabled !== false,
@@ -568,58 +584,28 @@ function clampCanaryPercent(value, fallback = 0) {
   return clampVoiceRuntimeCanaryPercent(value, fallback);
 }
 
+const voiceAgentRuntimeSupervisor = new VoiceAgentRuntimeSupervisor({
+  getRuntimeConfig: () => config.deepgram?.voiceAgent || {},
+  getCallCanaryState: () => callCanaryState,
+  getDatabase: () => db,
+  now: () => Date.now(),
+  logger: console,
+});
+
 function getVoiceAgentCircuitConfig() {
-  const cfg = config.deepgram?.voiceAgent?.circuitBreaker || {};
-  return {
-    enabled: cfg.enabled !== false,
-    failureThreshold: Math.max(1, Number(cfg.failureThreshold) || 3),
-    windowMs: Math.max(1000, Number(cfg.windowMs) || 120000),
-    cooldownMs: Math.max(5000, Number(cfg.cooldownMs) || 180000),
-  };
+  return voiceAgentRuntimeSupervisor.getVoiceAgentCircuitConfig();
 }
 
 function isVoiceAgentCircuitOpen(nowMs = Date.now()) {
-  return Number(voiceAgentForcedLegacyUntilMs || 0) > Number(nowMs || Date.now());
+  return voiceAgentRuntimeSupervisor.isVoiceAgentCircuitOpen(nowMs);
 }
 
 function pruneVoiceAgentCircuitEvents(nowMs = Date.now()) {
-  const cfg = getVoiceAgentCircuitConfig();
-  const keepAfter = Number(nowMs || Date.now()) - cfg.windowMs;
-  while (voiceAgentCircuitEvents.length > 0 && voiceAgentCircuitEvents[0].at < keepAfter) {
-    voiceAgentCircuitEvents.shift();
-  }
-  return voiceAgentCircuitEvents.length;
+  return voiceAgentRuntimeSupervisor.pruneVoiceAgentCircuitEvents(nowMs);
 }
 
 function recordVoiceAgentCircuitEvent(kind, callSid, reason = "unknown") {
-  const cfg = getVoiceAgentCircuitConfig();
-  if (!cfg.enabled) return;
-  const now = Date.now();
-  voiceAgentCircuitEvents.push({
-    kind: String(kind || "runtime_error"),
-    callSid: String(callSid || "unknown"),
-    reason: String(reason || "unknown"),
-    at: now,
-  });
-  const recentFailures = pruneVoiceAgentCircuitEvents(now);
-  if (recentFailures < cfg.failureThreshold) return;
-  const nextUntil = now + cfg.cooldownMs;
-  if (nextUntil <= voiceAgentForcedLegacyUntilMs) return;
-  voiceAgentForcedLegacyUntilMs = nextUntil;
-  const payload = {
-    type: "voice_agent_circuit_opened",
-    timestamp: new Date(now).toISOString(),
-    recent_failures: recentFailures,
-    failure_threshold: cfg.failureThreshold,
-    window_ms: cfg.windowMs,
-    cooldown_ms: cfg.cooldownMs,
-    forced_legacy_until: new Date(voiceAgentForcedLegacyUntilMs).toISOString(),
-  };
-  console.warn(JSON.stringify(payload));
-  db?.logServiceHealth?.("voice_agent_runtime", "circuit_opened", payload).catch(
-    () => {},
-  );
-  persistVoiceRuntimeControlSettings("circuit_opened").catch(() => {});
+  return voiceAgentRuntimeSupervisor.recordVoiceAgentCircuitEvent(kind, callSid, reason);
 }
 
 function normalizeVoiceRuntimeMode(value) {
@@ -627,419 +613,55 @@ function normalizeVoiceRuntimeMode(value) {
 }
 
 function getEffectiveVoiceAgentRuntimeConfig() {
-  const runtimeConfig = config.deepgram?.voiceAgent || {};
-  const effective = { ...runtimeConfig };
-  if (voiceRuntimeModeOverride) {
-    effective.mode = voiceRuntimeModeOverride;
-  }
-  if (Number.isFinite(voiceRuntimeCanaryPercentOverride)) {
-    effective.canaryPercent = clampCanaryPercent(voiceRuntimeCanaryPercentOverride, 0);
-  }
-  return effective;
+  return voiceAgentRuntimeSupervisor.getEffectiveVoiceAgentRuntimeConfig();
 }
 
 function getVoiceAgentCircuitStatus() {
-  const now = Date.now();
-  const cfg = getVoiceAgentCircuitConfig();
-  const recentFailures = pruneVoiceAgentCircuitEvents(now);
-  const activeUntil = Number(voiceAgentForcedLegacyUntilMs || 0);
-  return {
-    enabled: cfg.enabled,
-    is_open: activeUntil > now,
-    forced_legacy_until_ms: activeUntil || null,
-    forced_legacy_until:
-      activeUntil > 0 ? new Date(activeUntil).toISOString() : null,
-    recent_failures: recentFailures,
-    failure_threshold: cfg.failureThreshold,
-    window_ms: cfg.windowMs,
-    cooldown_ms: cfg.cooldownMs,
-  };
+  return voiceAgentRuntimeSupervisor.getVoiceAgentCircuitStatus();
 }
 
 function getVoiceAgentAutoCanaryConfig() {
-  return normalizeVoiceAgentAutoCanaryConfig(
-    config.deepgram?.voiceAgent?.autoCanary || {},
-  );
+  return voiceAgentRuntimeSupervisor.getVoiceAgentAutoCanaryConfig();
 }
 
 function pruneVoiceAgentRuntimeEvents(nowMs = Date.now()) {
-  const circuitCfg = getVoiceAgentCircuitConfig();
-  const autoCfg = getVoiceAgentAutoCanaryConfig();
-  const keepWindowMs = Math.max(circuitCfg.windowMs, autoCfg.windowMs);
-  return pruneVoiceAgentAutoCanaryEvents(
-    voiceAgentRuntimeEvents,
-    keepWindowMs,
-    Number(nowMs || Date.now()),
-    4000,
-  );
+  return voiceAgentRuntimeSupervisor.pruneVoiceAgentRuntimeEvents(nowMs);
 }
 
 function mapVoiceAgentFallbackKind(reason = "") {
-  const normalizedReason = String(reason || "")
-    .trim()
-    .toLowerCase();
-  if (normalizedReason === "voice_agent_dtmf_detected") {
-    return "fallback_dtmf";
-  }
-  if (normalizedReason === "voice_agent_no_audio_timeout") {
-    return "fallback_no_audio";
-  }
-  if (normalizedReason.includes("runtime_error")) {
-    return "fallback_runtime";
-  }
-  return "fallback_other";
+  return voiceAgentRuntimeSupervisor.mapVoiceAgentFallbackKind(reason);
 }
 
 function recordVoiceAgentRuntimeEvent(kind, callSid, reason = "unknown") {
-  const now = Date.now();
-  voiceAgentRuntimeEvents.push({
-    kind: String(kind || "unknown"),
-    callSid: String(callSid || "unknown"),
-    reason: String(reason || "unknown"),
-    at: now,
-  });
-  pruneVoiceAgentRuntimeEvents(now);
+  return voiceAgentRuntimeSupervisor.recordVoiceAgentRuntimeEvent(kind, callSid, reason);
 }
 
 function getCallCanaryQualitySignal(windowMs = 300000, nowMs = Date.now()) {
-  const result = callCanaryState?.last_result || null;
-  if (!result || result.skipped === true) {
-    return {
-      available: false,
-      active: false,
-      reason: "missing_result",
-      checked: 0,
-      blocked: 0,
-      warned: 0,
-      adjusted: 0,
-      blocked_rate: 0,
-      warned_rate: 0,
-      adjusted_rate: 0,
-      low_score_rate: 0,
-      avg_score: null,
-      run_age_ms: null,
-      run_at: null,
-    };
-  }
-
-  const quality = result?.quality && typeof result.quality === "object" ? result.quality : {};
-  const checked = Math.max(0, Number(quality.checked) || 0);
-  const blocked = Math.max(0, Number(quality.blocked) || 0);
-  const warned = Math.max(0, Number(quality.warned) || 0);
-  const adjusted = Math.max(0, Number(quality.adjusted) || 0);
-  const runAtRaw = result?.at || callCanaryState?.last_run_at || null;
-  const runAtMs = runAtRaw ? new Date(runAtRaw).getTime() : 0;
-  const runAgeMs =
-    Number.isFinite(runAtMs) && runAtMs > 0 ? Math.max(0, nowMs - runAtMs) : null;
-
-  let scored = 0;
-  let totalScore = 0;
-  let lowScoreCount = 0;
-  const attempts = Array.isArray(result?.attempts) ? result.attempts : [];
-  for (const attempt of attempts) {
-    const score = Number(attempt?.quality?.score);
-    if (!Number.isFinite(score)) continue;
-    scored += 1;
-    totalScore += score;
-    if (score < 70) {
-      lowScoreCount += 1;
-    }
-  }
-
-  const blockedRate = checked > 0 ? blocked / checked : 0;
-  const warnedRate = checked > 0 ? warned / checked : 0;
-  const adjustedRate = checked > 0 ? adjusted / checked : 0;
-  const lowScoreRate = scored > 0 ? lowScoreCount / scored : 0;
-  const avgScore = scored > 0 ? totalScore / scored : null;
-  const staleAfterMs = Math.max(120000, Number(windowMs) || 300000) * 2;
-  const stale =
-    runAgeMs === null || (Number.isFinite(runAgeMs) && runAgeMs > staleAfterMs);
-  const active = checked > 0 && stale !== true;
-
-  return {
-    available: true,
-    active,
-    stale,
-    checked,
-    blocked,
-    warned,
-    adjusted,
-    blocked_rate: blockedRate,
-    warned_rate: warnedRate,
-    adjusted_rate: adjustedRate,
-    low_score_rate: lowScoreRate,
-    avg_score: avgScore,
-    run_age_ms: runAgeMs,
-    run_at: runAtRaw || null,
-  };
+  return voiceAgentRuntimeSupervisor.getCallCanaryQualitySignal(windowMs, nowMs);
 }
 
 function assessCallCanaryQualityBreach(signal = {}) {
-  if (!signal || signal.active !== true) {
-    return { breach: false, reason: "no_active_quality_signal" };
-  }
-  const checked = Math.max(0, Number(signal.checked) || 0);
-  const blocked = Math.max(0, Number(signal.blocked) || 0);
-  const blockedRate = Number.isFinite(Number(signal.blocked_rate))
-    ? Number(signal.blocked_rate)
-    : 0;
-  const lowScoreRate = Number.isFinite(Number(signal.low_score_rate))
-    ? Number(signal.low_score_rate)
-    : 0;
-  const avgScore = Number(signal.avg_score);
-
-  if (blocked > 0 || (checked >= 2 && blockedRate >= 0.34)) {
-    return { breach: true, reason: "call_canary_quality_blocked" };
-  }
-  if (checked >= 2 && lowScoreRate >= 0.5) {
-    return { breach: true, reason: "call_canary_quality_low_score_rate" };
-  }
-  if (checked >= 2 && Number.isFinite(avgScore) && avgScore < 70) {
-    return { breach: true, reason: "call_canary_quality_avg_score_low" };
-  }
-  return { breach: false, reason: "quality_within_threshold" };
+  return voiceAgentRuntimeSupervisor.assessCallCanaryQualityBreach(signal);
 }
 
 function getVoiceAgentAutoCanaryStatus() {
-  const cfg = getVoiceAgentAutoCanaryConfig();
-  const now = Date.now();
-  pruneVoiceAgentRuntimeEvents(now);
-  const summary = summarizeVoiceAgentAutoCanaryEvents(
-    voiceAgentRuntimeEvents,
-    cfg.windowMs,
-    now,
-    voiceAgentAutoCanaryLastEvalAtMs,
-  );
-  const canaryQuality = getCallCanaryQualitySignal(cfg.windowMs, now);
-  const qualityAssessment = assessCallCanaryQualityBreach(canaryQuality);
-  return {
-    enabled: cfg.enabled === true,
-    interval_ms: cfg.intervalMs,
-    window_ms: cfg.windowMs,
-    cooldown_ms: cfg.cooldownMs,
-    min_samples: cfg.minSamples,
-    min_percent: cfg.minPercent,
-    max_percent: cfg.maxPercent,
-    step_up_percent: cfg.stepUpPercent,
-    step_down_percent: cfg.stepDownPercent,
-    max_error_rate: cfg.maxErrorRate,
-    max_fallback_rate: cfg.maxFallbackRate,
-    max_no_audio_fallback_rate: cfg.maxNoAudioFallbackRate,
-    fail_closed_on_breach: cfg.failClosedOnBreach !== false,
-    cooldown_until_ms:
-      voiceAgentAutoCanaryCooldownUntilMs > now
-        ? voiceAgentAutoCanaryCooldownUntilMs
-        : 0,
-    cooldown_until:
-      voiceAgentAutoCanaryCooldownUntilMs > now
-        ? new Date(voiceAgentAutoCanaryCooldownUntilMs).toISOString()
-        : null,
-    last_eval_at:
-      voiceAgentAutoCanaryLastEvalAtMs > 0
-        ? new Date(voiceAgentAutoCanaryLastEvalAtMs).toISOString()
-        : null,
-    summary,
-    call_canary_quality: {
-      ...canaryQuality,
-      breach: qualityAssessment.breach,
-      breach_reason: qualityAssessment.reason,
-    },
-  };
+  return voiceAgentRuntimeSupervisor.getVoiceAgentAutoCanaryStatus();
 }
 
 function getVoiceRuntimeAdminStatus() {
-  const runtimeConfig = config.deepgram?.voiceAgent || {};
-  const effectiveRuntimeConfig = getEffectiveVoiceAgentRuntimeConfig();
-  return {
-    enabled: effectiveRuntimeConfig.enabled === true,
-    configured_mode: normalizeVoiceRuntimeMode(runtimeConfig.mode),
-    effective_mode: normalizeVoiceRuntimeMode(effectiveRuntimeConfig.mode),
-    mode_override: voiceRuntimeModeOverride,
-    configured_canary_percent: clampCanaryPercent(runtimeConfig.canaryPercent, 0),
-    effective_canary_percent: clampCanaryPercent(
-      effectiveRuntimeConfig.canaryPercent,
-      0,
-    ),
-    canary_percent_override:
-      Number.isFinite(voiceRuntimeCanaryPercentOverride)
-        ? clampCanaryPercent(voiceRuntimeCanaryPercentOverride, 0)
-        : null,
-    canary_percent_override_source:
-      Number.isFinite(voiceRuntimeCanaryPercentOverride) &&
-      voiceRuntimeCanaryPercentOverrideSource
-        ? voiceRuntimeCanaryPercentOverrideSource
-        : null,
-    canary_seed:
-      String(effectiveRuntimeConfig.canarySeed || "voice_agent").trim() ||
-      "voice_agent",
-    managed_think_only: effectiveRuntimeConfig.managedThinkOnly !== false,
-    override_updated_at:
-      voiceRuntimeOverrideUpdatedAtMs > 0
-        ? new Date(voiceRuntimeOverrideUpdatedAtMs).toISOString()
-        : null,
-    circuit: getVoiceAgentCircuitStatus(),
-    auto_canary: getVoiceAgentAutoCanaryStatus(),
-  };
+  return voiceAgentRuntimeSupervisor.getVoiceRuntimeAdminStatus();
 }
 
 async function loadVoiceRuntimeControlSettings() {
-  voiceRuntimeModeOverride = null;
-  voiceRuntimeCanaryPercentOverride = null;
-  voiceRuntimeCanaryPercentOverrideSource = null;
-  voiceAgentAutoCanaryCooldownUntilMs = 0;
-  voiceAgentAutoCanaryLastEvalAtMs = 0;
-  voiceAgentForcedLegacyUntilMs = 0;
-  voiceRuntimeOverrideUpdatedAtMs = 0;
-  if (!db?.getSetting) {
-    return getVoiceRuntimeAdminStatus();
-  }
-  try {
-    const raw = await db.getSetting(VOICE_RUNTIME_CONTROL_SETTING_KEY);
-    if (!raw) {
-      return getVoiceRuntimeAdminStatus();
-    }
-    const parsed = JSON.parse(raw);
-    const controls = sanitizePersistedVoiceRuntimeControls(parsed, Date.now());
-    voiceRuntimeModeOverride = controls.modeOverride;
-    voiceRuntimeCanaryPercentOverride = controls.canaryPercentOverride;
-    voiceRuntimeCanaryPercentOverrideSource =
-      controls.canaryPercentOverrideSource || null;
-    voiceAgentForcedLegacyUntilMs = controls.forcedLegacyUntilMs;
-    voiceAgentAutoCanaryCooldownUntilMs = controls.autoCanaryCooldownUntilMs;
-    voiceAgentAutoCanaryLastEvalAtMs = controls.autoCanaryLastEvalAtMs;
-    voiceRuntimeOverrideUpdatedAtMs = controls.updatedAt
-      ? new Date(controls.updatedAt).getTime()
-      : 0;
-  } catch (error) {
-    console.error("Failed to load voice runtime control settings:", error);
-  }
-  return getVoiceRuntimeAdminStatus();
+  return voiceAgentRuntimeSupervisor.loadVoiceRuntimeControlSettings();
 }
 
 async function persistVoiceRuntimeControlSettings(source = "runtime_update") {
-  if (!db?.setSetting) return;
-  try {
-    const payload = buildPersistedVoiceRuntimeControlsPayload(
-      {
-        modeOverride: voiceRuntimeModeOverride,
-        canaryPercentOverride: voiceRuntimeCanaryPercentOverride,
-        canaryPercentOverrideSource: voiceRuntimeCanaryPercentOverrideSource,
-        forcedLegacyUntilMs: voiceAgentForcedLegacyUntilMs,
-        autoCanaryCooldownUntilMs: voiceAgentAutoCanaryCooldownUntilMs,
-        autoCanaryLastEvalAtMs: voiceAgentAutoCanaryLastEvalAtMs,
-      },
-      Date.now(),
-    );
-    payload.source = String(source || "runtime_update");
-    await db.setSetting(
-      VOICE_RUNTIME_CONTROL_SETTING_KEY,
-      JSON.stringify(payload),
-    );
-  } catch (error) {
-    console.error("Failed to persist voice runtime control settings:", error);
-  }
+  return voiceAgentRuntimeSupervisor.persistVoiceRuntimeControlSettings(source);
 }
 
 async function evaluateVoiceAgentAutoCanary(options = {}) {
-  const now = Date.now();
-  const runtimeCfg = config.deepgram?.voiceAgent || {};
-  const autoCfg = getVoiceAgentAutoCanaryConfig();
-  if (!autoCfg.enabled) {
-    voiceAgentAutoCanaryLastEvalAtMs = now;
-    return { applied: false, reason: "disabled" };
-  }
-
-  pruneVoiceAgentRuntimeEvents(now);
-  const summary = summarizeVoiceAgentAutoCanaryEvents(
-    voiceAgentRuntimeEvents,
-    autoCfg.windowMs,
-    now,
-    voiceAgentAutoCanaryLastEvalAtMs,
-  );
-  const qualitySummary = getCallCanaryQualitySignal(autoCfg.windowMs, now);
-  const qualityAssessment = assessCallCanaryQualityBreach(qualitySummary);
-  const effectiveMode = normalizeVoiceRuntimeMode(
-    voiceRuntimeModeOverride || runtimeCfg.mode,
-  );
-  const manualCanaryOverrideActive =
-    Number.isFinite(voiceRuntimeCanaryPercentOverride) &&
-    voiceRuntimeCanaryPercentOverrideSource !== "auto_canary";
-  const currentCanaryPercent = Number.isFinite(voiceRuntimeCanaryPercentOverride)
-    ? clampCanaryPercent(voiceRuntimeCanaryPercentOverride, 0)
-    : clampCanaryPercent(runtimeCfg.canaryPercent, 0);
-  const decision = evaluateVoiceAgentAutoCanaryDecision({
-    config: autoCfg,
-    mode: effectiveMode,
-    manualCanaryOverride: manualCanaryOverrideActive,
-    currentCanaryPercent,
-    configuredCanaryPercent: clampCanaryPercent(runtimeCfg.canaryPercent, 0),
-    summary,
-    qualityBreach: qualityAssessment.breach,
-    qualityBreachReason: qualityAssessment.reason,
-    qualitySummary,
-    circuitOpen: isVoiceAgentCircuitOpen(now),
-    cooldownUntilMs: voiceAgentAutoCanaryCooldownUntilMs,
-    nowMs: now,
-  });
-  voiceAgentAutoCanaryLastEvalAtMs = now;
-
-  if (decision.action !== "set_canary") {
-    if (decision.reason === "manual_override_active") {
-      // Keep auto-controller from overriding explicit admin canary selections.
-      voiceAgentAutoCanaryCooldownUntilMs = Math.max(
-        voiceAgentAutoCanaryCooldownUntilMs,
-        now + autoCfg.cooldownMs,
-      );
-    }
-    return { applied: false, ...decision };
-  }
-
-  const nextCanaryPercent = clampCanaryPercent(decision.nextCanaryPercent, 0);
-  const nextCooldownUntilMs = Number.isFinite(Number(decision.nextCooldownUntilMs))
-    ? Math.max(0, Math.floor(Number(decision.nextCooldownUntilMs)))
-    : 0;
-  const changedCanary =
-    !Number.isFinite(voiceRuntimeCanaryPercentOverride) ||
-    clampCanaryPercent(voiceRuntimeCanaryPercentOverride, 0) !== nextCanaryPercent ||
-    voiceRuntimeCanaryPercentOverrideSource !== "auto_canary";
-  const changedCooldown =
-    nextCooldownUntilMs > 0 && nextCooldownUntilMs !== voiceAgentAutoCanaryCooldownUntilMs;
-  if (!changedCanary && !changedCooldown) {
-    return { applied: false, ...decision };
-  }
-
-  voiceRuntimeCanaryPercentOverride = nextCanaryPercent;
-  voiceRuntimeCanaryPercentOverrideSource = "auto_canary";
-  voiceRuntimeOverrideUpdatedAtMs = now;
-  if (nextCooldownUntilMs > 0) {
-    voiceAgentAutoCanaryCooldownUntilMs = nextCooldownUntilMs;
-  }
-
-  const payload = {
-    type: "voice_agent_auto_canary_update",
-    reason: decision.reason,
-    source: String(options.source || "interval"),
-    now: new Date(now).toISOString(),
-    current_canary_percent: currentCanaryPercent,
-    next_canary_percent: nextCanaryPercent,
-    configured_canary_percent: clampCanaryPercent(runtimeCfg.canaryPercent, 0),
-    cooldown_until:
-      voiceAgentAutoCanaryCooldownUntilMs > 0
-        ? new Date(voiceAgentAutoCanaryCooldownUntilMs).toISOString()
-        : null,
-    summary: {
-      ...summary,
-      call_canary_quality: qualitySummary,
-    },
-  };
-  console.warn(JSON.stringify(payload));
-  db?.logServiceHealth?.("voice_agent_runtime", "auto_canary_update", payload).catch(
-    () => {},
-  );
-  await persistVoiceRuntimeControlSettings(
-    `auto_canary_${String(decision.reason || "update")}`,
-  );
-  return { applied: true, ...decision, summary };
+  return voiceAgentRuntimeSupervisor.evaluateVoiceAgentAutoCanary(options);
 }
 
 function stableVoiceRuntimeBucket(callSid, seed = "voice_agent") {
@@ -1116,7 +738,7 @@ function selectTwilioVoiceRuntime(callSid, callConfig) {
       mode: "legacy",
       useVoiceAgent: false,
       reason: "voice_agent_circuit_open",
-      forcedLegacyUntilMs: voiceAgentForcedLegacyUntilMs,
+      forcedLegacyUntilMs: voiceAgentRuntimeSupervisor.getState().forcedLegacyUntilMs,
     };
   }
 
@@ -2860,6 +2482,8 @@ function buildRuntimeSnapshotPayload(callSid, patch = {}) {
   payload.snapshot = {
     agent_configuration_snapshot:
       callConfig.agent_configuration_snapshot || null,
+    agent_configuration_digest:
+      callConfig.agent_configuration_digest || null,
     flow_state_reason: callConfig.flow_state_reason || null,
     digit_intent_mode: callConfig?.digit_intent?.mode || null,
     tool_in_progress: callConfig?.tool_in_progress || null,
@@ -3255,11 +2879,9 @@ function buildCallStatusDedupePayload(payload = {}) {
 
 async function shouldProcessCallStatusPayloadAsync(payload = {}, options = {}) {
   if (options.skipDedupe) return true;
-  if (!shouldProcessCallStatusPayload(payload, options)) {
-    return false;
-  }
+  const dedupeKey = buildCallStatusDedupeKey(payload);
   if (!db?.reserveProviderEventIdempotency) {
-    return true;
+    return shouldProcessCallStatusPayload(payload, options);
   }
   try {
     return await shouldProcessProviderEventAsync(
@@ -3268,9 +2890,11 @@ async function shouldProcessCallStatusPayloadAsync(payload = {}, options = {}) {
       { ttlMs: Math.max(CALL_STATUS_DEDUPE_MS, 60_000) },
     );
   } catch (error) {
-    // Fail open with in-memory dedupe if persistence layer is temporarily unavailable.
-    console.error("Call status idempotency persistence unavailable:", error);
-    return true;
+    callStatusDedupe.delete(dedupeKey);
+    console.error("Call status idempotency persistence unavailable:", {
+      code: error?.code || "provider_event_idempotency_unavailable",
+    });
+    throw error;
   }
 }
 
@@ -3306,11 +2930,8 @@ async function shouldProcessProviderEventAsync(
   dedupePayload = {},
   options = {},
 ) {
-  if (!shouldProcessProviderEvent(source, dedupePayload, options)) {
-    return false;
-  }
   if (!db?.reserveProviderEventIdempotency) {
-    return true;
+    return shouldProcessProviderEvent(source, dedupePayload, options);
   }
   const ttlMs =
     Number.isFinite(Number(options.ttlMs)) && Number(options.ttlMs) > 0
@@ -3326,7 +2947,10 @@ async function shouldProcessProviderEventAsync(
     });
     return reserved?.reserved !== false;
   } catch (error) {
-    console.error("Provider event idempotency persistence failed:", error);
+    providerEventDedupe.delete(fingerprint.key);
+    console.error("Provider event idempotency persistence failed:", {
+      code: error?.code || "provider_event_idempotency_unavailable",
+    });
     const dedupeError = new Error("provider_event_idempotency_unavailable");
     dedupeError.code = "provider_event_idempotency_unavailable";
     dedupeError.cause = error;
@@ -3862,6 +3486,9 @@ function buildInboundCallConfig(callSid, payload = {}, options = {}) {
         }
       : null
   );
+  const inboundAgentConfigurationSnapshot = inboundTemplate
+    ? buildLegacyCallTemplateAgentConfiguration(inboundTemplate)
+    : null;
   const callConfig = {
     prompt: effectivePrompt,
     first_message: effectiveFirstMessage,
@@ -3907,9 +3534,8 @@ function buildInboundCallConfig(callSid, payload = {}, options = {}) {
       Number.isFinite(Number(route.script_version || fallbackScript?.version))
         ? Math.max(1, Math.floor(Number(route.script_version || fallbackScript?.version)))
         : null,
-    agent_configuration_snapshot: inboundTemplate
-      ? buildLegacyCallTemplateAgentConfiguration(inboundTemplate)
-      : null,
+    agent_configuration_snapshot: inboundAgentConfigurationSnapshot,
+    agent_configuration_digest: digestAgentConfiguration(inboundAgentConfigurationSnapshot),
     emotion: route.emotion || null,
     urgency: route.urgency || null,
     technical_level: route.technical_level || null,
@@ -4108,6 +3734,8 @@ async function ensureCallRecord(
         : null,
       agent_configuration_snapshot:
         callConfig.agent_configuration_snapshot || null,
+      agent_configuration_digest:
+        callConfig.agent_configuration_digest || null,
       call_profile: callConfig.call_profile || null,
       conversation_profile_lock:
         callConfig.conversation_profile_lock ?? null,
@@ -4298,6 +3926,11 @@ async function hydrateCallConfigFromDb(callSid) {
       typeof state.agent_configuration_snapshot === "object" &&
       !Array.isArray(state.agent_configuration_snapshot)
         ? state.agent_configuration_snapshot
+        : null,
+    agent_configuration_digest:
+      typeof state?.agent_configuration_digest === "string" &&
+      /^sha256:[a-f0-9]{64}$/.test(state.agent_configuration_digest)
+        ? state.agent_configuration_digest
         : null,
     emotion: state?.emotion || null,
     urgency: state?.urgency || null,
@@ -4708,10 +4341,10 @@ function pruneTwilioTtsCache() {
   }
 }
 
-async function synthesizeTwilioTtsAudio(text, voiceModel) {
+async function synthesizeTwilioTtsAudio(text, voiceModel, fetchImpl = fetch) {
   const model = voiceModel || resolveDeepgramVoiceModel(null);
   const url = `https://api.deepgram.com/v1/speak?model=${encodeURIComponent(model)}&encoding=mulaw&sample_rate=8000&container=none`;
-  const response = await fetch(url, {
+  const response = await fetchImpl(url, {
     method: "POST",
     headers: {
       Authorization: `Token ${config.deepgram.apiKey}`,
@@ -4721,13 +4354,9 @@ async function synthesizeTwilioTtsAudio(text, voiceModel) {
     timeout: TWILIO_TTS_FETCH_TIMEOUT_MS,
   });
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(
-      "Deepgram TTS error:",
-      response.status,
-      response.statusText,
-      errorText,
-    );
+    console.error("Deepgram TTS request failed", {
+      status_code: Number.isSafeInteger(response.status) ? response.status : null,
+    });
     return null;
   }
   const arrayBuffer = await response.arrayBuffer();
@@ -5388,11 +5017,17 @@ function clearFirstMediaWatchdog(callSid) {
 
 function beginFirstAssistantAudioTiming(callSid, callConfig) {
   if (!callSid) return;
-  firstAssistantAudioTiming.set(callSid, {
+  const timing = {
     startedAtMs: Date.now(),
     provider: normalizeProviderName(callConfig?.provider || currentProvider) || "unknown",
     direction: callConfig?.inbound === true ? "inbound" : "outbound",
+  };
+  firstAssistantAudioTiming.set(callSid, timing);
+  firstAssistantAudioCallMetadata.set(callSid, {
+    provider: timing.provider,
+    direction: timing.direction,
   });
+  firstAssistantAudioTimingStartedCalls.add(callSid);
   firstAssistantAudioRecorded.delete(callSid);
 }
 
@@ -5401,6 +5036,7 @@ function recordFirstAssistantAudio(callSid, runtime) {
   const timing = firstAssistantAudioTiming.get(callSid);
   if (!timing || !Number.isFinite(timing.startedAtMs)) return;
   firstAssistantAudioRecorded.add(callSid);
+  firstAssistantAudioObservedCalls.add(callSid);
   const elapsedMs = Math.max(0, Date.now() - timing.startedAtMs);
   void recordFirstAssistantAudioMetric(db, {
     callSid,
@@ -5412,10 +5048,65 @@ function recordFirstAssistantAudio(callSid, runtime) {
   }).catch(() => {});
 }
 
+function trackAsrConfidence(transcriptionService, callSid, provider, callConfig) {
+  transcriptionService?.on?.("confidence", ({ value } = {}) => {
+    const record = value === null
+      ? recordMissingAsrConfidenceMetric
+      : recordAsrConfidenceMetric;
+    void record(db, {
+      callSid,
+      confidence: value,
+      provider,
+      sttProvider: "deepgram",
+      direction: callConfig?.inbound === true ? "inbound" : "outbound",
+    });
+  });
+}
+
+function beginAssistantResponseTiming(callSid, interactionIndex, callConfig, runtime) {
+  assistantResponseTimingTracker.begin({
+    callSid,
+    interactionIndex,
+    provider: normalizeProviderName(callConfig?.provider || currentProvider) || "unknown",
+    direction: callConfig?.inbound === true ? "inbound" : "outbound",
+    runtime,
+  });
+}
+
+function recordAssistantResponseFirstAudio(callSid, runtime, interactionIndex) {
+  const sample = assistantResponseTimingTracker.record(callSid, interactionIndex, runtime);
+  if (!sample) return;
+  void recordVoiceResponseLatencyMetric(db, sample);
+}
+
+async function finalizeAssistantResponseTimings(callSid) {
+  const missingTurns = assistantResponseTimingTracker.finalize(callSid);
+  for (const timing of missingTurns) {
+    await recordMissingVoiceResponseAudioMetric(db, timing);
+  }
+}
+
 function clearFirstAssistantAudioTiming(callSid) {
   if (!callSid) return;
   firstAssistantAudioTiming.delete(callSid);
   firstAssistantAudioRecorded.delete(callSid);
+}
+
+async function finalizeFirstAssistantAudioTiming(callSid) {
+  if (!callSid) return;
+  await finalizeAssistantResponseTimings(callSid);
+  const metadata = firstAssistantAudioCallMetadata.get(callSid);
+  if (firstAssistantAudioTimingStartedCalls.has(callSid) && !firstAssistantAudioObservedCalls.has(callSid)) {
+    await recordMissingFirstAssistantAudioMetric(db, {
+      callSid,
+      provider: metadata?.provider || "unknown",
+      direction: metadata?.direction || "outbound",
+    });
+  }
+  clearFirstAssistantAudioTiming(callSid);
+  firstAssistantAudioTimingStartedCalls.delete(callSid);
+  firstAssistantAudioObservedCalls.delete(callSid);
+  firstAssistantAudioCallMetadata.delete(callSid);
 }
 
 function markStreamMediaSeen(callSid) {
@@ -5542,8 +5233,7 @@ async function scheduleTwilioStreamReconnect(callSid, host, reason, retryPlan) {
   setTimeout(async () => {
     try {
       const twiml = buildTwilioStreamTwiml(host, { callSid });
-      const client = twilio(config.twilio.accountSid, config.twilio.authToken);
-      await client.calls(callSid).update({ twiml });
+      await getTwilioVoiceAdapter().updateCallTwiML(callSid, twiml);
       await db
         .updateCallState(callSid, "stream_retry", {
           provider: "twilio",
@@ -5923,7 +5613,6 @@ async function handleStreamTimeout(callSid, host, options = {}) {
       config.twilio?.accountSid &&
       config.twilio?.authToken
     ) {
-      const client = twilio(config.twilio.accountSid, config.twilio.authToken);
       const response = new VoiceResponse();
       const playback = await appendHostedTwilioSpeech(
         response,
@@ -5945,7 +5634,7 @@ async function handleStreamTimeout(callSid, host, options = {}) {
         );
       }
       response.hangup();
-      await client.calls(callSid).update({ twiml: response.toString() });
+      await getTwilioVoiceAdapter().updateCallTwiML(callSid, response.toString());
     } else {
       await endCallForProvider(callSid);
     }
@@ -7481,6 +7170,39 @@ async function isMiniAppSessionRevoked(jti, options = {}) {
   });
 }
 
+async function checkDurableMiniAppSessionRevocation(jti, options = {}) {
+  const normalizedJti = String(jti || "").trim();
+  if (!normalizedJti || Buffer.byteLength(normalizedJti, "utf8") > 128) {
+    return { ok: false, status: 401, code: "miniapp_auth_invalid" };
+  }
+  try {
+    const check = Object.prototype.hasOwnProperty.call(options, "check")
+      ? options.check
+      : db?.isProviderEventIdempotencyActive;
+    if (typeof check !== "function") {
+      return { ok: false, status: 503, code: "miniapp_session_revocation_unavailable" };
+    }
+    const result = await check.call(db, {
+      source: "miniapp_session_revocation",
+      payload_hash: crypto.createHash("sha256").update(normalizedJti).digest("hex"),
+      event_key: `miniapp_session_revocation:${crypto.createHash("sha256").update(normalizedJti).digest("hex")}`,
+    });
+    if (result?.store && result.store !== "db") {
+      return { ok: false, status: 503, code: "miniapp_session_revocation_unavailable" };
+    }
+    if (result?.active !== true && result?.active !== false) {
+      return { ok: false, status: 503, code: "miniapp_session_revocation_unavailable" };
+    }
+    return { ok: true, revoked: result.active === true, store: "db" };
+  } catch (error) {
+    console.error("miniapp_session_revocation_check_error", {
+      request_id: options.requestId || null,
+      reason: buildErrorDetails(error),
+    });
+    return { ok: false, status: 503, code: "miniapp_session_revocation_unavailable" };
+  }
+}
+
 async function revokeMiniAppSession(jti, ttlSeconds, options = {}) {
   return reserveMiniAppEphemeralKey({
     source: "miniapp_session_revocation",
@@ -7490,6 +7212,72 @@ async function revokeMiniAppSession(jti, ttlSeconds, options = {}) {
     fallbackMaxSize: MINI_APP_SESSION_REVOCATION_MAX,
     requestId: options.requestId || null,
   });
+}
+
+async function durablyRevokeMiniAppSession(session = {}, options = {}) {
+  const jti = String(session?.jti || "").trim();
+  if (!jti) {
+    return {
+      ok: false,
+      status: 401,
+      code: "miniapp_auth_invalid",
+      message: "Mini App session token is missing its revocation id",
+    };
+  }
+  const nowSeconds = Number.isFinite(Number(options.nowSeconds))
+    ? Math.floor(Number(options.nowSeconds))
+    : Math.floor(Date.now() / 1000);
+  const expSeconds = Number(session?.exp);
+  const ttlSeconds = Number.isFinite(expSeconds) && expSeconds > 0
+    ? Math.max(30, Math.ceil(expSeconds + MINI_APP_SESSION_CLOCK_SKEW_SECONDS - nowSeconds))
+    : MINI_APP_SESSION_REVOCATION_TTL_SECONDS;
+  let result;
+  try {
+    const revoke = options.revoke || revokeMiniAppSession;
+    result = await revoke(jti, ttlSeconds, {
+      requestId: options.requestId || null,
+    });
+  } catch (error) {
+    console.error("miniapp_session_revocation_error", {
+      request_id: options.requestId || null,
+      reason: buildErrorDetails(error),
+    });
+    result = null;
+  }
+  if (result?.store !== "db") {
+    return {
+      ok: false,
+      status: 503,
+      code: "miniapp_session_revocation_unavailable",
+      message: "Session revocation storage is unavailable; retry the request",
+    };
+  }
+  if (result.reserved !== true) {
+    return {
+      ok: false,
+      status: 401,
+      code: "miniapp_token_revoked",
+      message: "Mini App session token was already revoked",
+    };
+  }
+  return { ok: true, store: "db" };
+}
+
+function resolveMiniAppSessionTtlSeconds(configuredTtlSeconds) {
+  const parsed = Number(configuredTtlSeconds);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 900;
+  return Math.min(
+    MINI_APP_SESSION_MAX_TTL_SECONDS,
+    Math.max(60, Math.floor(parsed)),
+  );
+}
+
+function isMiniAppSessionLifetimeSupported(session = {}) {
+  const issuedAtSeconds = Number(session?.iat);
+  const expiresAtSeconds = Number(session?.exp);
+  return Number.isFinite(issuedAtSeconds) && Number.isFinite(expiresAtSeconds) &&
+    expiresAtSeconds > issuedAtSeconds &&
+    expiresAtSeconds - issuedAtSeconds <= MINI_APP_SESSION_MAX_TTL_SECONDS;
 }
 
 function getMiniAppAlertThreshold(signal) {
@@ -8387,7 +8175,7 @@ async function requireMiniAppSession(req, res, next) {
   }
   try {
     const session = verifyMiniAppSessionToken(token, config.miniApp?.sessionSecret, {
-      skewSeconds: 30,
+      skewSeconds: MINI_APP_SESSION_CLOCK_SKEW_SECONDS,
     });
     const telegramId = String(session.telegram_id || "").trim();
     if (!telegramId) {
@@ -8401,6 +8189,35 @@ async function requireMiniAppSession(req, res, next) {
         401,
         "miniapp_auth_invalid",
         "Mini App session token is missing telegram_id",
+        req.requestId || null,
+      );
+    }
+    const sessionJti = String(session.jti || "").trim();
+    if (!sessionJti || Buffer.byteLength(sessionJti, "utf8") > 128) {
+      noteMiniAppAlertSignal("auth_failures", {
+        route: req.path || req.originalUrl || "/miniapp",
+        code: "miniapp_auth_invalid",
+        request_id: req.requestId || null,
+      });
+      return sendApiError(
+        res,
+        401,
+        "miniapp_auth_invalid",
+        "Mini App session token is missing a valid revocation id",
+        req.requestId || null,
+      );
+    }
+    if (!isMiniAppSessionLifetimeSupported(session)) {
+      noteMiniAppAlertSignal("auth_failures", {
+        route: req.path || req.originalUrl || "/miniapp",
+        code: "miniapp_auth_invalid",
+        request_id: req.requestId || null,
+      });
+      return sendApiError(
+        res,
+        401,
+        "miniapp_auth_invalid",
+        "Mini App session token lifetime is outside the supported range",
         req.requestId || null,
       );
     }
@@ -8418,10 +8235,21 @@ async function requireMiniAppSession(req, res, next) {
         req.requestId || null,
       );
     }
-    const isRevoked = await isMiniAppSessionRevoked(String(session.jti || ""), {
+    const revocationCheck = await checkDurableMiniAppSessionRevocation(String(session.jti || ""), {
       requestId: req.requestId || null,
     });
-    if (isRevoked) {
+    if (!revocationCheck.ok) {
+      return sendApiError(
+        res,
+        revocationCheck.status,
+        revocationCheck.code,
+        revocationCheck.code === "miniapp_auth_invalid"
+          ? "Mini App session token is missing a valid revocation id"
+          : "Session revocation storage is unavailable; retry the request",
+        req.requestId || null,
+      );
+    }
+    if (revocationCheck.revoked) {
       noteMiniAppAlertSignal("auth_failures", {
         route: req.path || req.originalUrl || "/miniapp",
         code: "miniapp_token_revoked",
@@ -9322,6 +9150,12 @@ async function runMiniAppCallScriptLocalBridge(options = {}) {
   });
 }
 
+function getMiniAppBridgeAdminToken(actorTelegramId) {
+  const actorId = String(actorTelegramId || "").trim();
+  const actorToken = actorId ? config.admin?.userTokens?.[actorId] : null;
+  return actorToken || config.admin?.apiToken || null;
+}
+
 async function callMiniAppBridgeApi(options = {}) {
   const method = String(options.method || "GET").toUpperCase();
   const path = String(options.path || "/").trim() || "/";
@@ -9362,6 +9196,7 @@ async function callMiniAppBridgeApi(options = {}) {
   const requestPath = buildInternalRequestPath(options.path || "/", options.query);
   const targetUrl = `http://127.0.0.1:${PORT}${requestPath}`;
   const requestId = options.requestId || null;
+  const adminToken = getMiniAppBridgeAdminToken(options.actorTelegramId);
   const body =
     method === "GET" || method === "HEAD"
       ? undefined
@@ -9379,7 +9214,9 @@ async function callMiniAppBridgeApi(options = {}) {
           "x-idempotency-key": idempotencyKey,
         }
       : {}),
-    ...(config.admin?.apiToken ? { [ADMIN_HEADER_NAME]: config.admin.apiToken } : {}),
+    ...(adminToken
+      ? { [ADMIN_HEADER_NAME]: adminToken }
+      : {}),
     ...buildInternalHmacHeaders(method, requestPath, body),
   };
 
@@ -9828,7 +9665,14 @@ app.use("/api/customer", createCustomerAccountRouter({
   validateCustomerProviderToolset: async () => {
     const adapter = getSpekoVoiceAdapter();
     const tools = await adapter.listAgentTools(config.speko?.agentId, { available: true });
-    return Array.isArray(tools) && tools.length === 0;
+    const expectedWebhookUrl = normalizeWebhookUrl(
+      String(process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL || "").trim() ||
+      buildPublicHttpUrl("/webhook/speko/tools"),
+    );
+    return isCustomerProviderToolsetAllowed(tools, {
+      knowledgeToolsEnabled: config.customerAccounts?.stagingCalls?.knowledgeToolsEnabled === true,
+      webhookUrl: expectedWebhookUrl,
+    });
   },
   initiateCustomerCall: ({ payload, requestId, ownership }) =>
     placeOutboundCall(
@@ -10028,6 +9872,15 @@ async function processNormalFlowTranscript(
   }
   if (shouldSkipNormalInput(callSid, cleaned)) return;
 
+  const responseInteractionIndex = typeof getInteractionCount === "function"
+    ? getInteractionCount()
+    : 0;
+  beginAssistantResponseTiming(
+    callSid,
+    responseInteractionIndex,
+    callConfigurations.get(callSid),
+    "tts",
+  );
   normalFlowBuffers.set(callSid, { text: cleaned, at: Date.now() });
   if (normalFlowProcessing.has(callSid)) {
     return;
@@ -10516,6 +10369,7 @@ const telephonyTools = [
 function buildTelephonyImplementations(callSid, gptService = null) {
   const withToolExecution = (toolName, handler) => async (args = {}) => {
     const now = Date.now();
+    let outcome = "success";
     const existingLock = callToolInFlight.get(callSid);
     if (
       existingLock &&
@@ -10565,6 +10419,7 @@ function buildTelephonyImplementations(callSid, gptService = null) {
       });
       return result;
     } catch (error) {
+      outcome = "failure";
       webhookService.addLiveEvent(callSid, `⚠️ ${toolName} failed`, {
         force: true,
       });
@@ -10575,6 +10430,13 @@ function buildTelephonyImplementations(callSid, gptService = null) {
         message: error?.message || "Tool failed",
       };
     } finally {
+      void recordToolExecutionLatencyMetric(db, {
+        callSid,
+        tool: toolName,
+        provider: callConfigurations.get(callSid)?.provider || currentProvider,
+        outcome,
+        elapsedMs: Date.now() - now,
+      });
       const lock = callToolInFlight.get(callSid);
       if (!lock || lock.tool === toolName) {
         callToolInFlight.delete(callSid);
@@ -12221,6 +12083,7 @@ function applyTelephonyTools(
       maxResultBytes: 64 * 1024,
       maxExecutions: 64,
       authorizeExecution: authorizePersistedCallTool,
+      onExecutionEvent: (event) => recordCallToolExecutionEvent(db, event),
     });
     callFunctionExecutionServices.set(callSid, functionExecutionService);
   } else {
@@ -12842,6 +12705,7 @@ const vonageCallMap = new Map();
 
 let plivoVoiceAdapter = null;
 let vonageVoiceAdapter = null;
+let twilioVoiceAdapter = null;
 let spekoVoiceAdapter = null;
 const spekoAgentToolSyncLocks = new Set();
 const spekoAgentDraftUpdateLocks = new Set();
@@ -13239,6 +13103,9 @@ function scheduleVonageMappingReconciler() {
 
 async function reconcileStaleSpekoCalls() {
   if (!db?.db || config.speko?.enabled !== true) return { scanned: 0, reconciled: 0, failed: 0 };
+  if (spekoCallReconcilerState.running) {
+    return { scanned: 0, reconciled: 0, failed: 0, skipped: "already_running" };
+  }
   spekoCallReconcilerState.running = true;
   spekoCallReconcilerState.lastStartedAt = new Date().toISOString();
   spekoCallReconcilerState.lastErrorCode = null;
@@ -13528,6 +13395,17 @@ function requireAdminToken(req, res, next) {
   return res.status(403).json({ success: false, error: "Admin token required" });
 }
 
+function getAdminActorIdForRequest(req, suppliedActor = null) {
+  const identity = req?.adminIdentity;
+  if (identity?.source === "named_admin_token" && identity.actorId) {
+    return String(identity.actorId).trim().slice(0, 128) || null;
+  }
+  const candidate = suppliedActor || req?.headers?.["x-admin-user"];
+  return candidate === null || candidate === undefined
+    ? null
+    : String(candidate).trim().slice(0, 128) || null;
+}
+
 function requireNamedAdminToken(req, res, next) {
   return requireAdminToken(req, res, () => {
     if (req.adminIdentity?.source !== "named_admin_token") {
@@ -13535,6 +13413,35 @@ function requireNamedAdminToken(req, res, next) {
     }
     return next();
   });
+}
+
+function requireNamedAdminScope(scope) {
+  const middleware = (req, res, next) => requireNamedAdminToken(req, res, () => {
+    if (config.admin?.namedScopesEnforced !== true) return next();
+    const actorScopes = config.admin?.userScopes?.[req.adminIdentity?.actorId];
+    if (!Array.isArray(actorScopes) || (!actorScopes.includes("*") && !actorScopes.includes(scope))) {
+      return res.status(403).json({ success: false, error: "admin_scope_required", required_scope: scope });
+    }
+    return next();
+  });
+  middleware.requiredNamedAdminScope = scope;
+  return middleware;
+}
+
+function requireAdminScope(scope) {
+  const middleware = (req, res, next) => requireAdminToken(req, res, () => {
+    if (config.admin?.namedScopesEnforced !== true) return next();
+    if (req.adminIdentity?.source !== "named_admin_token") {
+      return res.status(403).json({ success: false, error: "named_admin_token_required" });
+    }
+    const actorScopes = config.admin?.userScopes?.[req.adminIdentity?.actorId];
+    if (!Array.isArray(actorScopes) || (!actorScopes.includes("*") && !actorScopes.includes(scope))) {
+      return res.status(403).json({ success: false, error: "admin_scope_required", required_scope: scope });
+    }
+    return next();
+  });
+  middleware.requiredAdminScope = scope;
+  return middleware;
 }
 
 function hasAdminToken(req) {
@@ -14581,6 +14488,17 @@ function getPlivoVoiceAdapter() {
   return plivoVoiceAdapter;
 }
 
+function getTwilioVoiceAdapter() {
+  if (!twilioVoiceAdapter) {
+    twilioVoiceAdapter = new TwilioVoiceAdapter({
+      accountSid: config.twilio?.accountSid,
+      authToken: config.twilio?.authToken,
+      requestTimeoutMs: config.twilio?.requestTimeoutMs,
+    }, { twilioFactory: twilio });
+  }
+  return twilioVoiceAdapter;
+}
+
 async function endCallForProvider(callSid) {
   const callConfig =
     callConfigurations.get(callSid) ||
@@ -14588,13 +14506,7 @@ async function endCallForProvider(callSid) {
   const provider = callConfig?.provider || currentProvider;
 
   if (provider === "twilio") {
-    const accountSid = config.twilio.accountSid;
-    const authToken = config.twilio.authToken;
-    if (!accountSid || !authToken) {
-      throw new Error("Twilio credentials not configured");
-    }
-    const client = twilio(accountSid, authToken);
-    await client.calls(callSid).update({ status: "completed" });
+    await getTwilioVoiceAdapter().hangupCall(callSid);
     return;
   }
 
@@ -14823,20 +14735,63 @@ function startBackgroundWorkers() {
     spekoWebhookInboxWorkerRunning = true;
     try {
       for (let index = 0; index < 10; index += 1) {
-        const event = await db.leaseNextSpekoWebhookInboxEvent(30);
+        const leaseSeconds = 30;
+        const event = await db.leaseNextSpekoWebhookInboxEvent(leaseSeconds);
         if (!event) break;
         try {
           const handler = app.locals?.spekoWebhookHandler;
           if (typeof handler?.processInboxRecord !== "function") {
-            await db.retrySpekoWebhookInboxEvent(event.event_id, "speko_inbox_processor_unavailable");
+            await db.retrySpekoWebhookInboxEvent(
+              event.event_id,
+              "speko_inbox_processor_unavailable",
+              8,
+              { leaseToken: event.lease_token },
+            );
             break;
           }
-          const result = await handler.processInboxRecord(event);
-          if (Number(result?.statusCode) >= 500) {
-            await db.retrySpekoWebhookInboxEvent(event.event_id, result?.body?.error || "speko_webhook_processing_failed");
+          let heartbeatStopped = false;
+          const heartbeat = setInterval(() => {
+            if (heartbeatStopped) return;
+            db.renewSpekoWebhookInboxEventLease(event.event_id, event.lease_token, leaseSeconds)
+              .then((renewed) => {
+                if (!heartbeatStopped && !renewed) {
+                  console.warn("Speko webhook inbox lease renewal was fenced", {
+                    event_id: String(event.event_id || "").slice(0, 80),
+                  });
+                }
+              })
+              .catch((error) => {
+                if (!heartbeatStopped) {
+                  console.error("Speko webhook inbox lease renewal failed:", {
+                    code: error?.code || "speko_webhook_lease_renewal_failed",
+                  });
+                }
+              });
+          }, 10000);
+          heartbeat.unref?.();
+          try {
+            const result = await handler.processInboxRecord(event);
+            const statusCode = Number(result?.statusCode) || 0;
+            if (statusCode < 200 || statusCode >= 300) {
+              const permanentFailure = statusCode >= 400 && statusCode < 500;
+              await db.retrySpekoWebhookInboxEvent(
+                event.event_id,
+                result?.body?.error || "speko_webhook_processing_failed",
+                permanentFailure ? event.attempts : 8,
+                { leaseToken: event.lease_token },
+              );
+            }
+          } finally {
+            heartbeatStopped = true;
+            clearInterval(heartbeat);
           }
         } catch (error) {
-          await db.retrySpekoWebhookInboxEvent(event.event_id, error?.code || "speko_webhook_worker_failed").catch(() => {});
+          await db.retrySpekoWebhookInboxEvent(
+            event.event_id,
+            error?.code || "speko_webhook_worker_failed",
+            8,
+            { leaseToken: event.lease_token },
+          ).catch(() => {});
           console.error("Speko webhook inbox worker failed:", { code: error?.code || "speko_webhook_worker_failed" });
         }
       }
@@ -14859,19 +14814,43 @@ function startBackgroundWorkers() {
 
   setInterval(() => {
     smsService.processScheduledMessages().catch((error) => {
-      console.error("❌ Scheduled SMS processing error:", error);
+      const safeError = getSafeSmsErrorDetails(
+        error,
+        "sms_scheduled_processing_failed",
+        "Scheduled SMS processing failed",
+      );
+      console.error("sms_scheduled_processing_error", {
+        code: safeError.code,
+        error: safeError.message,
+      });
     });
   }, 60000); // Check every minute
 
   if (config.sms?.reconcile?.enabled !== false) {
     setInterval(() => {
       smsService.reconcileStaleOutboundStatuses().catch((error) => {
-        console.error("❌ SMS reconcile worker error:", error);
+        const safeError = getSafeSmsErrorDetails(
+          error,
+          "sms_reconcile_failed",
+          "SMS reconciliation failed",
+        );
+        console.error("sms_reconcile_worker_error", {
+          code: safeError.code,
+          error: safeError.message,
+        });
       });
     }, Number(config.sms?.reconcile?.intervalMs) || 120000);
 
     smsService.reconcileStaleOutboundStatuses().catch((error) => {
-      console.error("❌ Initial SMS reconcile run failed:", error);
+      const safeError = getSafeSmsErrorDetails(
+        error,
+        "sms_reconcile_failed",
+        "SMS reconciliation failed",
+      );
+      console.error("sms_reconcile_initial_error", {
+        code: safeError.code,
+        error: safeError.message,
+      });
     });
   }
 
@@ -15087,8 +15066,7 @@ async function speakAndEndCall(callSid, message, reason = "completed") {
           );
         }
         response.hangup();
-        const client = twilio(accountSid, authToken);
-        await client.calls(callSid).update({ twiml: response.toString() });
+        await getTwilioVoiceAdapter().updateCallTwiML(callSid, response.toString());
         return;
       }
     } catch (twilioError) {
@@ -15532,7 +15510,18 @@ app.ws("/connection", (ws, req) => {
       console.error("Stream service error:", error);
     });
     const transcriptionService = new TranscriptionService();
+    trackAsrConfidence(transcriptionService, callSid, "twilio", callConfig);
     const ttsService = new TextToSpeechService({});
+    ttsService.on("generation", ({ success }) => {
+      const callConfig = callConfigurations.get(callSid);
+      void recordTtsGenerationMetric(db, {
+        callSid,
+        provider: "twilio",
+        direction: callConfig?.inbound === true ? "inbound" : "outbound",
+        runtime: "legacy",
+        success,
+      });
+    });
     // Prewarm TTS to reduce first-synthesis delay (silent)
     ttsService
       .generate(
@@ -16075,6 +16064,7 @@ app.ws("/connection", (ws, req) => {
                 clearVoiceAgentNoAudioTimer();
                 voiceAgentLastAudioAt = Date.now();
                 recordFirstAssistantAudio(callSid, "voice_agent");
+                recordAssistantResponseFirstAudio(callSid, "voice_agent", interactionCount);
                 const level = estimateAudioLevelFromBase64(base64);
                 webhookService
                   .setLiveCallPhase(callSid, "agent_speaking", {
@@ -16155,6 +16145,7 @@ app.ws("/connection", (ws, req) => {
                       });
                       return;
                     }
+                    beginAssistantResponseTiming(callSid, interactionCount + 1, callConfig, "voice_agent");
                     interactionCount += 1;
                     const activeSession = activeCalls.get(callSid);
                     if (activeSession) {
@@ -16996,6 +16987,10 @@ app.ws("/connection", (ws, req) => {
               callDirections.delete(sid);
               activeStreamConnections.delete(sid);
               clearFirstAssistantAudioTiming(sid);
+              assistantResponseTimingTracker.clear(sid);
+              firstAssistantAudioTimingStartedCalls.delete(sid);
+              firstAssistantAudioObservedCalls.delete(sid);
+              firstAssistantAudioCallMetadata.delete(sid);
             }
           }
         } else if (event === "media") {
@@ -17430,6 +17425,7 @@ app.ws("/connection", (ws, req) => {
           });
         };
         if (isDigitIntent) {
+          beginAssistantResponseTiming(callSid, interactionCount, callConfig, "tts");
           await enqueueGptTask(callSid, async () => {
             const currentCount = interactionCount;
             try {
@@ -17458,6 +17454,7 @@ app.ws("/connection", (ws, req) => {
 
     ttsService.on("speech", (responseIndex, audio, label, icount) => {
       recordFirstAssistantAudio(callSid, "tts");
+      recordAssistantResponseFirstAudio(callSid, "tts", icount);
       const level = estimateAudioLevelFromBase64(audio);
       webhookService
         .setLiveCallPhase(callSid, "agent_speaking", { level })
@@ -17689,6 +17686,16 @@ app.ws("/vonage/stream", async (ws, req) => {
       encoding: vonageAudioSpec.ttsEncoding,
       sampleRate: vonageAudioSpec.sampleRate,
     });
+    ttsService.on("generation", ({ success }) => {
+      const callConfig = callConfigurations.get(callSid);
+      void recordTtsGenerationMetric(db, {
+        callSid,
+        provider: "vonage",
+        direction: callConfig?.inbound === true ? "inbound" : "outbound",
+        runtime: "legacy",
+        success,
+      });
+    });
     ttsService
       .generate(
         { partialResponseIndex: null, partialResponse: "warming up" },
@@ -17700,6 +17707,7 @@ app.ws("/vonage/stream", async (ws, req) => {
       encoding: vonageAudioSpec.sttEncoding,
       sampleRate: vonageAudioSpec.sampleRate,
     });
+    trackAsrConfidence(transcriptionService, callSid, "vonage", callConfig);
 
     const handleSttFailure = async (tag, error) => {
       if (!callSid) return;
@@ -17881,8 +17889,9 @@ app.ws("/vonage/stream", async (ws, req) => {
       }
     });
 
-    ttsService.on("speech", (responseIndex, audio) => {
+    ttsService.on("speech", (responseIndex, audio, _label, icount) => {
       recordFirstAssistantAudio(callSid, "tts");
+      recordAssistantResponseFirstAudio(callSid, "tts", icount);
       const level = estimateAudioLevelFromBase64(audio);
       webhookService
         .setLiveCallPhase(callSid, "agent_speaking", { level })
@@ -18042,6 +18051,7 @@ app.ws("/vonage/stream", async (ws, req) => {
           });
         };
         if (isDigitIntent) {
+          beginAssistantResponseTiming(callSid, interactionCount, callConfig, "tts");
           await enqueueGptTask(callSid, async () => {
             const currentCount = interactionCount;
             try {
@@ -18348,6 +18358,16 @@ app.ws("/plivo/stream", async (ws, req) => {
       encoding: plivoAudioSpec.ttsEncoding,
       sampleRate: plivoAudioSpec.sampleRate,
     });
+    ttsService.on("generation", ({ success }) => {
+      const callConfig = callConfigurations.get(callSid);
+      void recordTtsGenerationMetric(db, {
+        callSid,
+        provider: "plivo",
+        direction: callConfig?.inbound === true ? "inbound" : "outbound",
+        runtime: "legacy",
+        success,
+      });
+    });
     ttsService
       .generate(
         { partialResponseIndex: null, partialResponse: "warming up" },
@@ -18359,6 +18379,7 @@ app.ws("/plivo/stream", async (ws, req) => {
       encoding: plivoAudioSpec.sttEncoding,
       sampleRate: plivoAudioSpec.sampleRate,
     });
+    trackAsrConfidence(transcriptionService, callSid, "plivo", callConfig);
 
     const gptService = new EnhancedGptService(
       callConfig?.prompt,
@@ -18571,8 +18592,9 @@ app.ws("/plivo/stream", async (ws, req) => {
         force: true,
       });
     });
-    ttsService.on("speech", (responseIndex, audio) => {
+    ttsService.on("speech", (responseIndex, audio, _label, icount) => {
       recordFirstAssistantAudio(callSid, "tts");
+      recordAssistantResponseFirstAudio(callSid, "tts", icount);
       const level = estimateAudioLevelFromBase64(audio);
       webhookService
         .setLiveCallPhase(callSid, "agent_speaking", { level })
@@ -18840,6 +18862,7 @@ async function handleCallEnd(callSid, callStartTime) {
       digit_summary: digitSummary.summary,
       digit_count: digitSummary.count,
     });
+    await finalizeFirstAssistantAudioTiming(callSid);
 
     await db.updateCallState(callSid, "call_ended", {
       end_time: callEndTime.toISOString(),
@@ -20028,6 +20051,7 @@ const MINI_APP_SUPPORTED_ACTIONS = Object.freeze([
   "calls.get",
   "calls.list",
   "calls.search",
+  "calls.timeline",
   "callscript.list",
   "callscript.promote_live",
   "callscript.review",
@@ -20107,6 +20131,7 @@ const MINI_APP_DASHBOARD_MODULE_DEFINITIONS = [
       "calls.search",
       "calls.get",
       "calls.events",
+      "calls.timeline",
       "callback_tasks.list",
       "review_cases.list",
       "email.provider.health",
@@ -20175,7 +20200,7 @@ const MINI_APP_DASHBOARD_MODULE_DEFINITIONS = [
     label: "Call Log Explorer",
     capability: "dashboard_view",
     command: "/calllog",
-    action_contracts: ["calls.list", "calls.search", "calls.get", "calls.events", "callback_tasks.list", "review_cases.list"],
+    action_contracts: ["calls.list", "calls.search", "calls.get", "calls.events", "calls.timeline", "callback_tasks.list", "review_cases.list"],
     order: 5,
     enabled: true,
   },
@@ -20454,6 +20479,21 @@ function buildMiniAppActionSpec(action, payload = {}) {
       capability: "dashboard_view",
       method: "GET",
       path: `/api/calls/${encodeURIComponent(callSid)}/status`,
+    };
+  }
+
+  if (normalizedAction === "calls.timeline") {
+    const callSid = String(input.call_sid || input.callSid || input.id || "").trim();
+    if (!isSafeId(callSid, { max: 128 })) {
+      return { error: "Valid call_sid is required" };
+    }
+    const limit = parseBoundedInteger(input.limit, { defaultValue: 25, min: 1, max: 99 });
+    const offset = parseBoundedInteger(input.offset, { defaultValue: 0, min: 0, max: 1000000 });
+    return {
+      capability: "dashboard_view",
+      method: "GET",
+      path: `/admin/calls/${encodeURIComponent(callSid)}/timeline`,
+      query: { limit, offset },
     };
   }
 
@@ -21981,11 +22021,7 @@ app.post("/miniapp/session", async (req, res) => {
     });
 
     const nowSeconds = Math.floor(Date.now() / 1000);
-    const sessionTtlSecondsRaw = Number(config.miniApp?.sessionTtlSeconds);
-    const sessionTtlSeconds =
-      Number.isFinite(sessionTtlSecondsRaw) && sessionTtlSecondsRaw > 0
-        ? Math.max(60, Math.floor(sessionTtlSecondsRaw))
-        : 900;
+    const sessionTtlSeconds = resolveMiniAppSessionTtlSeconds(config.miniApp?.sessionTtlSeconds);
     const expiresAtSeconds = nowSeconds + sessionTtlSeconds;
     const jti = uuidv4();
     const token = createMiniAppSessionToken(
@@ -22105,11 +22141,7 @@ app.post("/miniapp/session/refresh", requireMiniAppSession, async (req, res) => 
   });
 
   const nowSeconds = Math.floor(Date.now() / 1000);
-  const sessionTtlSecondsRaw = Number(config.miniApp?.sessionTtlSeconds);
-  const sessionTtlSeconds =
-    Number.isFinite(sessionTtlSecondsRaw) && sessionTtlSecondsRaw > 0
-      ? Math.max(60, Math.floor(sessionTtlSecondsRaw))
-      : 900;
+  const sessionTtlSeconds = resolveMiniAppSessionTtlSeconds(config.miniApp?.sessionTtlSeconds);
   const expiresAtSeconds = nowSeconds + sessionTtlSeconds;
   const jti = uuidv4();
   const token = createMiniAppSessionToken(
@@ -22129,6 +22161,19 @@ app.post("/miniapp/session/refresh", requireMiniAppSession, async (req, res) => 
       ttlSeconds: sessionTtlSeconds,
     },
   );
+  const rotation = await durablyRevokeMiniAppSession(session, {
+    nowSeconds,
+    requestId: req.requestId || null,
+  });
+  if (!rotation.ok) {
+    return sendApiError(
+      res,
+      rotation.status,
+      rotation.code,
+      rotation.message,
+      req.requestId || null,
+    );
+  }
 
   return res.json({
     success: true,
@@ -22159,18 +22204,21 @@ app.post("/miniapp/logout", requireMiniAppSession, async (req, res) => {
   }
   const session = req.miniAppSession || {};
   const jti = String(session.jti || "").trim();
-  const exp = Number(session.exp);
-  const nowMs = Date.now();
-  const nowSec = Math.floor(nowMs / 1000);
   let store = null;
   if (jti) {
-    const ttlSeconds = Number.isFinite(exp)
-      ? Math.max(30, exp - nowSec)
-      : MINI_APP_SESSION_REVOCATION_TTL_SECONDS;
-    const revokeResult = await revokeMiniAppSession(jti, ttlSeconds, {
+    const revokeResult = await durablyRevokeMiniAppSession(session, {
       requestId: req.requestId || null,
     });
-    store = revokeResult?.store || null;
+    if (!revokeResult.ok) {
+      return sendApiError(
+        res,
+        revokeResult.status,
+        revokeResult.code,
+        revokeResult.message,
+        req.requestId || null,
+      );
+    }
+    store = revokeResult.store;
   }
   return res.json({
     success: true,
@@ -22690,6 +22738,7 @@ app.post("/miniapp/action", requireMiniAppSession, async (req, res) => {
       actionId,
       idempotencyKey,
       requestId: req.requestId || null,
+      actorTelegramId: req.miniAppSession?.telegram_id,
     });
     setMiniAppTelemetryContext(res, {
       bridge_status: Number(result.status) || null,
@@ -22749,20 +22798,20 @@ registerAdminRuntimeStatusRoutes(app, {
   getProfileRuntimeStatus,
 });
 
-app.post("/admin/voice-runtime", requireAdminToken, async (req, res) => {
+app.post("/admin/voice-runtime", requireAdminScope("admin:runtime:manage"), async (req, res) => {
   try {
     const mutation = applyVoiceRuntimeControlMutation({
       body: req.body && typeof req.body === "object" ? req.body : {},
       nowMs: Date.now(),
       circuitCooldownMs: getVoiceAgentCircuitConfig().cooldownMs,
       state: {
-        modeOverride: voiceRuntimeModeOverride,
-        canaryPercentOverride: voiceRuntimeCanaryPercentOverride,
-        canaryPercentOverrideSource: voiceRuntimeCanaryPercentOverrideSource,
-        forcedLegacyUntilMs: voiceAgentForcedLegacyUntilMs,
-        autoCanaryCooldownUntilMs: voiceAgentAutoCanaryCooldownUntilMs,
-        autoCanaryLastEvalAtMs: voiceAgentAutoCanaryLastEvalAtMs,
-        runtimeOverrideUpdatedAtMs: voiceRuntimeOverrideUpdatedAtMs,
+        modeOverride: voiceAgentRuntimeSupervisor.getState().modeOverride,
+        canaryPercentOverride: voiceAgentRuntimeSupervisor.getState().canaryPercentOverride,
+        canaryPercentOverrideSource: voiceAgentRuntimeSupervisor.getState().canaryPercentOverrideSource,
+        forcedLegacyUntilMs: voiceAgentRuntimeSupervisor.getState().forcedLegacyUntilMs,
+        autoCanaryCooldownUntilMs: voiceAgentRuntimeSupervisor.getState().autoCanaryCooldownUntilMs,
+        autoCanaryLastEvalAtMs: voiceAgentRuntimeSupervisor.getState().autoCanaryLastEvalAtMs,
+        runtimeOverrideUpdatedAtMs: voiceAgentRuntimeSupervisor.getState().runtimeOverrideUpdatedAtMs,
       },
     });
     if (!mutation.ok) {
@@ -22772,18 +22821,17 @@ app.post("/admin/voice-runtime", requireAdminToken, async (req, res) => {
       });
     }
 
-    voiceRuntimeModeOverride = mutation.state.modeOverride;
-    voiceRuntimeCanaryPercentOverride = mutation.state.canaryPercentOverride;
-    voiceRuntimeCanaryPercentOverrideSource =
-      mutation.state.canaryPercentOverrideSource;
-    voiceAgentForcedLegacyUntilMs = mutation.state.forcedLegacyUntilMs;
-    voiceAgentAutoCanaryCooldownUntilMs =
-      mutation.state.autoCanaryCooldownUntilMs;
-    voiceAgentAutoCanaryLastEvalAtMs = mutation.state.autoCanaryLastEvalAtMs;
-    voiceRuntimeOverrideUpdatedAtMs = mutation.state.runtimeOverrideUpdatedAtMs;
+    voiceAgentRuntimeSupervisor.setState({
+      modeOverride: mutation.state.modeOverride,
+      canaryPercentOverride: mutation.state.canaryPercentOverride,
+      canaryPercentOverrideSource: mutation.state.canaryPercentOverrideSource,
+      forcedLegacyUntilMs: mutation.state.forcedLegacyUntilMs,
+      autoCanaryCooldownUntilMs: mutation.state.autoCanaryCooldownUntilMs,
+      autoCanaryLastEvalAtMs: mutation.state.autoCanaryLastEvalAtMs,
+      runtimeOverrideUpdatedAtMs: mutation.state.runtimeOverrideUpdatedAtMs,
+    });
     if (mutation.resetCircuitRequested) {
-      voiceAgentCircuitEvents.length = 0;
-      voiceAgentRuntimeEvents.length = 0;
+      voiceAgentRuntimeSupervisor.resetEvents();
     }
 
     if (mutation.actions.length > 0) {
@@ -23033,7 +23081,7 @@ app.get("/admin/speko/callbacks", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/admin/speko/callbacks/:callbackId/cancel", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/callbacks/:callbackId/cancel", requireAdminScope("speko:callbacks:manage"), async (req, res) => {
   if (req.body?.confirm !== req.params.callbackId) {
     return res.status(400).json({
       success: false,
@@ -23054,7 +23102,7 @@ app.post("/admin/speko/callbacks/:callbackId/cancel", requireAdminToken, async (
   }
 });
 
-app.post("/admin/speko/callbacks/:callbackId/dispatch", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/callbacks/:callbackId/dispatch", requireAdminScope("speko:callbacks:manage"), async (req, res) => {
   if (req.body?.confirm !== req.params.callbackId) {
     return res.status(400).json({
       success: false,
@@ -23096,7 +23144,7 @@ app.get("/admin/speko/webhook-deliveries", requireAdminToken, async (req, res) =
   }
 });
 
-app.post("/admin/speko/webhook-deliveries/:deliveryId/redeliver", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/webhook-deliveries/:deliveryId/redeliver", requireAdminScope("speko:webhooks:redeliver"), async (req, res) => {
   if (req.body?.confirm !== req.params.deliveryId) {
     return res.status(400).json({
       success: false,
@@ -23180,7 +23228,7 @@ app.get("/admin/speko/knowledge-bases", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/admin/speko/knowledge-bases", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/knowledge-bases", requireAdminScope("speko:knowledge-base:manage"), async (req, res) => {
   if (req.body?.confirm_create !== req.body?.name) {
     return res.status(400).json({
       success: false,
@@ -23217,7 +23265,7 @@ app.get("/admin/speko/knowledge-bases/:kbId", requireAdminToken, async (req, res
   }
 });
 
-app.delete("/admin/speko/knowledge-bases/:kbId", requireAdminToken, async (req, res) => {
+app.delete("/admin/speko/knowledge-bases/:kbId", requireAdminScope("speko:knowledge-base:manage"), async (req, res) => {
   if (req.query?.confirm !== req.params.kbId) {
     return res.status(400).json({
       success: false,
@@ -23296,7 +23344,7 @@ function matchesSpekoTransferConfirmation(req, action, target) {
 
 app.post(
   "/admin/speko/calls/:callSid/transfers/blind",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (req, res) => {
     const target = buildSpekoTransferTarget(req.body || {});
     if (!matchesSpekoTransferConfirmation(req, "blind", target)) {
@@ -23335,7 +23383,7 @@ app.post(
 
 app.post(
   "/admin/speko/calls/:callSid/transfers/warm",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (req, res) => {
     const target = buildSpekoTransferTarget(req.body || {});
     if (!matchesSpekoTransferConfirmation(req, "warm", target)) {
@@ -23368,7 +23416,7 @@ app.post(
 
 app.post(
   "/admin/speko/calls/:callSid/transfers/:transferId/complete",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (req, res) => {
     const expectedConfirmation = `complete:${req.params.callSid}:${req.params.transferId}`;
     if (req.body?.confirm_transfer !== expectedConfirmation) {
@@ -23405,7 +23453,7 @@ app.post(
 
 app.post(
   "/admin/speko/calls/:callSid/transfers/:transferId/cancel",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (req, res) => {
     const expectedConfirmation = `cancel:${req.params.callSid}:${req.params.transferId}`;
     if (req.body?.confirm_transfer !== expectedConfirmation) {
@@ -23440,7 +23488,7 @@ app.post(
   },
 );
 
-app.post("/admin/speko/call-control/dial", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/call-control/dial", requireAdminScope("speko:call-control:operate"), async (req, res) => {
   const destination =
     typeof req.body?.to === "string" ? req.body.to.trim() : "";
   if (!destination || req.body?.confirm_to !== destination) {
@@ -23489,7 +23537,7 @@ app.get("/admin/speko/call-control/calls", requireAdminToken, async (req, res) =
 
 app.post(
   "/admin/speko/call-control/presence/token",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (_req, res) => {
     try {
       const credentials = await getSpekoCallControlService().getPresenceToken();
@@ -23506,7 +23554,7 @@ app.post(
 
 app.post(
   "/admin/speko/call-control/legs/:controlId/join",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (req, res) => {
     try {
       const credentials = await getSpekoCallControlService().join(req.params.controlId);
@@ -23545,7 +23593,7 @@ app.get("/admin/speko/call-control/calls/:callId/events", requireAdminToken, asy
   }
 });
 
-app.post("/admin/speko/call-control/calls/:callId/reconcile", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/call-control/calls/:callId/reconcile", requireAdminScope("speko:call-control:reconcile"), async (req, res) => {
   try {
     const result = await getSpekoCallControlService().reconcileCallEvents(req.params.callId);
     return res.json({ success: true, call: result.call, events: result.events });
@@ -23568,7 +23616,7 @@ app.get("/admin/speko/call-control/audit", requireAdminToken, async (req, res) =
   }
 });
 
-app.put("/admin/speko/call-control/brokers/:brokerId/owner", requireNamedAdminToken, async (req, res) => {
+app.put("/admin/speko/call-control/brokers/:brokerId/owner", requireNamedAdminScope("speko:call-control:broker-admin"), async (req, res) => {
   const brokerId = String(req.params.brokerId || "").trim();
   const telegramUserId = String(req.body?.telegramUserId || "").trim();
   if (!config.speko?.callControlEnabled || brokerId !== String(config.speko?.brokerId || "") ||
@@ -23599,7 +23647,7 @@ app.put("/admin/speko/call-control/brokers/:brokerId/owner", requireNamedAdminTo
   }
 });
 
-app.delete("/admin/speko/call-control/brokers/:brokerId/owner", requireNamedAdminToken, async (req, res) => {
+app.delete("/admin/speko/call-control/brokers/:brokerId/owner", requireNamedAdminScope("speko:call-control:broker-admin"), async (req, res) => {
   const brokerId = String(req.params.brokerId || "").trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(brokerId)) {
     return res.status(400).json({ success: false, error: "speko_broker_owner_invalid" });
@@ -23622,7 +23670,7 @@ app.delete("/admin/speko/call-control/brokers/:brokerId/owner", requireNamedAdmi
 
 app.post(
   "/admin/speko/call-control/controls/:controlId/:command",
-  requireAdminToken,
+  requireAdminScope("speko:call-control:operate"),
   async (req, res) => {
     const command = String(req.params.command || "").toLowerCase();
     const controlId = String(req.params.controlId || "").trim();
@@ -23663,7 +23711,7 @@ app.post(
   },
 );
 
-app.post("/admin/speko/call-control/presence/register", requireAdminToken, async (_req, res) => {
+app.post("/admin/speko/call-control/presence/register", requireAdminScope("speko:call-control:operate"), async (req, res) => {
   try {
     const result = await getSpekoCallControlService().register({
       actorId: req.adminIdentity?.actorId, actorSource: req.adminIdentity?.source, requestId: req.requestId,
@@ -23677,7 +23725,7 @@ app.post("/admin/speko/call-control/presence/register", requireAdminToken, async
   }
 });
 
-app.post("/admin/speko/call-control/presence/heartbeat", requireAdminToken, async (_req, res) => {
+app.post("/admin/speko/call-control/presence/heartbeat", requireAdminScope("speko:call-control:operate"), async (_req, res) => {
   try {
     const result = await getSpekoCallControlService().heartbeat();
     return res.json({ success: true, presence: result });
@@ -23689,7 +23737,7 @@ app.post("/admin/speko/call-control/presence/heartbeat", requireAdminToken, asyn
   }
 });
 
-app.post("/admin/speko/call-control/presence/status", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/call-control/presence/status", requireAdminScope("speko:call-control:operate"), async (req, res) => {
   try {
     const result = await getSpekoCallControlService().setStatus(req.body?.status, {
       actorId: req.adminIdentity?.actorId, actorSource: req.adminIdentity?.source, requestId: req.requestId,
@@ -23728,7 +23776,7 @@ app.get(
   createSpekoSupportReferenceLookupHandler({ getDb: () => db }),
 );
 
-app.post("/admin/speko/webhook-inbox/:eventId/replay", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/webhook-inbox/:eventId/replay", requireAdminScope("speko:webhook-inbox:replay"), async (req, res) => {
   const eventId = String(req.params?.eventId || "").trim();
   if (!eventId || eventId.length > 512) {
     return res.status(400).json({ success: false, error: "invalid_speko_event_id" });
@@ -23954,7 +24002,7 @@ registerSpekoReadinessRoutes(app, {
   resolveInboundRoute,
 });
 
-app.post("/admin/speko/agents", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents", requireAdminScope("speko:agent:create"), async (req, res) => {
   const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
     ? req.body
     : {};
@@ -24196,7 +24244,7 @@ app.get(
   },
 );
 
-app.post("/admin/speko/agents/:agentId/tools/sync-knowledge", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/tools/sync-knowledge", requireAdminScope("speko:agent:knowledge-sync"), async (req, res) => {
   const agentId = String(req.params?.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
     return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
@@ -24381,7 +24429,7 @@ async function getActiveSpekoReleaseOperation(agentId) {
   return releaseOperation || draftOperation;
 }
 
-app.post("/admin/speko/agents/:agentId/releases", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/releases", requireAdminScope("speko:agent:release-manage"), async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) ||
       (req.body !== undefined && (!req.body || typeof req.body !== "object" || Array.isArray(req.body) || Object.keys(req.body).length))) {
@@ -24579,7 +24627,7 @@ app.get("/admin/speko/agents/:agentId/releases/:releaseId/approvals", requireAdm
   }
 });
 
-app.post("/admin/speko/agents/:agentId/releases/:releaseId/operations/:operationId/reconcile", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/releases/:releaseId/operations/:operationId/reconcile", requireAdminScope("speko:agent:release-reconcile"), async (req, res) => {
   try {
     const operation = await new Promise((resolve, reject) => db.db.get(`SELECT * FROM speko_agent_release_operations
       WHERE id = ? AND agent_id = ? AND release_id = ?`, [req.params.operationId, req.params.agentId, req.params.releaseId],
@@ -24674,7 +24722,7 @@ app.get("/admin/speko/agents/:agentId/operations", requireAdminToken, async (req
   }
 });
 
-app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNamedAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNamedAdminScope("speko:release:approve"), async (req, res) => {
   const decision = String(req.body?.decision || "");
   const digest = String(req.body?.manifest_digest || "");
   const reason = typeof req.body?.rejection_reason === "string" ? req.body.rejection_reason.trim().slice(0, 500) : null;
@@ -24817,7 +24865,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/approval", requireNam
   }
 });
 
-app.post("/admin/speko/agents/:agentId/releases/:releaseId/evaluation-evidence", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/releases/:releaseId/evaluation-evidence", requireAdminScope("speko:agent:evaluation-evidence"), async (req, res) => {
   res.set("Cache-Control", "no-store");
   const agentId = String(req.params.agentId || "").trim();
   const releaseId = String(req.params.releaseId || "").trim();
@@ -24960,7 +25008,7 @@ app.get("/admin/speko/agents/:agentId/releases/:releaseId/evaluations", requireA
   }
 });
 
-app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireAdminScope("speko:agent:release-manage"), async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) ||
       (req.body !== undefined && (!req.body || typeof req.body !== "object" || Array.isArray(req.body) || Object.keys(req.body).length))) {
@@ -25053,7 +25101,7 @@ app.post("/admin/speko/agents/:agentId/releases/:releaseId/revalidate", requireA
   }
 });
 
-app.put("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res) => {
+app.put("/admin/speko/agents/:agentId/draft", requireAdminScope("speko:agent:draft-write"), async (req, res) => {
   res.set("Cache-Control", "no-store");
   const agentId = String(req.params?.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
@@ -25255,7 +25303,7 @@ app.get("/admin/speko/agents/:agentId/draft-operations", requireAdminToken, asyn
   }
 });
 
-app.delete("/admin/speko/agents/:agentId/draft", requireAdminToken, async (req, res) => {
+app.delete("/admin/speko/agents/:agentId/draft", requireAdminScope("speko:agent:draft-write"), async (req, res) => {
   try {
     const draft = await getSpekoVoiceAdapter().discardAgentDraft(req.params.agentId);
     return res.json({ success: true, draft });
@@ -25530,7 +25578,7 @@ app.get("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, as
   }
 });
 
-app.post("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/evaluation-reports", requireAdminScope("speko:agent:evaluation-report"), async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
     return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
@@ -25626,7 +25674,7 @@ app.post("/admin/speko/agents/:agentId/evaluation-reports", requireAdminToken, a
   }
 });
 
-app.post("/admin/speko/agents/:agentId/readiness-acknowledgements", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/readiness-acknowledgements", requireAdminScope("speko:agent:readiness-ack"), async (req, res) => {
   const agentId = String(req.params?.agentId || "").trim();
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId)) {
     return res.status(400).json({ success: false, error: "speko_invalid_agent_id" });
@@ -25660,7 +25708,7 @@ app.post("/admin/speko/agents/:agentId/readiness-acknowledgements", requireAdmin
   return res.status(201).json({ success: true, acknowledged_count: new Set(keys).size });
 });
 
-app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/lifecycle-reconciliation", requireAdminScope("speko:agent:lifecycle-reconcile"), async (req, res) => {
   const agentId = String(req.params?.agentId || "").trim();
   const requestId = String(req.body?.related_request_id || "").trim();
   const outcome = req.body?.outcome;
@@ -26062,7 +26110,7 @@ app.get("/admin/speko/agent-lifecycle-audit", requireAdminToken, async (req, res
   }
 });
 
-app.post("/admin/speko/agents/:agentId/deploy", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/deploy", requireAdminScope("speko:agent:deploy"), async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   const confirmedVersion = Number(req.body?.confirmed_draft_version_number);
   if (req.body?.confirm_live_deploy !== agentId || !Number.isInteger(confirmedVersion) || confirmedVersion < 1) {
@@ -26409,7 +26457,7 @@ app.get("/admin/speko/agents/:agentId/rollback-preview/:targetVersion", requireA
   }
 });
 
-app.post("/admin/speko/agents/:agentId/rollback", requireAdminToken, async (req, res) => {
+app.post("/admin/speko/agents/:agentId/rollback", requireAdminScope("speko:agent:deploy"), async (req, res) => {
   const agentId = String(req.params.agentId || "").trim();
   const targetVersion = Number(req.body?.target_version_number);
   if (
@@ -26671,7 +26719,7 @@ app.get("/admin/provider/preflight", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/admin/provider", requireAdminToken, async (req, res) => {
+app.post("/admin/provider", requireAdminScope("admin:provider:manage"), async (req, res) => {
   syncRuntimeProviderMirrors();
   const body = req.body || {};
   const provider = String(body.provider || "")
@@ -26849,7 +26897,7 @@ app.get("/admin/provider/keypad-overrides", requireAdminToken, async (req, res) 
 
 app.post(
   "/admin/provider/keypad-overrides/clear",
-  requireAdminToken,
+  requireAdminScope("admin:provider:keypad-manage"),
   async (req, res) => {
     try {
       const body = req.body || {};
@@ -26940,7 +26988,7 @@ app.get("/admin/miniapp/calls", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/admin/miniapp/users/role", requireAdminToken, async (req, res) => {
+app.post("/admin/miniapp/users/role", requireAdminScope("admin:miniapp:role-manage"), async (req, res) => {
   try {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     const telegramId = body.telegram_id || body.telegramId;
@@ -27022,7 +27070,7 @@ app.get("/admin/payment/feature", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/admin/payment/feature", requireAdminToken, async (req, res) => {
+app.post("/admin/payment/feature", requireAdminScope("admin:payment:feature-manage"), async (req, res) => {
   try {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     paymentFeatureConfig = sanitizePaymentFeatureConfig(body, paymentFeatureConfig);
@@ -27124,7 +27172,7 @@ app.get("/admin/call-jobs/dlq/:id/diagnostic", requireAdminToken, async (req, re
   }
 });
 
-app.post("/admin/call-jobs/dlq/:id/reconcile/speko", requireAdminToken, async (req, res) => {
+app.post("/admin/call-jobs/dlq/:id/reconcile/speko", requireAdminScope("speko:call-jobs:reconcile"), async (req, res) => {
   const dlqId = Number(req.params?.id);
   if (!Number.isInteger(dlqId) || dlqId < 1) {
     return res.status(400).json({ success: false, error: "Invalid DLQ id" });
@@ -27255,7 +27303,7 @@ app.get("/admin/call-jobs/dlq", requireAdminToken, async (req, res) => {
 
 app.post(
   "/admin/call-jobs/dlq/:id/replay",
-  requireAdminToken,
+  requireAdminScope("admin:call-jobs:replay"),
   async (req, res) => {
     try {
       if (!db) {
@@ -27362,7 +27410,7 @@ app.get("/admin/email/dlq", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/admin/email/dlq/:id/replay", requireAdminToken, async (req, res) => {
+app.post("/admin/email/dlq/:id/replay", requireAdminScope("admin:email:dlq-replay"), async (req, res) => {
   try {
     if (!db) {
       return res
@@ -28133,7 +28181,7 @@ app.get("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/api/call-scripts", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts", requireAdminScope("admin:call-scripts:manage"), async (req, res) => {
   const idempotency = await beginCallScriptMutationIdempotency(
     req,
     "create",
@@ -28143,7 +28191,8 @@ app.post("/api/call-scripts", requireAdminToken, async (req, res) => {
   const prior = applyIdempotencyResponse(res, idempotency);
   if (prior) return prior;
   try {
-    const requestBody = isPlainObject(req.body) ? req.body : {};
+    const requestBody = isPlainObject(req.body) ? { ...req.body } : {};
+    requestBody.created_by = getAdminActorIdForRequest(req, requestBody.created_by);
     const normalizedName = normalizeCallTemplateName(requestBody.name);
     const firstMessage = String(requestBody.first_message || "").trim();
     if (!normalizedName || !firstMessage) {
@@ -28264,7 +28313,7 @@ app.post("/api/call-scripts", requireAdminToken, async (req, res) => {
     );
     await persistCallTemplateVersionSnapshot(script, {
       reason: "create",
-      actor: req.headers?.["x-admin-user"] || null,
+      actor: getAdminActorIdForRequest(req, requestBody.created_by),
     });
     const responseBody = {
       success: true,
@@ -28288,7 +28337,7 @@ app.post("/api/call-scripts", requireAdminToken, async (req, res) => {
   }
 });
 
-app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
+app.put("/api/call-scripts/:id", requireAdminScope("admin:call-scripts:manage"), async (req, res) => {
   const scriptIdForIdem = Number(req.params.id);
   const idempotency = await beginCallScriptMutationIdempotency(
     req,
@@ -28299,7 +28348,7 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
   const prior = applyIdempotencyResponse(res, idempotency);
   if (prior) return prior;
   try {
-    const requestBody = isPlainObject(req.body) ? req.body : {};
+    const requestBody = isPlainObject(req.body) ? { ...req.body } : {};
     const scriptId = Number(req.params.id);
     if (Number.isNaN(scriptId)) {
       failCallScriptMutationIdempotency(idempotency);
@@ -28505,7 +28554,7 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
     }
     await persistCallTemplateVersionSnapshot(script, {
       reason: "update",
-      actor: actor.actorId || null,
+      actor: getAdminActorIdForRequest(req, requestBody.updated_by),
     });
     const responseBody = {
       success: true,
@@ -28525,7 +28574,7 @@ app.put("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
   }
 });
 
-app.delete("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
+app.delete("/api/call-scripts/:id", requireAdminScope("admin:call-scripts:manage"), async (req, res) => {
   const scriptIdForIdem = Number(req.params.id);
   const idempotency = await beginCallScriptMutationIdempotency(
     req,
@@ -28567,7 +28616,7 @@ app.delete("/api/call-scripts/:id", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/api/call-scripts/:id/clone", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts/:id/clone", requireAdminScope("admin:call-scripts:manage"), async (req, res) => {
   const scriptIdForIdem = Number(req.params.id);
   const idempotency = await beginCallScriptMutationIdempotency(
     req,
@@ -28620,6 +28669,7 @@ app.post("/api/call-scripts/:id/clone", requireAdminToken, async (req, res) => {
     );
     const payload = {
       name: normalizedName,
+      created_by: getAdminActorIdForRequest(req, requestBody.created_by),
       description: hasDescription
         ? requestBody.description || null
         : existing.description || null,
@@ -28679,7 +28729,7 @@ app.post("/api/call-scripts/:id/clone", requireAdminToken, async (req, res) => {
     );
     await persistCallTemplateVersionSnapshot(script, {
       reason: "clone",
-      actor: req.headers?.["x-admin-user"] || null,
+      actor: getAdminActorIdForRequest(req, requestBody.created_by),
     });
     const responseBody = {
       success: true,
@@ -28837,7 +28887,7 @@ app.get("/api/call-scripts/:id/diff", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/api/call-scripts/:id/rollback", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts/:id/rollback", requireAdminScope("admin:call-scripts:rollback"), async (req, res) => {
   const scriptIdForIdem = Number(req.params.id);
   const idempotency = await beginCallScriptMutationIdempotency(
     req,
@@ -28993,7 +29043,7 @@ app.get("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req,
   }
 });
 
-app.put("/api/call-scripts/:id/release-evidence", requireAdminToken, async (req, res) => {
+app.put("/api/call-scripts/:id/release-evidence", requireAdminScope("admin:call-scripts:evidence"), async (req, res) => {
   const scriptId = Number(req.params.id);
   if (!Number.isSafeInteger(scriptId) || scriptId < 1) {
     return res.status(400).json({ success: false, error: "Invalid script id" });
@@ -29560,7 +29610,7 @@ app.get("/api/call-scripts/:id/analytics", requireAdminToken, async (req, res) =
   }
 });
 
-app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts/:id/submit-review", requireAdminScope("admin:call-scripts:review"), async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
     const expectedVersion = req.body?.expected_version;
@@ -29659,7 +29709,7 @@ app.post("/api/call-scripts/:id/submit-review", requireAdminToken, async (req, r
   }
 });
 
-app.post("/api/call-scripts/:id/review", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts/:id/review", requireAdminScope("admin:call-scripts:review"), async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
     const expectedVersion = req.body?.expected_version;
@@ -29767,7 +29817,7 @@ app.post("/api/call-scripts/:id/review", requireAdminToken, async (req, res) => 
   }
 });
 
-app.post("/api/call-scripts/:id/promote-live", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts/:id/promote-live", requireAdminScope("admin:call-scripts:promote"), async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
     const expectedVersion = req.body?.expected_version;
@@ -29844,7 +29894,7 @@ app.post("/api/call-scripts/:id/promote-live", requireAdminToken, async (req, re
   }
 });
 
-app.post("/api/call-scripts/:id/simulate", requireAdminToken, async (req, res) => {
+app.post("/api/call-scripts/:id/simulate", requireAdminScope("admin:call-scripts:simulate"), async (req, res) => {
   try {
     const scriptId = Number(req.params.id);
     if (!Number.isFinite(scriptId)) {
@@ -29983,7 +30033,7 @@ app.get("/api/inbound/default-script", requireAdminToken, async (req, res) => {
   }
 });
 
-app.put("/api/inbound/default-script", requireAdminToken, async (req, res) => {
+app.put("/api/inbound/default-script", requireAdminScope("admin:inbound:script-manage"), async (req, res) => {
   try {
     const scriptId = Number(req.body?.script_id);
     if (!Number.isFinite(scriptId)) {
@@ -30035,7 +30085,7 @@ app.put("/api/inbound/default-script", requireAdminToken, async (req, res) => {
 
 app.delete(
   "/api/inbound/default-script",
-  requireAdminToken,
+  requireAdminScope("admin:inbound:script-manage"),
   async (req, res) => {
     try {
       await db.setSetting(INBOUND_DEFAULT_SETTING_KEY, null);
@@ -30070,7 +30120,7 @@ app.get("/api/caller-flags", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/api/caller-flags", requireAdminToken, async (req, res) => {
+app.post("/api/caller-flags", requireAdminScope("admin:caller-flags:manage"), async (req, res) => {
   try {
     const phoneInput = req.body?.phone_number || req.body?.phone || null;
     const status = String(req.body?.status || "").toLowerCase();
@@ -30089,7 +30139,7 @@ app.post("/api/caller-flags", requireAdminToken, async (req, res) => {
     }
     const flag = await db.setCallerFlag(phone, status, {
       note,
-      updated_by: req.headers?.["x-admin-user"] || null,
+      updated_by: req.adminIdentity?.actorId || req.headers?.["x-admin-user"] || null,
       source: "api",
     });
     res.json({ success: true, flag });
@@ -30765,6 +30815,14 @@ async function reserveOutboundCallIdempotency(payload = {}, preferredProvider = 
         retryWindowStartedAt: existing.updated_at || existing.created_at || null,
       };
     }
+    if (existingStatus === "pending" && Number(existing.outcome_uncertain) === 1) {
+      const uncertainError = new Error("The previous provider outcome is unknown and must be reconciled before retry");
+      uncertainError.code = "outbound_call_outcome_unknown";
+      uncertainError.status = 503;
+      uncertainError.uncertain = true;
+      uncertainError.provider = existingProvider || provider;
+      throw uncertainError;
+    }
     if (existingStatus === "failed") {
       const failedError = new Error("The call attempt recorded a definite failure");
       failedError.code = "idempotency_failed";
@@ -30884,7 +30942,13 @@ async function placeOutboundCall(
           !Array.isArray(customerOwnership.agent_configuration_snapshot)
             ? customerOwnership.agent_configuration_snapshot
             : null,
+        agent_configuration_digest:
+          typeof customerOwnership.agent_configuration_digest === "string"
+            ? customerOwnership.agent_configuration_digest
+            : null,
         customer_user_id: String(customerOwnership.customer_user_id || "").trim(),
+        customer_retry_requires_existing_idempotency:
+          customerOwnership.customer_retry_requires_existing_idempotency === true,
       }
     : null;
   if (
@@ -30897,6 +30961,17 @@ async function placeOutboundCall(
     error.code = "customer_call_ownership_invalid";
     error.status = 400;
     throw error;
+  }
+  if (trustedCustomerOwnership) {
+    const computedDigest = digestAgentConfiguration(trustedCustomerOwnership.agent_configuration_snapshot);
+    if (!computedDigest || (trustedCustomerOwnership.agent_configuration_digest &&
+        trustedCustomerOwnership.agent_configuration_digest !== computedDigest)) {
+      const error = new Error("Customer call configuration evidence is invalid");
+      error.code = "customer_call_configuration_invalid";
+      error.status = 400;
+      throw error;
+    }
+    trustedCustomerOwnership.agent_configuration_digest = computedDigest;
   }
   if (
     trustedCustomerOwnership &&
@@ -31112,6 +31187,11 @@ async function placeOutboundCall(
   let callId;
   let callStatus = "queued";
   let providerMetadata = {};
+  const selectedSpekoAgentId = String(
+    payloadObject.speko_agent_id || payloadObject.speko_options?.agentId || config.speko?.agentId || "",
+  ).trim() || null;
+  const selectedSpekoAgentVersion = payloadObject.speko_agent_version ??
+    payloadObject.speko_options?.agentVersion ?? config.speko?.agentVersion ?? null;
   let selectedProvider = null;
   const keypadRequired = isKeypadRequiredFlow(collection_profile, scriptPolicy);
   const keypadRequiredReason = keypadRequired
@@ -31269,6 +31349,23 @@ async function placeOutboundCall(
     providerPlan.selected_provider || preferredProvider || currentProvider,
     trustedCustomerOwnership,
   );
+  if (
+    trustedCustomerOwnership?.customer_retry_requires_existing_idempotency === true &&
+    outboundIdempotencyContext?.reserved === true
+  ) {
+    await db?.markOutboundCallIdempotencyUncertain?.({
+      idempotency_key: outboundIdempotencyContext.idempotencyKey,
+      provider: "speko",
+      uncertainty_code: "customer_call_recovery_record_missing",
+    }).catch(() => {});
+    const recoveryError = new Error(
+      "The existing customer call reservation has no matching provider recovery record",
+    );
+    recoveryError.code = "customer_call_recovery_record_missing";
+    recoveryError.status = 503;
+    recoveryError.uncertain = true;
+    throw recoveryError;
+  }
   const providerIdempotencyKey = outboundIdempotencyContext?.enabled
     ? outboundIdempotencyContext.idempotencyKey
     : normalizedOutboundIdempotencyKey;
@@ -31422,7 +31519,6 @@ async function placeOutboundCall(
           throw new Error("Twilio credentials not configured");
         }
 
-        const client = twilio(accountSid, authToken);
         const callPayload = buildTwilioOutboundCallPayload({
           host,
           to: number,
@@ -31437,12 +31533,7 @@ async function placeOutboundCall(
           Number(config.callProvider?.requestTimeoutMs) ||
           Number(config.outboundLimits?.handlerTimeoutMs) ||
           30000;
-        const call = await runWithTimeout(
-          client.calls.create(callPayload),
-          providerTimeoutMs,
-          "twilio_outbound_call",
-          "call_provider_timeout",
-        );
+        const call = await getTwilioVoiceAdapter().createOutboundCall(callPayload, providerTimeoutMs);
         callId = call.sid;
         callStatus = call.status || "queued";
       } else if (provider === "plivo") {
@@ -31557,7 +31648,7 @@ async function placeOutboundCall(
           to: number,
           systemPrompt: effectivePrompt,
           firstMessage: effectiveFirstMessage,
-          agentId: payloadObject.speko_agent_id,
+          agentId: selectedSpekoAgentId,
           spekoOptions,
           idempotencyKey: providerIdempotencyKey,
           reconcile: outboundIdempotencyContext?.retryPending === true,
@@ -31655,6 +31746,26 @@ async function placeOutboundCall(
       if (isAmbiguousOutboundCallError(error)) {
         await releaseSpekoAttemptLease();
         if (provider !== "speko") {
+          if (outboundIdempotencyContext?.enabled && typeof db?.markOutboundCallIdempotencyUncertain === "function") {
+            try {
+              const marked = await db.markOutboundCallIdempotencyUncertain({
+                idempotency_key: outboundIdempotencyContext.idempotencyKey,
+                provider,
+                uncertainty_code: error?.code || "provider_outcome_unknown",
+              });
+              if (!marked) {
+                console.warn("outbound_call_uncertainty_marker_not_persisted", {
+                  provider,
+                  code: "outbound_call_idempotency_not_pending",
+                });
+              }
+            } catch (markerError) {
+              console.error("outbound_call_uncertainty_marker_failed", {
+                provider,
+                code: markerError?.code || "outbound_call_idempotency_write_failed",
+              });
+            }
+          }
           const uncertainError = new Error(
             "The provider may have created the call; reconcile the outcome before retrying or using another provider",
           );
@@ -31806,6 +31917,9 @@ async function placeOutboundCall(
       trustedCustomerOwnership?.agent_configuration_snapshot ||
       resolvedScriptAgentConfiguration ||
       null,
+    agent_configuration_digest:
+      trustedCustomerOwnership?.agent_configuration_digest ||
+      digestAgentConfiguration(resolvedScriptAgentConfiguration),
     customer_name: customer_name || null,
     provider: selectedProvider || currentProvider,
     provider_metadata: providerMetadata,
@@ -31952,6 +32066,8 @@ async function placeOutboundCall(
       script_version: resolvedScriptVersion || null,
       agent_configuration_snapshot:
         callConfig.agent_configuration_snapshot || null,
+      agent_configuration_digest:
+        callConfig.agent_configuration_digest || null,
       first_message_version: callConfig.first_message_version || null,
       call_profile: callConfig.call_profile || null,
       conversation_profile_lock:
@@ -31985,6 +32101,10 @@ async function placeOutboundCall(
         null,
       provider: selectedProvider || currentProvider,
       provider_metadata: providerMetadata,
+      ...(selectedProvider === "speko" ? {
+        speko_agent_id: selectedSpekoAgentId,
+        speko_agent_version: selectedSpekoAgentVersion,
+      } : {}),
       outbound_idempotency_key: normalizedOutboundIdempotencyKey || null,
       request_id: providerMetadata?.request_id || supportReference || null,
       from:
@@ -34532,17 +34652,16 @@ app.post("/api/sms/send", requireOutboundAuthorization, async (req, res) => {
       request_id: req.requestId || null,
     });
   } catch (error) {
-    const providerStatus = Number(
-      error?.status || error?.statusCode || error?.response?.status,
-    );
+    const safeError = getSafeSmsErrorDetails(error);
+    const providerStatus = safeError.status;
     const status =
-      error.code === "idempotency_conflict"
+      safeError.code === "idempotency_conflict"
         ? 409
-        : error.code === "sms_validation_failed"
+        : safeError.code === "sms_validation_failed"
           ? 400
-          : error.code === "sms_handler_timeout" ||
-              error.code === "sms_provider_timeout" ||
-              error.code === "sms_timeout"
+          : safeError.code === "sms_handler_timeout" ||
+              safeError.code === "sms_provider_timeout" ||
+              safeError.code === "sms_timeout"
             ? 504
             : providerStatus === 429
               ? 429
@@ -34550,21 +34669,21 @@ app.post("/api/sms/send", requireOutboundAuthorization, async (req, res) => {
                 ? 400
                 : providerStatus >= 500
                   ? 502
-                  : error.code === "sms_config_error"
+                  : safeError.code === "sms_config_error"
                     ? 500
                     : 500;
     console.error("sms_send_error", {
       request_id: req.requestId || null,
       actor: getOutboundActorKey(req, req.body?.user_chat_id),
       to: maskPhoneForLog(req.body?.to || ""),
-      error: redactSensitiveLogValue(error.message || "sms_send_failed"),
-      code: error.code || null,
+      error: safeError.message,
+      code: safeError.code,
     });
     sendApiError(
       res,
       status,
-      error.code || "sms_send_failed",
-      error.message || "Failed to send SMS",
+      safeError.code,
+      safeError.message,
       req.requestId,
     );
   }
@@ -34800,17 +34919,16 @@ app.post("/api/sms/bulk", requireOutboundAuthorization, async (req, res) => {
       request_id: req.requestId || null,
     });
   } catch (error) {
-    const providerStatus = Number(
-      error?.status || error?.statusCode || error?.response?.status,
-    );
+    const safeError = getSafeSmsErrorDetails(error, "sms_bulk_failed", "Failed to send bulk SMS");
+    const providerStatus = safeError.status;
     const status =
-      error.code === "idempotency_conflict"
+      safeError.code === "idempotency_conflict"
         ? 409
-        : error.code === "sms_validation_failed"
+        : safeError.code === "sms_validation_failed"
           ? 400
-          : error.code === "sms_handler_timeout" ||
-              error.code === "sms_provider_timeout" ||
-              error.code === "sms_timeout"
+          : safeError.code === "sms_handler_timeout" ||
+              safeError.code === "sms_provider_timeout" ||
+              safeError.code === "sms_timeout"
             ? 504
             : providerStatus === 429
               ? 429
@@ -34825,14 +34943,14 @@ app.post("/api/sms/bulk", requireOutboundAuthorization, async (req, res) => {
       recipients: Array.isArray(req.body?.recipients)
         ? req.body.recipients.length
         : 0,
-      error: redactSensitiveLogValue(error.message || "sms_bulk_failed"),
-      code: error.code || null,
+      error: safeError.message,
+      code: safeError.code,
     });
     sendApiError(
       res,
       status,
-      error.code || "sms_bulk_failed",
-      error.message || "Failed to send bulk SMS",
+      safeError.code,
+      safeError.message,
       req.requestId,
     );
   }
@@ -35039,17 +35157,16 @@ app.post("/api/sms/schedule", requireOutboundAuthorization, async (req, res) => 
       request_id: req.requestId || null,
     });
   } catch (error) {
-    const providerStatus = Number(
-      error?.status || error?.statusCode || error?.response?.status,
-    );
+    const safeError = getSafeSmsErrorDetails(error, "sms_schedule_failed", "Failed to schedule SMS");
+    const providerStatus = safeError.status;
     const status =
-      error.code === "idempotency_conflict"
+      safeError.code === "idempotency_conflict"
         ? 409
-        : error.code === "sms_validation_failed"
+        : safeError.code === "sms_validation_failed"
           ? 400
-          : error.code === "sms_handler_timeout" ||
-              error.code === "sms_provider_timeout" ||
-              error.code === "sms_timeout"
+          : safeError.code === "sms_handler_timeout" ||
+              safeError.code === "sms_provider_timeout" ||
+              safeError.code === "sms_timeout"
             ? 504
             : providerStatus === 429
               ? 429
@@ -35062,14 +35179,14 @@ app.post("/api/sms/schedule", requireOutboundAuthorization, async (req, res) => 
       request_id: req.requestId || null,
       actor: getOutboundActorKey(req, req.body?.user_chat_id),
       to: maskPhoneForLog(req.body?.to || ""),
-      error: redactSensitiveLogValue(error.message || "sms_schedule_failed"),
-      code: error.code || null,
+      error: safeError.message,
+      code: safeError.code,
     });
     sendApiError(
       res,
       status,
-      error.code || "sms_schedule_failed",
-      error.message || "Failed to schedule SMS",
+      safeError.code,
+      safeError.message,
       req.requestId,
     );
   }
@@ -35418,7 +35535,7 @@ app.get("/api/sms/scripts/:scriptName", requireAdminToken, async (req, res) => {
   }
 });
 
-app.post("/api/sms/scripts", requireAdminToken, async (req, res) => {
+app.post("/api/sms/scripts", requireAdminScope("admin:sms-scripts:manage"), async (req, res) => {
   try {
     const body = isPlainObject(req.body) ? req.body : {};
     const normalizedName = normalizeSmsScriptName(body.name);
@@ -35461,6 +35578,7 @@ app.post("/api/sms/scripts", requireAdminToken, async (req, res) => {
         error: "metadata must be an object when provided",
       });
     }
+    const actor = getAdminActorIdForRequest(req, body.created_by || body.updated_by);
     await db.createSmsScript({
       name: normalizedName,
       description: body.description || null,
@@ -35473,13 +35591,13 @@ app.post("/api/sms/scripts", requireAdminToken, async (req, res) => {
       review_note: null,
       live_at: null,
       live_by: null,
-      created_by: body.created_by || req.headers?.["x-admin-user"] || null,
-      updated_by: body.updated_by || req.headers?.["x-admin-user"] || null,
+      created_by: actor,
+      updated_by: actor,
     });
     const script = await db.getSmsScript(normalizedName);
     await persistSmsScriptVersionSnapshot(script, {
       reason: "create",
-      actor: req.headers?.["x-admin-user"] || null,
+      actor,
     });
     return res.status(201).json({
       success: true,
@@ -35515,7 +35633,7 @@ app.post("/api/sms/scripts", requireAdminToken, async (req, res) => {
   }
 });
 
-app.put("/api/sms/scripts/:scriptName", requireAdminToken, async (req, res) => {
+app.put("/api/sms/scripts/:scriptName", requireAdminScope("admin:sms-scripts:manage"), async (req, res) => {
   try {
     const normalizedName = normalizeSmsScriptName(req.params.scriptName);
     if (!normalizedName) {
@@ -35562,7 +35680,8 @@ app.put("/api/sms/scripts/:scriptName", requireAdminToken, async (req, res) => {
       }
       updates.metadata = body.metadata;
     }
-    updates.updated_by = body.updated_by || req.headers?.["x-admin-user"] || null;
+    const actor = getAdminActorIdForRequest(req, body.updated_by);
+    updates.updated_by = actor;
 
     await db.updateSmsScript(normalizedName, updates);
     const previousLifecycle = normalizeSmsScriptLifecycleState(
@@ -35583,7 +35702,7 @@ app.put("/api/sms/scripts/:scriptName", requireAdminToken, async (req, res) => {
     const script = await db.getSmsScript(normalizedName);
     await persistSmsScriptVersionSnapshot(script, {
       reason: "update",
-      actor: req.headers?.["x-admin-user"] || null,
+      actor,
     });
     return res.json({
       success: true,
@@ -35606,7 +35725,7 @@ app.put("/api/sms/scripts/:scriptName", requireAdminToken, async (req, res) => {
   }
 });
 
-app.delete("/api/sms/scripts/:scriptName", requireAdminToken, async (req, res) => {
+app.delete("/api/sms/scripts/:scriptName", requireAdminScope("admin:sms-scripts:manage"), async (req, res) => {
   try {
     const normalizedName = normalizeSmsScriptName(req.params.scriptName);
     if (!normalizedName) {
@@ -35675,7 +35794,7 @@ app.get(
       if (!existingCurrent) {
         await persistSmsScriptVersionSnapshot(script, {
           reason: "sync_current",
-          actor: req.headers?.["x-admin-user"] || null,
+          actor: getAdminActorIdForRequest(req),
         });
       }
       const versions = (await db.listSmsScriptVersions(normalizedName, 50)).map(
@@ -35757,7 +35876,7 @@ app.get(
 
 app.post(
   "/api/sms/scripts/:scriptName/rollback",
-  requireAdminToken,
+  requireAdminScope("admin:sms-scripts:rollback"),
   async (req, res) => {
     try {
       const normalizedName = normalizeSmsScriptName(req.params.scriptName);
@@ -35828,7 +35947,7 @@ app.post(
       const script = await db.getSmsScript(normalizedName);
       await persistSmsScriptVersionSnapshot(script, {
         reason: `rollback_to_v${version}`,
-        actor: req.headers?.["x-admin-user"] || null,
+        actor: getAdminActorIdForRequest(req),
       });
       return res.json({
         success: true,
@@ -35850,7 +35969,7 @@ app.post(
 
 app.post(
   "/api/sms/scripts/:scriptName/submit-review",
-  requireAdminToken,
+  requireAdminScope("admin:sms-scripts:review"),
   async (req, res) => {
     try {
       const normalizedName = normalizeSmsScriptName(req.params.scriptName);
@@ -35926,7 +36045,7 @@ app.post(
 
 app.post(
   "/api/sms/scripts/:scriptName/review",
-  requireAdminToken,
+  requireAdminScope("admin:sms-scripts:review"),
   async (req, res) => {
     try {
       const normalizedName = normalizeSmsScriptName(req.params.scriptName);
@@ -35967,7 +36086,7 @@ app.post(
           error: `Script must be in review before ${decision} (current state: ${lifecycleState})`,
         });
       }
-      const actor = req.headers?.["x-admin-user"] || null;
+      const actor = getAdminActorIdForRequest(req);
       if (decision === "approve") {
         await db.setSmsScriptLifecycle(normalizedName, {
           lifecycle_state: "approved",
@@ -36007,7 +36126,7 @@ app.post(
 
 app.post(
   "/api/sms/scripts/:scriptName/promote-live",
-  requireAdminToken,
+  requireAdminScope("admin:sms-scripts:promote"),
   async (req, res) => {
     try {
       const normalizedName = normalizeSmsScriptName(req.params.scriptName);
@@ -36050,10 +36169,7 @@ app.post(
           error: "Script must be approved before it can be promoted to live",
         });
       }
-      await db.promoteSmsScriptLive(
-        normalizedName,
-        req.headers?.["x-admin-user"] || null,
-      );
+      await db.promoteSmsScriptLive(normalizedName, getAdminActorIdForRequest(req));
       const updated = await db.getSmsScript(normalizedName);
       return res.json({
         success: true,
@@ -36074,7 +36190,7 @@ app.post(
 
 app.post(
   "/api/sms/scripts/:scriptName/simulate",
-  requireAdminToken,
+  requireAdminScope("admin:sms-scripts:simulate"),
   async (req, res) => {
     try {
       const normalizedName = normalizeSmsScriptName(req.params.scriptName);
@@ -36137,7 +36253,7 @@ app.post(
 
 app.post(
   "/api/sms/scripts/:scriptName/preview",
-  requireAdminToken,
+  requireAdminScope("admin:sms-scripts:preview-send"),
   async (req, res) => {
     try {
       const normalizedName = normalizeSmsScriptName(req.params.scriptName);
@@ -36499,6 +36615,7 @@ app.get("/api/sms/status/:messageSid", requireOutboundAuthorization, async (req,
 
 registerCallRoutes(app, {
   requireOutboundAuthorization,
+  requireAdminScope,
   sendApiError,
   resolveHost,
   config,
@@ -37165,10 +37282,10 @@ registerWebhookRoutes(app, {
     db.claimSpekoWebhookInboxEvent(eventId, leaseSeconds),
   leaseNextSpekoWebhookInboxEvent: (leaseSeconds) =>
     db.leaseNextSpekoWebhookInboxEvent(leaseSeconds),
-  completeSpekoWebhookInboxEvent: (eventId) =>
-    db.completeSpekoWebhookInboxEvent(eventId),
-  retrySpekoWebhookInboxEvent: (eventId, code) =>
-    db.retrySpekoWebhookInboxEvent(eventId, code),
+  completeSpekoWebhookInboxEvent: (eventId, leaseToken) =>
+    db.completeSpekoWebhookInboxEvent(eventId, leaseToken),
+  retrySpekoWebhookInboxEvent: (eventId, code, leaseToken) =>
+    db.retrySpekoWebhookInboxEvent(eventId, code, 8, { leaseToken }),
   claimSpekoCallSequence: (payload) => db.claimSpekoCallSequence(payload),
   getSpekoCallSequence: (payload) => db.getSpekoCallSequence(payload),
   reconcileSpekoSequenceGap: async (gap) => {
@@ -37215,6 +37332,20 @@ registerWebhookRoutes(app, {
     recordSpekoHealth("webhook_processing_error", { event_type: eventType, code }),
   recordSpekoHumanCallControlEvent: (payload) => db.recordSpekoHumanCallEvent(payload),
   resolveSessionCall: (sessionId) => db.getSpekoCallBySessionId(sessionId),
+  customerKnowledgeToolsEnabled:
+    config.customerAccounts?.stagingCalls?.knowledgeToolsEnabled === true,
+  resolveAllowedTools: createSpekoAgentToolAllowlistResolver({
+    listAgentTools: (agentId, options) => getSpekoVoiceAdapter().listAgentTools(agentId, options),
+    webhookUrl: String(process.env.SPEKO_AGENT_TOOL_WEBHOOK_URL || "").trim() ||
+      buildPublicHttpUrl("/webhook/speko/tools"),
+    allowedNames: getProviderFunctionManifest("speko", connectorPackTools)
+      .map((tool) => tool.function.name),
+  }),
+  hasCustomerKnowledgeToolAccess: (call) => hasCustomerAgentKnowledgeAccess(db.db, {
+    organizationId: call.organization_id,
+    agentId: call.customer_agent_id,
+    agentVersionId: call.customer_agent_version_id,
+  }),
   shouldProcessToolCall: async (idempotencyKey) => {
     if (!db?.reserveProviderEventIdempotency) {
       throw new Error("speko_tool_idempotency_unavailable");
@@ -37229,7 +37360,22 @@ registerWebhookRoutes(app, {
     releaseProviderEventAsync("speko_agent_tool", {
       idempotency_key: idempotencyKey,
     }),
-  executeTool: async ({ callSid, tool, args }) => {
+  executeTool: async ({ call, callSid, tool, args }) => {
+    if (isCustomerOwnedCall(call)) {
+      if (config.customerAccounts?.stagingCalls?.knowledgeToolsEnabled !== true || tool !== "kb_search") {
+        const error = new Error("customer_call_tools_disabled");
+        error.code = "customer_call_tools_disabled";
+        error.status = 403;
+        throw error;
+      }
+      return searchCustomerAgentKnowledge(db.db, {
+        organizationId: call.organization_id,
+        agentId: call.customer_agent_id,
+        agentVersionId: call.customer_agent_version_id,
+        query: args.query,
+        limit: args.max_results,
+      });
+    }
     const implementations = buildConnectorPackImplementations({
       callSid,
       getCallConfig: () => callConfigurations.get(callSid) || {},
@@ -37339,7 +37485,7 @@ app.get("/api/sms/stats", requireOutboundAuthorization, async (req, res) => {
   }
 });
 
-app.post("/api/sms/reconcile", requireAdminToken, async (req, res) => {
+app.post("/api/sms/reconcile", requireAdminScope("admin:sms:reconcile"), async (req, res) => {
   try {
     const result = await runWithTimeout(
       smsService.reconcileStaleOutboundStatuses({
@@ -37356,23 +37502,28 @@ app.post("/api/sms/reconcile", requireAdminToken, async (req, res) => {
       request_id: req.requestId || null,
     });
   } catch (error) {
-    const status = error.code === "sms_handler_timeout" ? 504 : 500;
+    const safeError = getSafeSmsErrorDetails(
+      error,
+      "sms_reconcile_failed",
+      "Failed to reconcile stale SMS statuses",
+    );
+    const status = safeError.code === "sms_handler_timeout" ? 504 : 500;
     console.error("sms_reconcile_error", {
       request_id: req.requestId || null,
-      error: redactSensitiveLogValue(error.message || "sms_reconcile_failed"),
-      code: error.code || null,
+      error: safeError.message,
+      code: safeError.code,
     });
     return sendApiError(
       res,
       status,
-      error.code || "sms_reconcile_failed",
-      error.message || "Failed to reconcile stale SMS statuses",
+      safeError.code,
+      safeError.message,
       req.requestId,
     );
   }
 });
 
-app.post("/api/payment/reconcile", requireAdminToken, async (req, res) => {
+app.post("/api/payment/reconcile", requireAdminScope("admin:payment:reconcile"), async (req, res) => {
   try {
     const result = await runWithTimeout(
       runPaymentReconciliation({
@@ -37594,6 +37745,12 @@ const miniAppStaticOptions = {
   index: false,
   maxAge: isProduction ? "1h" : 0,
 };
+const miniAppContentSecurityPolicy =
+  "default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; " +
+  "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; " +
+  "font-src 'self' data:; connect-src 'self' https: wss:; " +
+  "form-action 'self'; worker-src 'self' blob:; media-src 'self' blob: data:; " +
+  "manifest-src 'self'; upgrade-insecure-requests";
 app.use("/assets", express.static(miniAppPublicDir, miniAppStaticOptions));
 app.use(
   "/miniapp/assets",
@@ -37609,6 +37766,7 @@ app.get(["/miniapp", "/miniapp/"], (req, res) => {
     });
   }
   res.setHeader("cache-control", "no-store");
+  res.setHeader("content-security-policy", miniAppContentSecurityPolicy);
   return res.sendFile(indexPath);
 });
 
@@ -37620,6 +37778,9 @@ module.exports = {
   app,
   startServer,
   __testables: {
+    requireAdminScopeForTests: requireAdminScope,
+    buildMiniAppActionSpec,
+    synthesizeTwilioTtsAudio,
     setDbForTests,
     setSpekoVoiceAdapterForTests,
     setSpekoCallControlServiceForTests,
@@ -37632,8 +37793,12 @@ module.exports = {
     handleSpekoCallAnalysis,
     handleSpekoCallRecording,
     reconcileSpekoCall,
+    reconcileStaleSpekoCalls,
+    getSpekoCallReconcilerStatus,
     shouldBypassHmac,
     verifyHmacSignature,
+    shouldProcessCallStatusPayloadAsync,
+    purgeCallStatusDedupe,
     resolveApiHmacReplayValidationMode,
     resetHmacReplayCacheForTests,
     verifyTelegramWebhookAuth,
@@ -37662,6 +37827,12 @@ module.exports = {
     resolveMiniAppReplayValidationMode,
     runMiniAppCallScriptMutationWithIdempotency,
     callMiniAppBridgeApi,
+    getMiniAppBridgeAdminToken,
+    getAdminActorIdForRequest,
+    durablyRevokeMiniAppSession,
+    checkDurableMiniAppSessionRevocation,
+    resolveMiniAppSessionTtlSeconds,
+    isMiniAppSessionLifetimeSupported,
     requiresMiniAppActionIdempotency,
     setMiniAppTelemetryContext,
     recordMiniAppRouteTelemetry,

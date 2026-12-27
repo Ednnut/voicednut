@@ -1,0 +1,8 @@
+{
+  "description": "Line ceilings for large monoliths targeted by Phase 10. Raising a ceiling should accompany an explicit extraction or an updated decomposition plan.",
+  "modules": {
+    "functions/Digit.js": { "max_lines": 8200 },
+    "functions/ConnectorPacks.js": { "max_lines": 2700 },
+    "functions/profileRegistry.js": { "max_lines": 1900 }
+  }
+}

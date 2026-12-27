@@ -66,15 +66,6 @@ export function isSessionCacheEntryExpired(
   return entry.exp <= (nowSeconds + Math.max(0, skewSeconds));
 }
 
-function getLocalStorage(): StorageLike | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function getSessionStorage(): StorageLike | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -128,57 +119,51 @@ export function readSessionCache(
 ): SessionCacheEntry | null {
   const allowExpired = options.allowExpired === true;
   const evictExpired = options.evictExpired !== false;
-  const localStorage = getLocalStorage();
   const sessionStorage = getSessionStorage();
-  const storages: Array<{ storage: StorageLike | null; legacy: boolean }> = [
-    { storage: localStorage, legacy: false },
-    { storage: sessionStorage, legacy: true },
-  ];
-
-  for (const { storage, legacy } of storages) {
-    if (!storage) continue;
-    let raw: string | null = null;
+  // Older releases persisted bearer tokens in localStorage. Remove that copy
+  // whenever the session cache is accessed, but never migrate it back.
+  if (typeof window !== 'undefined') {
     try {
-      raw = storage.getItem(storageKey);
+      window.localStorage.removeItem(storageKey);
     } catch {
-      continue;
+      // Storage may be unavailable in restricted clients.
     }
-    if (!raw) continue;
-    const entry = parseSessionCacheEntry(raw);
-    if (!entry) {
-      removeSessionCacheEntry(storageKey, storage);
-      continue;
-    }
-    if (legacy && localStorage) {
-      writeSessionCacheEntry(storageKey, entry, localStorage);
-      removeSessionCacheEntry(storageKey, sessionStorage);
-    }
-    if (isSessionCacheEntryExpired(entry)) {
-      if (evictExpired) {
-        removeSessionCacheEntry(storageKey, localStorage);
-        removeSessionCacheEntry(storageKey, sessionStorage);
-      }
-      return allowExpired ? entry : null;
-    }
-    return entry;
   }
 
-  return null;
+  if (!sessionStorage) return null;
+  let raw: string | null = null;
+  try {
+    raw = sessionStorage.getItem(storageKey);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  const entry = parseSessionCacheEntry(raw);
+  if (!entry) {
+    removeSessionCacheEntry(storageKey, sessionStorage);
+    return null;
+  }
+  if (isSessionCacheEntryExpired(entry)) {
+    if (evictExpired) removeSessionCacheEntry(storageKey, sessionStorage);
+    return allowExpired ? entry : null;
+  }
+  return entry;
 }
 
 export function writeSessionCache(storageKey: string, entry: SessionCacheEntry | null): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(storageKey);
+    } catch {
+      // Storage may be unavailable in restricted clients.
+    }
+  }
+  const sessionStorage = getSessionStorage();
   if (!entry) {
-    removeSessionCacheEntry(storageKey, getLocalStorage());
-    removeSessionCacheEntry(storageKey, getSessionStorage());
+    removeSessionCacheEntry(storageKey, sessionStorage);
     return;
   }
-  const localStorage = getLocalStorage();
-  const didPersistDurably = writeSessionCacheEntry(storageKey, entry, localStorage);
-  if (!didPersistDurably) {
-    writeSessionCacheEntry(storageKey, entry, getSessionStorage());
-    return;
-  }
-  removeSessionCacheEntry(storageKey, getSessionStorage());
+  writeSessionCacheEntry(storageKey, entry, sessionStorage);
 }
 
 export function buildApiUrl(path: string, apiBaseUrl: string): string {

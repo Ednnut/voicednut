@@ -1,0 +1,159 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Internal Call Timeline Read API",
+    "version": "snapshot",
+    "description": "Snapshot of the existing unversioned administrator call timeline read route. This contract does not define a public versioned API."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/calls/{callSid}/timeline": {
+      "get": {
+        "operationId": "getCallTimeline",
+        "summary": "Read the caller-authorized call timeline",
+        "description": "Existing Telegram Bot call-log read. Requires the configured administrator token when request HMAC authentication is not enabled; a Telegram chat ID may be supplied for owner authorization.",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/CallSid" },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 99, "default": 25 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 0 } },
+          { "name": "telegram_chat_id", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Bounded sanitized call events.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TimelineResponse" } } } },
+          "400": { "$ref": "#/components/responses/InvalidCallId" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/admin/calls/{callSid}/timeline": {
+      "get": {
+        "operationId": "getAdminCallTimeline",
+        "summary": "Read a bounded, redacted call timeline",
+        "description": "Requires administrator authentication and the admin:calls:timeline:read scope when named-admin scope enforcement is enabled.",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/CallSid" },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 99, "default": 25 }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 0 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Timeline events contain sanitized metadata and speaker-only transcript markers.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TimelineResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/InvalidCallId" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "adminToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-admin-token",
+        "description": "Administrator token. Named-token deployments require the admin:calls:timeline:read scope."
+      }
+    },
+    "parameters": {
+      "CallSid": {
+        "name": "callSid",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "responses": {
+      "InvalidCallId": {
+        "description": "The call identifier is invalid.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Forbidden": {
+        "description": "The administrator is not authorized to read this timeline.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "NotFound": {
+        "description": "The call does not exist.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "InternalError": {
+        "description": "The timeline read failed.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Unavailable": {
+        "description": "Timeline storage is unavailable.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "const": false },
+          "error": { "type": "string", "maxLength": 80 }
+        },
+        "additionalProperties": true
+      },
+      "TimelineEvent": {
+        "type": "object",
+        "required": ["event_id", "sequence_number", "event_type", "status", "provider", "timestamp", "correlation_id"],
+        "properties": {
+          "event_id": { "type": ["string", "null"], "maxLength": 160 },
+          "sequence_number": { "type": ["integer", "null"], "minimum": 0 },
+          "event_type": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "speaker": { "enum": ["user", "ai"] },
+          "status": { "type": ["string", "null"], "maxLength": 40 },
+          "provider": { "type": ["string", "null"], "maxLength": 32 },
+          "duration_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+          "digit_count": { "type": "integer", "minimum": 0, "maximum": 32 },
+          "timestamp": { "type": ["string", "null"], "format": "date-time" },
+          "correlation_id": { "type": ["string", "null"], "maxLength": 80 }
+        },
+        "additionalProperties": false
+      },
+      "TimelinePagination": {
+        "type": "object",
+        "required": ["limit", "offset", "has_more", "next_offset", "truncated", "order"],
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 99 },
+          "offset": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+          "has_more": { "type": "boolean" },
+          "next_offset": { "type": ["integer", "null"], "minimum": 0, "maximum": 1000000 },
+          "truncated": { "type": "boolean" },
+          "order": { "const": "sequence_desc" }
+        },
+        "additionalProperties": false
+      },
+      "TimelineResponse": {
+        "type": "object",
+        "required": ["success", "call_id", "events", "pagination"],
+        "properties": {
+          "success": { "const": true },
+          "call_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "events": { "type": "array", "items": { "$ref": "#/components/schemas/TimelineEvent" }, "maxItems": 99 },
+          "pagination": { "$ref": "#/components/schemas/TimelinePagination" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

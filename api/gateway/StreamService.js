@@ -1,5 +1,6 @@
 const EventEmitter = require('events');
 const uuid = require('uuid');
+const { TWILIO_AUDIO_FORMAT } = require('./twilioAudioFormat');
 
 class StreamService extends EventEmitter {
   constructor(websocket, options = {}) {
@@ -97,7 +98,7 @@ class StreamService extends EventEmitter {
     }
     const length = buffer.length;
     if (!length) return { durationMs: 0, level: null, levels: [] };
-    const durationMs = Math.round((length / 8000) * 1000);
+    const durationMs = Math.round((length / TWILIO_AUDIO_FORMAT.bytesPerSecond) * 1000);
     const maxFrames = 48;
     const frames = Math.min(maxFrames, Math.max(1, Math.ceil(durationMs / this.audioTickIntervalMs)));
     const bytesPerFrame = Math.max(1, Math.floor(length / frames));

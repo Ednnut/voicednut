@@ -1,0 +1,144 @@
+{
+  "manifest_version": 1,
+  "provider": "speko",
+  "purpose": "initial_operator_read_only_tools",
+  "authorization": {
+    "provider_signature_required": true,
+    "persisted_call_required": true,
+    "provider_must_match": "speko",
+    "terminal_calls": "deny",
+    "customer_owned_calls": "deny_all",
+    "assigned_agent_tool_allowlist_required": true,
+    "named_tool_permission_scopes": "not_supported_by_this_callback"
+  },
+  "execution": {
+    "timeout_ms": 3500,
+    "maximum_result_bytes": 8192,
+    "maximum_executions_per_call": 8,
+    "idempotency": {
+      "required": true,
+      "key_format": "{session_id}:{tool_call_id}",
+      "durable_reservation_before_dispatch": true,
+      "duplicate_http_status": 200
+    }
+  },
+  "approval": {
+    "human_approval_required": false,
+    "reason": "All manifest entries are read-only knowledge lookups."
+  },
+  "privacy": {
+    "input_classification": "user_supplied_text_may_contain_pii",
+    "output_classification": "knowledge_content_may_contain_pii",
+    "response_redaction": {
+      "applied": true,
+      "covers": ["sensitive_keys", "email", "phone", "ssn", "bearer_token", "payment_card"],
+      "does_not_guarantee_removal_of_names_or_other_unstructured_pii": true
+    },
+    "audit": {
+      "execution_lifecycle_fields": ["provider", "tool", "status", "duration_ms", "safe_error_code"],
+      "connector_action_fields": ["action", "status", "query_length", "product_length"],
+      "raw_arguments_or_results_stored_by_audit": false
+    }
+  },
+  "output_schema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "required": ["status", "connector_mode", "action", "query", "citation_required", "documents", "citations"],
+        "properties": {
+          "status": { "const": "ok" },
+          "connector_mode": { "const": "stub" },
+          "action": { "enum": ["kb_search", "runbook_lookup", "policy_lookup", "product_doc_lookup"] },
+          "query": { "type": "string" },
+          "citation_required": { "type": "boolean" },
+          "documents": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "title", "version", "updated_at", "stale", "age_hours", "url", "summary", "citation"],
+              "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "version": { "type": "string" },
+                "updated_at": { "type": "string" },
+                "stale": { "type": "boolean" },
+                "age_hours": { "type": "integer", "minimum": 0 },
+                "url": { "type": "string" },
+                "summary": { "type": "string" },
+                "citation": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "citations": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": { "const": "citation_required" },
+          "message": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "kb_search",
+      "class": "read",
+      "risk_class": "low",
+      "timeout_ms": 3500,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "max_results": { "type": "integer", "minimum": 1, "maximum": 8 }
+        },
+        "required": ["query"]
+      },
+      "audit_query_fields": ["query_length"]
+    },
+    {
+      "name": "runbook_lookup",
+      "class": "read",
+      "risk_class": "low",
+      "timeout_ms": 3500,
+      "input_schema": {
+        "type": "object",
+        "properties": { "incident_type": { "type": "string" } },
+        "required": ["incident_type"]
+      },
+      "audit_query_fields": ["query_length"]
+    },
+    {
+      "name": "policy_lookup",
+      "class": "read",
+      "risk_class": "medium",
+      "timeout_ms": 3500,
+      "input_schema": {
+        "type": "object",
+        "properties": { "policy_name": { "type": "string" } },
+        "required": ["policy_name"]
+      },
+      "audit_query_fields": ["query_length"]
+    },
+    {
+      "name": "product_doc_lookup",
+      "class": "read",
+      "risk_class": "low",
+      "timeout_ms": 3500,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "product": { "type": "string" },
+          "query": { "type": "string" }
+        },
+        "required": ["product", "query"]
+      },
+      "audit_query_fields": ["product_length", "query_length"]
+    }
+  ]
+}

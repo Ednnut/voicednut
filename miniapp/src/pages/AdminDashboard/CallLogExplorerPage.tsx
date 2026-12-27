@@ -48,6 +48,7 @@ export function CallLogExplorerPage({ visible, vm }: CallLogExplorerPageProps) {
   const [detailsSid, setDetailsSid] = useState<string>('');
   const [events, setEvents] = useState<Array<Record<string, unknown>>>([]);
   const [eventsSid, setEventsSid] = useState<string>('');
+  const [eventsPagination, setEventsPagination] = useState<Record<string, unknown> | null>(null);
   const [validationError, setValidationError] = useState<string>('');
   const {
     investigationBusy,
@@ -62,7 +63,7 @@ export function CallLogExplorerPage({ visible, vm }: CallLogExplorerPageProps) {
   const activeActionLabel = requestState.activeActionLabel;
   const error = validationError || investigationError;
 
-  const recentStates = useMemo(() => events.slice(0, 12), [events]);
+  const recentStates = useMemo(() => events, [events]);
   const activeSid = callSid.trim();
   const hasDetails = Boolean(details) && detailsSid === activeSid;
   const hasEvents = recentStates.length > 0 && eventsSid === activeSid;
@@ -107,15 +108,20 @@ export function CallLogExplorerPage({ visible, vm }: CallLogExplorerPageProps) {
     });
   };
 
-  const loadEvents = async (): Promise<void> => {
+  const loadEvents = async (offset = 0): Promise<void> => {
     const targetSid = callSid.trim();
     if (!targetSid) {
       setValidationError('Provide a call SID before loading events.');
       return;
     }
     setValidationError('');
-    await runInvestigationAction(DASHBOARD_ACTION_CONTRACTS.CALLS_EVENTS, { call_sid: targetSid }, (data) => {
-      setEvents(Array.isArray(data.recent_states) ? data.recent_states.map(asRecord) : []);
+    await runInvestigationAction(DASHBOARD_ACTION_CONTRACTS.CALLS_TIMELINE, {
+      call_sid: targetSid,
+      limit: 25,
+      offset,
+    }, (data) => {
+      setEvents(Array.isArray(data.events) ? data.events.map(asRecord) : []);
+      setEventsPagination(asRecord(data.pagination));
       setEventsSid(targetSid);
     });
   };
@@ -362,19 +368,38 @@ export function CallLogExplorerPage({ visible, vm }: CallLogExplorerPageProps) {
           ) : (
             <ul className="va-native-list">
               {recentStates.map((state, index) => (
-                <li key={`call-log-explorer-state-${index}`} className="va-native-list-row">
+                <li key={toText(state.event_id, `call-log-explorer-state-${index}`)} className="va-native-list-row">
                   <div className="va-native-list-head">
-                    <strong>{toText(state.state, 'event')}</strong>
+                    <strong>{toText(state.event_type, 'event')}</strong>
                     <span className="va-native-list-value">{formatTime(state.timestamp)}</span>
                   </div>
                   <div className="va-native-list-meta">
-                    <span>Source {toText(state.source, 'runtime')}</span>
-                    <span>Reason {toText(state.reason, 'n/a')}</span>
+                    <span>Status {toText(state.status, 'n/a')}</span>
+                    <span>Provider {toText(state.provider, 'n/a')}</span>
                   </div>
                 </li>
               ))}
             </ul>
           )}
+          {eventsSid === activeSid && eventsPagination ? (
+            <div className="va-inline-tools">
+              <UiButton
+                variant="secondary"
+                disabled={controlsBusy || toInt(eventsPagination.offset) <= 0}
+                onClick={() => { void loadEvents(Math.max(0, toInt(eventsPagination.offset) - toInt(eventsPagination.limit, 25))); }}
+              >
+                Previous events
+              </UiButton>
+              <UiButton
+                variant="secondary"
+                disabled={controlsBusy || eventsPagination.has_more !== true || !Number.isFinite(Number(eventsPagination.next_offset))}
+                onClick={() => { void loadEvents(toInt(eventsPagination.next_offset)); }}
+              >
+                Next events
+              </UiButton>
+              <span className="va-muted">Page offset {toInt(eventsPagination.offset)}</span>
+            </div>
+          ) : null}
           </UiCard>
         </section>
       </section>

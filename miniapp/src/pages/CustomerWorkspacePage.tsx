@@ -9,19 +9,24 @@ import {
   CustomerCall,
   CustomerMember,
   CustomerProfile,
+  CustomerUsage,
+  CustomerAgentTemplatePreview,
+  CustomerAgentTemplateValues,
 } from '@/services/customerAccounts/customerApi';
+import {
+  CustomerAuthenticationPage,
+  CustomerAuthFields,
+  CustomerRecoveryPage,
+  CustomerRecoveryRoute,
+} from './CustomerAuthPages';
+import { CustomerAgentsSection } from './CustomerAgentsSection';
 import './CustomerWorkspacePage.css';
-
-type WorkspaceUsage = {
-  total_calls: number;
-  completed_calls: number;
-  total_duration_seconds: number;
-};
 
 type PendingTestCall = {
   agentId: string;
   number: string;
   idempotencyKey: string;
+  variables: CustomerAgentTemplateValues;
 };
 
 type CustomerSection = 'overview' | 'agents' | 'calls' | 'settings';
@@ -35,17 +40,38 @@ const CUSTOMER_SECTION_ROUTES: { section: CustomerSection; label: string; path: 
 
 const PENDING_TEST_CALL_KEY = 'voicednut.customer.pending-test-call.v1';
 
-function readPendingTestCall(): PendingTestCall | null {
+function pendingTestCallStorageKey(userId: string, organizationId: string): string {
+  return `${PENDING_TEST_CALL_KEY}:${encodeURIComponent(userId)}:${encodeURIComponent(organizationId)}`;
+}
+
+function readPendingTestCall(storageKey: string): PendingTestCall | null {
   try {
-    const value = window.sessionStorage.getItem(PENDING_TEST_CALL_KEY);
-    const parsed = value ? JSON.parse(value) as Partial<PendingTestCall> : null;
-    return parsed && typeof parsed.agentId === 'string' && typeof parsed.number === 'string' &&
-      typeof parsed.idempotencyKey === 'string'
-      ? parsed as PendingTestCall
-      : null;
+    const value = window.sessionStorage.getItem(storageKey);
+    const parsed = value ? JSON.parse(value) as Partial<PendingTestCall> & { variables?: unknown } : null;
+    if (!parsed || typeof parsed.agentId !== 'string' || typeof parsed.number !== 'string' || typeof parsed.idempotencyKey !== 'string') return null;
+    if (parsed.variables === undefined) return { ...parsed, variables: {} } as PendingTestCall;
+    if (!parsed.variables || typeof parsed.variables !== 'object' || Array.isArray(parsed.variables)) return null;
+    const entries = Object.entries(parsed.variables as Record<string, unknown>);
+    if (entries.length > 50 || entries.some(([, entry]) => typeof entry !== 'string' && typeof entry !== 'number' && typeof entry !== 'boolean')) return null;
+    return { ...parsed, variables: Object.fromEntries(entries) as CustomerAgentTemplateValues } as PendingTestCall;
   } catch {
     return null;
   }
+}
+
+function readWorkspacePendingTestCall(userId: string, organizationId: string, agentIds: string[]): PendingTestCall | null {
+  const scopedKey = pendingTestCallStorageKey(userId, organizationId);
+  const scoped = readPendingTestCall(scopedKey);
+  if (scoped) return scoped;
+  const legacy = readPendingTestCall(PENDING_TEST_CALL_KEY);
+  if (!legacy || !agentIds.includes(legacy.agentId)) return null;
+  try {
+    window.sessionStorage.setItem(scopedKey, JSON.stringify(legacy));
+    window.sessionStorage.removeItem(PENDING_TEST_CALL_KEY);
+  } catch {
+    // Keep the original key and in-memory attempt so an upgrade does not silently replace its idempotency request.
+  }
+  return legacy;
 }
 
 function createIdempotencyKey(): string {
@@ -79,7 +105,7 @@ export function CustomerWorkspacePage() {
   const routePath = location.pathname.replace(/\/+$/, '') || '/customer';
   const activeSection = CUSTOMER_SECTION_ROUTES.find((route) => route.path === routePath)?.section || null;
   const isRegisterRoute = routePath === '/customer/register';
-  const recoveryRoute = routePath.endsWith('/verify-email')
+  const recoveryRoute: CustomerRecoveryRoute | null = routePath.endsWith('/verify-email')
     ? 'verify'
     : routePath.endsWith('/forgot-password')
       ? 'forgot'
@@ -92,12 +118,14 @@ export function CustomerWorkspacePage() {
   const [members, setMembers] = useState<CustomerMember[]>([]);
   const [agents, setAgents] = useState<CustomerAgent[]>([]);
   const [agentVersions, setAgentVersions] = useState<Record<string, CustomerAgentVersion[]>>({});
+  const [agentPreviews, setAgentPreviews] = useState<Record<string, CustomerAgentTemplatePreview>>({});
   const [expandedVersionAgentId, setExpandedVersionAgentId] = useState<string | null>(null);
   const [loadingVersionsAgentId, setLoadingVersionsAgentId] = useState<string | null>(null);
   const [rollingBackAgentId, setRollingBackAgentId] = useState<string | null>(null);
   const [publishingAgentId, setPublishingAgentId] = useState<string | null>(null);
+  const [previewingAgentId, setPreviewingAgentId] = useState<string | null>(null);
   const [calls, setCalls] = useState<CustomerCall[]>([]);
-  const [usage, setUsage] = useState<WorkspaceUsage | null>(null);
+  const [usage, setUsage] = useState<CustomerUsage | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -106,20 +134,21 @@ export function CustomerWorkspacePage() {
   const [notice, setNotice] = useState('');
   const [emailVerificationNeeded, setEmailVerificationNeeded] = useState(false);
   const [recoveryPassword, setRecoveryPassword] = useState('');
-  const [authFields, setAuthFields] = useState({
+  const [authFields, setAuthFields] = useState<CustomerAuthFields>({
     email: '',
     password: '',
     display_name: '',
     organization_name: '',
   });
-  const [agentFields, setAgentFields] = useState<CustomerAgentInput>({ name: '', description: '', system_prompt: '', first_message: '' });
+  const [agentFields, setAgentFields] = useState<CustomerAgentInput>({ name: '', description: '', system_prompt: '', first_message: '', template_variables: [] });
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [editingAgentVersionNumber, setEditingAgentVersionNumber] = useState<number | null>(null);
   const [profileName, setProfileName] = useState('');
   const [testDestinations, setTestDestinations] = useState<Record<string, string>>({});
+  const [testVariableValues, setTestVariableValues] = useState<Record<string, Record<string, string | boolean>>>({});
   const [testingAgentId, setTestingAgentId] = useState<string | null>(null);
   const [testCallError, setTestCallError] = useState('');
-  const [pendingTestCall, setPendingTestCall] = useState<PendingTestCall | null>(readPendingTestCall);
+  const [pendingTestCall, setPendingTestCall] = useState<PendingTestCall | null>(null);
 
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
@@ -133,6 +162,16 @@ export function CustomerWorkspacePage() {
         customerApi.getUsage(),
       ]);
       setProfile(nextProfile);
+      const pending = readWorkspacePendingTestCall(nextProfile.user.id, nextProfile.organization.id, nextAgents.agents.map((agent) => agent.id));
+      setPendingTestCall(pending);
+      setTestDestinations(pending ? { [pending.agentId]: pending.number } : {});
+      if (pending) {
+        const values: Record<string, string | boolean> = {};
+        Object.entries(pending.variables).forEach(([name, value]) => { values[name] = typeof value === 'boolean' ? value : String(value); });
+        setTestVariableValues({ [pending.agentId]: values });
+      } else {
+        setTestVariableValues({});
+      }
       setMembers(nextMembers.members);
       setAgents(nextAgents.agents);
       setCalls(nextCalls.calls);
@@ -308,7 +347,7 @@ export function CustomerWorkspacePage() {
   }
 
   function clearAgentForm() {
-    setAgentFields({ name: '', description: '', system_prompt: '', first_message: '' });
+    setAgentFields({ name: '', description: '', system_prompt: '', first_message: '', template_variables: [] });
     setEditingAgentId(null);
     setEditingAgentVersionNumber(null);
     setAgentError('');
@@ -324,6 +363,7 @@ export function CustomerWorkspacePage() {
       description: agent.description || '',
       system_prompt: agent.system_prompt,
       first_message: agent.first_message,
+      template_variables: agent.template_variables,
     });
     setAgentError('');
     setNotice('');
@@ -340,6 +380,7 @@ export function CustomerWorkspacePage() {
       description: (agentFields.description || '').trim(),
       system_prompt: agentFields.system_prompt.trim(),
       first_message: agentFields.first_message.trim(),
+      template_variables: agentFields.template_variables || [],
     };
     if (normalizedFields.name.length < 2 || normalizedFields.name.length > 80) {
       setAgentError('Agent name must contain 2 to 80 characters.');
@@ -358,7 +399,7 @@ export function CustomerWorkspacePage() {
       return;
     }
     const configBytes = Object.values(normalizedFields).reduce(
-      (total, value) => total + new TextEncoder().encode(value).length,
+      (total, value) => total + new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)).length,
       0,
     );
     if (configBytes > 16 * 1024) {
@@ -375,6 +416,11 @@ export function CustomerWorkspacePage() {
         : await customerApi.createAgent(normalizedFields);
       if (editingAgentId) {
         setAgents((current) => current.map((agent) => agent.id === result.agent.id ? result.agent : agent));
+        setAgentPreviews((current) => {
+          const next = { ...current };
+          delete next[result.agent.id];
+          return next;
+        });
         setNotice('Agent configuration updated.');
       } else {
         setAgents((current) => [result.agent, ...current]);
@@ -406,6 +452,35 @@ export function CustomerWorkspacePage() {
       setAgentError(errorMessage(archiveError));
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleAgentClone(agent: CustomerAgent) {
+    setSubmitting(true);
+    setAgentError('');
+    setNotice('');
+    try {
+      const result = await customerApi.cloneAgent(agent.id);
+      setAgents((current) => [result.agent, ...current]);
+      setNotice(`Created “${result.agent.name}” as a new unpublished draft revision. No provider deployment or calls were started.`);
+    } catch (cloneError) {
+      setAgentError(errorMessage(cloneError));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleAgentPreview(agent: CustomerAgent) {
+    setAgentError('');
+    setPreviewingAgentId(agent.id);
+    try {
+      const result = await customerApi.previewAgent(agent.id, agent.version_number || undefined);
+      if (!result.preview) throw new Error(result.message || 'The saved revision did not return a preview.');
+      setAgentPreviews((current) => ({ ...current, [agent.id]: result.preview as CustomerAgentTemplatePreview }));
+    } catch (previewError) {
+      setAgentError(errorMessage(previewError));
+    } finally {
+      setPreviewingAgentId(null);
     }
   }
 
@@ -469,16 +544,69 @@ export function CustomerWorkspacePage() {
   }
 
   async function handleStagingTestCall(agent: CustomerAgent) {
+    if (!profile) {
+      setTestCallError('Reload the workspace before starting a staging test call.');
+      return;
+    }
+    const pendingStorageKey = pendingTestCallStorageKey(profile.user.id, profile.organization.id);
     const number = (testDestinations[agent.id] || '').trim();
     if (!/^\+[1-9]\d{1,14}$/.test(number)) {
       setTestCallError('Enter a staging destination in E.164 format, for example +15551234567.');
       return;
     }
-    if (pendingTestCall?.agentId === agent.id && pendingTestCall.number !== number) {
-      setTestCallError('A prior call outcome is unresolved. Retry the same destination with the saved request key first.');
+    if (pendingTestCall && (pendingTestCall.agentId !== agent.id || pendingTestCall.number !== number)) {
+      setTestCallError('A prior call outcome is unresolved. Retry the same agent and destination with the saved request key first.');
       return;
     }
     const isRetry = pendingTestCall?.agentId === agent.id && pendingTestCall.number === number;
+    const variables: CustomerAgentTemplateValues = {};
+    if (!isRetry) {
+      const supplied = testVariableValues[agent.id] || {};
+      for (const declaration of agent.template_variables || []) {
+        if (declaration.source === 'secret_reference') {
+          setTestCallError(`Secret reference “${declaration.name}” cannot be resolved by this staging request.`);
+          return;
+        }
+        const input = supplied[declaration.name];
+        if (declaration.type === 'boolean') {
+          const value = typeof input === 'boolean'
+            ? input
+            : typeof declaration.default_value === 'boolean' ? declaration.default_value : false;
+          variables[declaration.name] = value;
+          continue;
+        }
+        if (declaration.type === 'number') {
+          const raw = typeof input === 'string' && input.trim() !== '' ? input : declaration.default_value;
+          if (raw === undefined || raw === '') {
+            if (declaration.required) {
+              setTestCallError(`Enter a value for required variable “${declaration.name}”.`);
+              return;
+            }
+            continue;
+          }
+          const value = Number(raw);
+          if (!Number.isFinite(value)) {
+            setTestCallError(`Enter a valid number for “${declaration.name}”.`);
+            return;
+          }
+          variables[declaration.name] = value;
+          continue;
+        }
+        const raw = typeof input === 'string' && input.trim() !== '' ? input : declaration.default_value;
+        if (typeof raw !== 'string' || raw === '') {
+          if (declaration.required) {
+            setTestCallError(`Enter a value for required variable “${declaration.name}”.`);
+            return;
+          }
+          continue;
+        }
+        variables[declaration.name] = raw;
+        if (declaration.type === 'enum' && !(declaration.options || []).includes(raw)) {
+          setTestCallError(`Choose a declared option for “${declaration.name}”.`);
+          return;
+        }
+      }
+    }
     const action = isRetry ? 'Retry the same staging call request' : 'Place a real staging test call';
     if (!window.confirm(`${action} to ${number} using “${agent.name}”? This connects to a real phone and may incur provider charges. Continue only with an operator-approved staging number.`)) return;
 
@@ -486,19 +614,20 @@ export function CustomerWorkspacePage() {
       agentId: agent.id,
       number,
       idempotencyKey: createIdempotencyKey(),
+      variables,
     };
     if (!isRetry) {
       setPendingTestCall(attempt);
-      try { window.sessionStorage.setItem(PENDING_TEST_CALL_KEY, JSON.stringify(attempt)); } catch { /* The in-memory retry key still protects this page. */ }
+      try { window.sessionStorage.setItem(pendingStorageKey, JSON.stringify(attempt)); } catch { /* The in-memory retry key still protects this page. */ }
     }
     setTestingAgentId(agent.id);
     setTestCallError('');
     setAgentError('');
     setNotice('');
     try {
-      const result = await customerApi.startStagingTestCall(agent.id, number, attempt.idempotencyKey);
+      const result = await customerApi.startStagingTestCall(agent.id, number, attempt.idempotencyKey, attempt.variables);
       setPendingTestCall(null);
-      try { window.sessionStorage.removeItem(PENDING_TEST_CALL_KEY); } catch { /* Ignore unavailable browser storage. */ }
+      try { window.sessionStorage.removeItem(pendingStorageKey); } catch { /* Ignore unavailable browser storage. */ }
       setNotice(`Staging call ${result.call.call_sid} was submitted (${result.call.status}).`);
       await loadWorkspace();
     } catch (callError) {
@@ -509,7 +638,7 @@ export function CustomerWorkspacePage() {
       );
       if (!uncertain) {
         setPendingTestCall(null);
-        try { window.sessionStorage.removeItem(PENDING_TEST_CALL_KEY); } catch { /* Ignore unavailable browser storage. */ }
+        try { window.sessionStorage.removeItem(pendingStorageKey); } catch { /* Ignore unavailable browser storage. */ }
       }
       setTestCallError(errorMessage(callError));
     } finally {
@@ -518,164 +647,37 @@ export function CustomerWorkspacePage() {
   }
 
   if (recoveryRoute) {
-    const title = recoveryRoute === 'verify'
-      ? 'Verify your email'
-      : recoveryRoute === 'forgot'
-        ? 'Reset your password'
-        : 'Choose a new password';
     return (
-      <main className="customer-portal">
-        <section className="customer-auth-card" aria-labelledby="customer-recovery-title">
-          <div className="customer-eyebrow">Voicednut account recovery</div>
-          <h1 id="customer-recovery-title">{title}</h1>
-          <p className="customer-muted">
-            {recoveryRoute === 'verify'
-              ? 'Verify the email address for your account before signing in.'
-              : recoveryRoute === 'forgot'
-                ? 'Enter your account email. If it belongs to a verified account, reset instructions will be sent.'
-                : 'Use a new password with at least 12 characters. This will sign out existing sessions.'}
-          </p>
-          {error ? <div className="customer-alert customer-alert--error" role="alert">{error}</div> : null}
-          {notice ? <div className="customer-alert customer-alert--success" role="status">{notice}</div> : null}
-          {recoveryRoute === 'verify' && recoveryToken ? (
-            <form className="customer-form" onSubmit={(event) => { void handleVerifyEmail(event); }}>
-              <button className="customer-button customer-button--primary" type="submit" disabled={submitting}>
-                {submitting ? 'Verifying…' : 'Verify email and continue'}
-              </button>
-            </form>
-          ) : null}
-          {recoveryRoute === 'verify' && !recoveryToken ? (
-            <form className="customer-form" onSubmit={(event) => { void handleResendVerification(event); }}>
-              <label>
-                Email
-                <input autoComplete="email" type="email" value={authFields.email}
-                  onChange={(event) => setAuthFields((current) => ({ ...current, email: event.target.value }))}
-                  maxLength={254} required />
-              </label>
-              <button className="customer-button customer-button--primary" type="submit" disabled={submitting}>
-                {submitting ? 'Please wait…' : 'Resend verification email'}
-              </button>
-            </form>
-          ) : null}
-          {recoveryRoute === 'forgot' ? (
-            <form className="customer-form" onSubmit={(event) => { void handleForgotPassword(event); }}>
-              <label>
-                Email
-                <input autoComplete="email" type="email" value={authFields.email}
-                  onChange={(event) => setAuthFields((current) => ({ ...current, email: event.target.value }))}
-                  maxLength={254} required />
-              </label>
-              <button className="customer-button customer-button--primary" type="submit" disabled={submitting}>
-                {submitting ? 'Please wait…' : 'Send reset instructions'}
-              </button>
-            </form>
-          ) : null}
-          {recoveryRoute === 'reset' && recoveryToken ? (
-            <form className="customer-form" onSubmit={(event) => { void handleResetPassword(event); }}>
-              <label>
-                New password
-                <input autoComplete="new-password" type="password" value={recoveryPassword}
-                  onChange={(event) => setRecoveryPassword(event.target.value)} minLength={12} maxLength={256} required />
-                <span className="customer-field-hint">Use at least 12 characters.</span>
-              </label>
-              <button className="customer-button customer-button--primary" type="submit" disabled={submitting}>
-                {submitting ? 'Updating…' : 'Update password'}
-              </button>
-            </form>
-          ) : null}
-          {recoveryRoute === 'reset' && !recoveryToken ? (
-            <div className="customer-alert customer-alert--error" role="alert">This reset link is invalid. Request a new one below.</div>
-          ) : null}
-          <p className="customer-auth-switch"><Link to="/customer/login">Return to sign in</Link></p>
-          {recoveryRoute !== 'forgot' ? <p className="customer-auth-switch"><Link to="/customer/forgot-password">Forgot password?</Link></p> : null}
-        </section>
-      </main>
+      <CustomerRecoveryPage
+        route={recoveryRoute}
+        token={recoveryToken}
+        email={authFields.email}
+        password={recoveryPassword}
+        error={error}
+        notice={notice}
+        submitting={submitting}
+        onEmailChange={(email) => setAuthFields((current) => ({ ...current, email }))}
+        onPasswordChange={setRecoveryPassword}
+        onVerifyEmail={(event) => { void handleVerifyEmail(event); }}
+        onResendVerification={(event) => { void handleResendVerification(event); }}
+        onForgotPassword={(event) => { void handleForgotPassword(event); }}
+        onResetPassword={(event) => { void handleResetPassword(event); }}
+      />
     );
   }
 
   if (!token) {
     return (
-      <main className="customer-portal">
-        <section className="customer-auth-card" aria-labelledby="customer-auth-title">
-          <div className="customer-eyebrow">Voicednut workspace</div>
-          <h1 id="customer-auth-title">{isRegisterRoute ? 'Create your account' : 'Welcome back'}</h1>
-          <p className="customer-muted">
-            {isRegisterRoute
-              ? 'Create a customer account and a private workspace for your team.'
-              : 'Sign in to open your private workspace.'}
-          </p>
-          {error ? <div className="customer-alert customer-alert--error" role="alert">{error}</div> : null}
-          {notice ? <div className="customer-alert customer-alert--success" role="status">{notice}</div> : null}
-          {emailVerificationNeeded ? (
-            <div className="customer-alert customer-alert--success" role="status">
-              This account needs email verification. <Link to="/customer/verify-email">Resend the verification email</Link>.
-            </div>
-          ) : null}
-          <form className="customer-form" onSubmit={(event) => { void handleAuthenticate(event); }}>
-            {isRegisterRoute ? (
-              <>
-                <label>
-                  Your name
-                  <input
-                    autoComplete="name"
-                    value={authFields.display_name}
-                    onChange={(event) => setAuthFields((current) => ({ ...current, display_name: event.target.value }))}
-                    minLength={2}
-                    maxLength={80}
-                    required
-                  />
-                </label>
-                <label>
-                  Workspace name
-                  <input
-                    autoComplete="organization"
-                    value={authFields.organization_name}
-                    onChange={(event) => setAuthFields((current) => ({ ...current, organization_name: event.target.value }))}
-                    minLength={2}
-                    maxLength={100}
-                    required
-                  />
-                </label>
-              </>
-            ) : null}
-            <label>
-              Email
-              <input
-                autoComplete="email"
-                type="email"
-                value={authFields.email}
-                onChange={(event) => setAuthFields((current) => ({ ...current, email: event.target.value }))}
-                maxLength={254}
-                required
-              />
-            </label>
-            <label>
-              Password
-              <input
-                autoComplete={isRegisterRoute ? 'new-password' : 'current-password'}
-                type="password"
-                value={authFields.password}
-                onChange={(event) => setAuthFields((current) => ({ ...current, password: event.target.value }))}
-                minLength={isRegisterRoute ? 12 : 1}
-                maxLength={256}
-                required
-              />
-              {isRegisterRoute ? <span className="customer-field-hint">Use at least 12 characters.</span> : null}
-            </label>
-            <button className="customer-button customer-button--primary" type="submit" disabled={submitting}>
-              {submitting ? 'Please wait…' : isRegisterRoute ? 'Create account' : 'Sign in'}
-            </button>
-          </form>
-          <p className="customer-auth-switch">
-            {isRegisterRoute ? 'Already have an account?' : 'New to Voicednut?'}{' '}
-            <Link to={isRegisterRoute ? '/customer/login' : '/customer/register'}>
-              {isRegisterRoute ? 'Sign in' : 'Create an account'}
-            </Link>
-          </p>
-          {!isRegisterRoute ? <p className="customer-auth-switch"><Link to="/customer/forgot-password">Forgot password?</Link></p> : null}
-          <p className="customer-muted customer-small">Customer accounts use separate credentials from Telegram operator access.</p>
-        </section>
-      </main>
+      <CustomerAuthenticationPage
+        registration={isRegisterRoute}
+        fields={authFields}
+        error={error}
+        notice={notice}
+        emailVerificationNeeded={emailVerificationNeeded}
+        submitting={submitting}
+        onFieldChange={(field, value) => setAuthFields((current) => ({ ...current, [field]: value }))}
+        onSubmit={(event) => { void handleAuthenticate(event); }}
+      />
     );
   }
 
@@ -750,6 +752,35 @@ export function CustomerWorkspacePage() {
               <article><span>Call duration</span><strong>{formatDuration(usage?.total_duration_seconds || 0)}</strong></article>
               <article><span>Workspace members</span><strong>{members.length}</strong></article>
             </section>
+            <section className="customer-panel" aria-labelledby="customer-usage-breakdown-heading">
+              <div className="customer-panel-heading">
+                <div>
+                  <div className="customer-eyebrow">Usage details</div>
+                  <h2 id="customer-usage-breakdown-heading">By agent version</h2>
+                </div>
+              </div>
+              <p>Call counts and duration are shown here. Billing charges are not included.</p>
+              {usage?.by_agent_version.length ? (
+                <div className="customer-agent-list">
+                  {usage.by_agent_version.map((entry, index) => (
+                    <article
+                      className="customer-agent-card"
+                      key={entry.agent_version_id || entry.agent_id || `usage-${index}`}
+                    >
+                      <div className="customer-agent-card__heading">
+                        <h3>{entry.agent_name || 'Agent'}</h3>
+                        <span>{entry.version_number === null ? 'Legacy version' : `Version ${entry.version_number}`}</span>
+                      </div>
+                      <p>
+                        {entry.total_calls} {entry.total_calls === 1 ? 'call' : 'calls'} · {entry.completed_calls} completed · {formatDuration(entry.total_duration_seconds)}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <p>No agent-version usage recorded yet.</p>
+              )}
+            </section>
             <section className="customer-overview" aria-label="Workspace sections">
               <article className="customer-panel customer-overview-card">
                 <div className="customer-eyebrow">Agent configuration</div>
@@ -796,124 +827,45 @@ export function CustomerWorkspacePage() {
       ) : null}
 
       {activeSection === 'agents' ? (
-        <section className="customer-panel" aria-labelledby="customer-agent-heading">
-          <div className="customer-panel-heading">
-            <div><div className="customer-eyebrow">Agent configuration</div><h2 id="customer-agent-heading">Your agents</h2></div>
-            <span className="customer-count">{agents.length}</span>
-          </div>
-          {agentError ? <div className="customer-alert customer-alert--error" role="alert">{agentError}</div> : null}
-          <form className="customer-form customer-form--compact" onSubmit={(event) => { void handleAgentSave(event); }}>
-            <label>
-              Agent name
-              <input value={agentFields.name} onChange={(event) => setAgentFields((current) => ({ ...current, name: event.target.value }))} minLength={2} maxLength={80} required />
-              <span className="customer-field-hint">2–80 characters</span>
-            </label>
-            <label>
-              Description <span className="customer-field-optional">(optional)</span>
-              <textarea value={agentFields.description || ''} onChange={(event) => setAgentFields((current) => ({ ...current, description: event.target.value }))} maxLength={500} rows={2} />
-            </label>
-            <label>
-              Instructions
-              <textarea value={agentFields.system_prompt} onChange={(event) => setAgentFields((current) => ({ ...current, system_prompt: event.target.value }))} maxLength={12000} rows={4} required />
-              <span className="customer-field-hint">Up to 12,000 characters. Tool execution and provider settings are not available.</span>
-            </label>
-            <label>
-              First spoken message
-              <textarea value={agentFields.first_message} onChange={(event) => setAgentFields((current) => ({ ...current, first_message: event.target.value }))} maxLength={1000} rows={2} required />
-              <span className="customer-field-hint">Up to 1,000 characters</span>
-            </label>
-            <div className="customer-agent-form-actions">
-              <button className="customer-button customer-button--primary" type="submit" disabled={submitting}>
-                {submitting ? 'Saving…' : editingAgentId ? 'Update agent' : 'Save agent'}
-              </button>
-              {editingAgentId ? <button className="customer-button" type="button" onClick={clearAgentForm} disabled={submitting}>Cancel edit</button> : null}
-            </div>
-          </form>
-          <div className="customer-agent-list">
-            {agents.length ? agents.map((agent) => (
-              <article className="customer-agent-card" key={agent.id}>
-                <div className="customer-agent-card__heading"><h3>{agent.name}</h3><span>{agent.status}</span></div>
-                {agent.description ? <p>{agent.description}</p> : null}
-                <p className="customer-muted">First message: “{agent.first_message}”</p>
-                {Number.isSafeInteger(agent.version_number) ? <small>Latest saved revision {agent.version_number}</small> : null}
-                <small>
-                  {Number.isSafeInteger(agent.published_version_number)
-                    ? `Workspace-published revision ${agent.published_version_number}`
-                    : 'No revision published'}
-                </small>
-                {profile.organization.role === 'owner' && agent.has_unpublished_changes ? (
-                  <button type="button" className="customer-button customer-button--primary" onClick={() => void handleAgentPublish(agent)} disabled={publishingAgentId === agent.id}>
-                    {publishingAgentId === agent.id ? 'Publishing…' : `Publish revision ${agent.version_number}`}
-                  </button>
-                ) : null}
-                <small className="customer-muted">Publishing records a workspace version only; live deployment and customer calls are not available.</small>
-                <small>Updated {formatDate(agent.updated_at)}</small>
-                <div className="customer-agent-card__actions">
-                  <button type="button" className="customer-button" onClick={() => handleAgentEdit(agent)} disabled={submitting}>Edit</button>
-                  <button type="button" className="customer-button" onClick={() => void handleAgentArchive(agent)} disabled={submitting}>Archive</button>
-                  <button type="button" className="customer-button" onClick={() => void handleAgentVersionToggle(agent.id)} disabled={loadingVersionsAgentId === agent.id} aria-expanded={expandedVersionAgentId === agent.id}>
-                    {loadingVersionsAgentId === agent.id ? 'Loading history…' : expandedVersionAgentId === agent.id ? 'Hide history' : 'Version history'}
-                  </button>
-                </div>
-                {expandedVersionAgentId === agent.id ? (
-                  <div className="customer-agent-versions" aria-label={`Version history for ${agent.name}`}>
-                    <h4>Saved configuration revisions</h4>
-                    {agentVersionError ? <div className="customer-alert customer-alert--error" role="alert">{agentVersionError}</div> : null}
-                    {loadingVersionsAgentId === agent.id ? <p className="customer-muted">Loading saved revisions…</p> : null}
-                    {!loadingVersionsAgentId && !agentVersionError && !(agentVersions[agent.id] || []).length ? <p className="customer-muted">No saved revisions are available.</p> : null}
-                    {(agentVersions[agent.id] || []).map((version) => (
-                      <article className="customer-agent-version" key={version.id}>
-                        <div className="customer-agent-card__heading">
-                          <strong>Revision {version.version_number}</strong>
-                          <small>{formatDate(version.created_at)}</small>
-                        </div>
-                        {version.published_at ? (
-                          <small>{version.is_published ? 'Current published version' : 'Previously published'} · {formatDate(version.published_at)}</small>
-                        ) : null}
-                        <p>{version.name}{version.rollback_of_version ? ` · restored from revision ${version.rollback_of_version}` : ''}</p>
-                        <details>
-                          <summary>View saved text</summary>
-                          <p><strong>Instructions</strong></p>
-                          <p className="customer-agent-version__text">{version.system_prompt}</p>
-                          <p><strong>First message</strong></p>
-                          <p className="customer-agent-version__text">{version.first_message}</p>
-                        </details>
-                        {profile.organization.role === 'owner' && version.version_number !== agent.version_number ? (
-                          <button type="button" className="customer-button" onClick={() => void handleAgentRollback(agent, version)} disabled={rollingBackAgentId === agent.id}>
-                            {rollingBackAgentId === agent.id ? 'Restoring…' : `Restore revision ${version.version_number}`}
-                          </button>
-                        ) : null}
-                      </article>
-                    ))}
-                  </div>
-                ) : null}
-                {profile.features?.staging_test_calls_available && profile.organization.role === 'owner' ? (
-                  <form className="customer-test-call-form" onSubmit={(event) => { event.preventDefault(); void handleStagingTestCall(agent); }}>
-                    <label>
-                      Approved staging destination
-                      <input
-                        type="tel"
-                        inputMode="tel"
-                        autoComplete="tel"
-                        placeholder="+15551234567"
-                        value={testDestinations[agent.id] || ''}
-                        onChange={(event) => setTestDestinations((current) => ({ ...current, [agent.id]: event.target.value }))}
-                        maxLength={16}
-                        pattern="\+[1-9][0-9]{1,14}"
-                        required
-                      />
-                    </label>
-                    <button className="customer-button customer-button--primary" type="submit" disabled={testingAgentId === agent.id}>
-                      {testingAgentId === agent.id ? 'Submitting…' : pendingTestCall?.agentId === agent.id ? 'Retry same call' : 'Start staging test call'}
-                    </button>
-                  </form>
-                ) : null}
-              </article>
-            )) : <p className="customer-empty">No agents yet. Save an agent configuration above to begin building your workspace.</p>}
-          </div>
-          {testCallError ? <div className="customer-alert customer-alert--error" role="alert">{testCallError}</div> : null}
-          <p className="customer-small customer-muted">Agents use the server-configured provider only. Provider selection, language and voice choices, integrations, and tools are not customer-configurable. Staging test calls appear only when enabled by the operator and use an exact server-side destination allowlist.</p>
-        </section>
+        <CustomerAgentsSection
+          agents={agents}
+          role={profile.organization.role}
+          stagingTestCallsAvailable={Boolean(profile.features?.staging_test_calls_available)}
+          error={agentError}
+          versionError={agentVersionError}
+          testCallError={testCallError}
+          fields={agentFields}
+          editingAgentId={editingAgentId}
+          submitting={submitting}
+          publishingAgentId={publishingAgentId}
+          previewingAgentId={previewingAgentId}
+          loadingVersionsAgentId={loadingVersionsAgentId}
+          expandedVersionAgentId={expandedVersionAgentId}
+          rollingBackAgentId={rollingBackAgentId}
+          testingAgentId={testingAgentId}
+          testDestinations={testDestinations}
+          pendingTestCall={pendingTestCall}
+          testVariableValues={testVariableValues}
+          agentVersions={agentVersions}
+          agentPreviews={agentPreviews}
+          onFieldChange={(field, value) => setAgentFields((current) => ({ ...current, [field]: value }))}
+          onTemplateVariablesChange={(template_variables) => setAgentFields((current) => ({ ...current, template_variables }))}
+          onDestinationChange={(agentId, value) => setTestDestinations((current) => ({ ...current, [agentId]: value }))}
+          onSave={(event) => { void handleAgentSave(event); }}
+          onCancelEdit={clearAgentForm}
+          onPublish={(agent) => { void handleAgentPublish(agent); }}
+          onPreview={(agent) => { void handleAgentPreview(agent); }}
+          onClone={(agent) => { void handleAgentClone(agent); }}
+          onEdit={handleAgentEdit}
+          onArchive={(agent) => { void handleAgentArchive(agent); }}
+          onToggleVersions={(agentId) => { void handleAgentVersionToggle(agentId); }}
+          onRollback={(agent, version) => { void handleAgentRollback(agent, version); }}
+          onTestCall={(agent) => { void handleStagingTestCall(agent); }}
+          onTestVariableChange={(agentId, variableName, value) => setTestVariableValues((current) => ({
+            ...current,
+            [agentId]: { ...(current[agentId] || {}), [variableName]: value },
+          }))}
+        />
       ) : null}
 
       {activeSection === 'calls' ? (

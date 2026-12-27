@@ -114,7 +114,12 @@ function createSmsProviderError(provider, options = {}) {
         providerCode = null,
         cause = null,
     } = options;
-    const err = new Error(sanitizeErrorMessage(message));
+    const safeMessage = code === 'sms_provider_error'
+        ? 'SMS provider request failed'
+        : code === 'sms_config_error'
+            ? 'SMS provider is not configured'
+            : sanitizeErrorMessage(message);
+    const err = new Error(safeMessage);
     err.code = code;
     err.status = Number.isFinite(Number(status)) ? Number(status) : null;
     err.statusCode = Number.isFinite(Number(statusCode))
@@ -129,6 +134,30 @@ function createSmsProviderError(provider, options = {}) {
         err.cause = cause;
     }
     return err;
+}
+
+const SAFE_SMS_ERROR_MESSAGES = Object.freeze({
+    idempotency_conflict: 'The SMS request conflicts with an earlier request.',
+    sms_validation_failed: 'The SMS request is invalid.',
+    sms_handler_timeout: 'The SMS operation timed out.',
+    sms_provider_timeout: 'The SMS provider timed out.',
+    sms_timeout: 'The SMS operation timed out.',
+    sms_config_error: 'The SMS provider is unavailable.',
+    sms_provider_error: 'The SMS provider request failed.',
+});
+
+function getSafeSmsErrorDetails(error, fallbackCode = 'sms_send_failed', fallbackMessage = 'Failed to send SMS') {
+    try {
+        const code = String(error?.code || '');
+        const rawStatus = Number(error?.status || error?.statusCode || error?.response?.status);
+        const status = Number.isFinite(rawStatus) ? rawStatus : null;
+        if (Object.hasOwn(SAFE_SMS_ERROR_MESSAGES, code)) {
+            return { code, message: SAFE_SMS_ERROR_MESSAGES[code], status };
+        }
+    } catch (_) {
+        // Error values from providers and database drivers are untrusted.
+    }
+    return { code: fallbackCode, message: fallbackMessage, status: null };
 }
 
 function createSmsValidationError(message) {
@@ -1204,13 +1233,13 @@ class EnhancedSmsService extends EventEmitter {
                         break;
                     }
                     const delay = this.computeRetryDelayMs(retryDelayMs, attempt);
-                    console.warn('sms_send_retry_scheduled', {
+                    this.logger?.warn?.('sms_send_retry_scheduled', {
                         provider: currentProvider,
                         to: redactPhoneForLog(normalizedTo),
                         attempt,
                         max_attempts: maxAttempts,
                         retry_in_ms: delay,
-                        reason: sanitizeErrorMessage(error?.message || 'send_failed'),
+                        failure: 'provider_request_failed',
                     });
                     await sleep(delay);
                 }
@@ -1225,12 +1254,12 @@ class EnhancedSmsService extends EventEmitter {
             if (!hasNextProvider || !this.shouldFailoverToNextProvider(lastError)) {
                 break;
             }
-            console.warn('sms_provider_failover', {
+            this.logger?.warn?.('sms_provider_failover', {
                 from_provider: currentProvider,
                 to_provider: candidateProviders[providerIndex + 1],
                 to: redactPhoneForLog(normalizedTo),
                 flow,
-                reason: sanitizeErrorMessage(lastError?.message || 'provider_unavailable'),
+                failure: 'provider_unavailable',
             });
         }
         throw lastError || new Error('SMS send failed');
@@ -1322,7 +1351,11 @@ class EnhancedSmsService extends EventEmitter {
                     results.push({
                         recipient: normalizedRecipient,
                         success: false,
-                        error: scheduleError?.message || 'schedule_failed',
+                        error: getSafeSmsErrorDetails(
+                            scheduleError,
+                            'sms_schedule_failed',
+                            'Scheduled SMS delivery failed',
+                        ).message,
                         segment_info: segmentInfo,
                     });
                 }
@@ -1376,7 +1409,11 @@ class EnhancedSmsService extends EventEmitter {
                     return {
                         recipient: normalizedRecipient,
                         success: false,
-                        error: error.message,
+                        error: getSafeSmsErrorDetails(
+                            error,
+                            'sms_send_failed',
+                            'SMS provider request failed',
+                        ).message,
                         segment_info: segmentInfo
                     };
                 }
@@ -1507,8 +1544,10 @@ class EnhancedSmsService extends EventEmitter {
             // Send fallback message
             try {
                 await this.sendSMS(from, "Sorry, I'm experiencing technical difficulties. Please try again later.");
-            } catch (fallbackError) {
-                console.error('❌ Failed to send fallback message:', fallbackError);
+            } catch {
+                this.logger?.error?.('sms_fallback_send_failed', {
+                    failure: 'provider_request_failed',
+                });
             }
 
             throw error;
@@ -1722,7 +1761,11 @@ class EnhancedSmsService extends EventEmitter {
                         error: redactBodyForLog(error?.message || 'scheduled_send_failed', 120),
                     });
                     scheduleData.status = 'failed';
-                    scheduleData.error = error.message;
+                    scheduleData.error = getSafeSmsErrorDetails(
+                        error,
+                        'sms_schedule_send_failed',
+                        'Scheduled SMS delivery failed',
+                    ).message;
                 }
             }
 
@@ -1787,7 +1830,7 @@ class EnhancedSmsService extends EventEmitter {
             });
         } catch (error) {
             this.logger?.error?.('sms_reconcile_query_failed', {
-                error: sanitizeErrorMessage(error?.message || 'query_failed'),
+                failure: 'database_query_failed',
             });
             throw error;
         }
@@ -1867,7 +1910,7 @@ class EnhancedSmsService extends EventEmitter {
                 this.logger?.warn?.('sms_reconcile_fetch_failed', {
                     provider,
                     message_sid: messageSid,
-                    error: sanitizeErrorMessage(error?.message || 'fetch_failed'),
+                    failure: 'provider_status_fetch_failed',
                 });
             }
         }
@@ -1944,11 +1987,13 @@ class EnhancedSmsService extends EventEmitter {
 
 module.exports = {
     EnhancedSmsService,
+    getSafeSmsErrorDetails,
     __testables: {
         TwilioSmsAdapter,
         VonageSmsAdapter,
         PlivoSmsAdapter,
         getSmsSegmentInfo,
         createSmsProviderError,
+        getSafeSmsErrorDetails,
     },
 };

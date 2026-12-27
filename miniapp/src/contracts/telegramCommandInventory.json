@@ -1,0 +1,36 @@
+{
+  "primary": {
+    "START": "/start",
+    "HELP": "/help",
+    "MENU": "/menu",
+    "GUIDE": "/guide",
+    "HEALTH": "/health",
+    "CALL": "/call",
+    "CALLLOG": "/calllog",
+    "SMS": "/sms",
+    "EMAIL": "/email",
+    "SMSSENDER": "/smssender",
+    "MAILER": "/mailer",
+    "SCRIPTS": "/scripts",
+    "PERSONA": "/persona",
+    "PROVIDER": "/provider",
+    "CALLERFLAGS": "/callerflags",
+    "USERS": "/users",
+    "ADMIN": "/admin",
+    "STATUS": "/status"
+  },
+  "compat": {
+    "PING": "/ping",
+    "SCHEDULESMS": "/schedulesms",
+    "SMSCONVERSATION": "/smsconversation",
+    "SMSSTATS": "/smsstats",
+    "SMSSTATUS": "/smsstatus",
+    "RECENTSMS": "/recentsms",
+    "EMAILSTATUS": "/emailstatus"
+  },
+  "operatorOnly": {
+    "CALLBACKS": "/callbacks",
+    "REVIEWCASES": "/reviewcases",
+    "DOMAINSTATS": "/domainstats"
+  }
+}

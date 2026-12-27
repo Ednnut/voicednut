@@ -1,0 +1,235 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut customer agent API",
+    "version": "1.0.0",
+    "description": "Contract snapshot for the existing tenant-scoped customer agent editor, immutable revision, publication, rollback, and gated staging-call routes. Publication records workspace metadata and does not deploy an agent."
+  },
+  "servers": [{ "url": "/api/customer", "description": "Existing customer API mount" }],
+  "security": [{ "customerBearer": [] }],
+  "paths": {
+    "/agents": {
+      "get": {
+        "operationId": "listCustomerAgents",
+        "responses": {
+          "200": { "description": "Non-archived agents in the active workspace.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentsResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "post": {
+        "operationId": "createCustomerAgent",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateCustomerAgentRequest" } } } },
+        "responses": {
+          "201": { "description": "Created agent with its first immutable revision.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}": {
+      "parameters": [{ "$ref": "#/components/parameters/AgentId" }],
+      "get": {
+        "operationId": "getCustomerAgent",
+        "responses": {
+          "200": { "description": "Current editable customer agent configuration.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "patch": {
+        "operationId": "updateCustomerAgent",
+        "parameters": [{ "$ref": "#/components/parameters/CustomerAgentIfMatch" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateCustomerAgentRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated agent and appended an immutable revision.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "428": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "operationId": "archiveCustomerAgent",
+        "responses": {
+          "200": { "description": "Agent was archived and hidden from the workspace list.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ArchiveCustomerAgentResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}/clone": {
+      "post": {
+        "operationId": "cloneCustomerAgent",
+        "parameters": [{ "$ref": "#/components/parameters/AgentId" }],
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object", "maxProperties": 0 } } } },
+        "responses": {
+          "201": { "description": "Creates a new workspace-owned draft and immutable revision 1 from the latest saved customer configuration.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}/versions": {
+      "get": {
+        "operationId": "listCustomerAgentVersions",
+        "parameters": [{ "$ref": "#/components/parameters/AgentId" }],
+        "responses": {
+          "200": { "description": "Immutable saved revisions, newest first.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentVersionsResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}/publish": {
+      "post": {
+        "operationId": "publishCustomerAgentRevision",
+        "parameters": [{ "$ref": "#/components/parameters/AgentId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "maxProperties": 0 } } } },
+        "responses": {
+          "200": { "description": "Marks the latest valid immutable revision as workspace-published; no provider deployment occurs.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublishCustomerAgentResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}/rollback": {
+      "post": {
+        "operationId": "rollbackCustomerAgentRevision",
+        "parameters": [{ "$ref": "#/components/parameters/AgentId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RollbackCustomerAgentRequest" } } } },
+        "responses": {
+          "200": { "description": "Creates a new revision from the selected historical revision.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RollbackCustomerAgentResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}/preview": {
+      "post": {
+        "operationId": "previewCustomerAgentRevision",
+        "parameters": [{ "$ref": "#/components/parameters/AgentId" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentPreviewRequest" } } } },
+        "responses": {
+          "200": { "description": "A non-executing preview of the selected immutable revision, using supplied values, literal defaults, and declared examples.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentPreviewResponse" } } } },
+          "422": { "description": "Preview validation issues are returned when required values, references, or literal values are invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentPreviewResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/agents/{agentId}/test-call": {
+      "post": {
+        "operationId": "startCustomerAgentStagingTestCall",
+        "summary": "Start an operator-enabled staging test call to an allowlisted destination",
+        "parameters": [
+          { "$ref": "#/components/parameters/AgentId" },
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "minLength": 12, "maxLength": 128 } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentTestCallRequest" } } } },
+        "responses": {
+          "200": { "description": "Existing idempotent call result replayed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentTestCallResponse" } } } },
+          "201": { "description": "Staging call was accepted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerAgentTestCallResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "customerBearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } },
+    "parameters": {
+      "AgentId": { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
+      "CustomerAgentIfMatch": { "name": "If-Match", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^\\\"customer-agent:[^\\\"]+:v[1-9][0-9]*\\\"$" }, "description": "The current agent ETag returned by GET /agents/{agentId}." }
+    },
+    "responses": { "Error": { "description": "The request could not be completed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } } },
+    "schemas": {
+      "TemplateVariableValidation": { "type": "object", "properties": { "min_length": { "type": "integer", "minimum": 0, "maximum": 10000 }, "max_length": { "type": "integer", "minimum": 1, "maximum": 10000 }, "min": { "type": "number" }, "max": { "type": "number" } }, "additionalProperties": false },
+      "TemplateVariable": {
+        "type": "object", "required": ["name", "type", "description", "required", "source"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "maxLength": 64 },
+          "type": { "type": "string", "enum": ["string", "number", "boolean", "date", "enum"] },
+          "description": { "type": "string", "maxLength": 500 },
+          "required": { "type": "boolean" },
+          "default_value": { "type": ["string", "number", "boolean"] },
+          "validation": { "$ref": "#/components/schemas/TemplateVariableValidation" },
+          "example_value": { "type": ["string", "number", "boolean"] },
+          "options": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 120 }, "maxItems": 100, "uniqueItems": true },
+          "source": { "type": "string", "enum": ["runtime", "secret_reference"] },
+          "secret_reference": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,119}$" }
+        },
+        "additionalProperties": false
+      },
+      "TemplateVariableInput": {
+        "type": "object", "required": ["name", "type", "required"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "maxLength": 64 },
+          "type": { "type": "string", "enum": ["string", "number", "boolean", "date", "enum"] },
+          "description": { "type": "string", "maxLength": 500 },
+          "required": { "type": "boolean" },
+          "default_value": { "type": ["string", "number", "boolean"] },
+          "validation": { "$ref": "#/components/schemas/TemplateVariableValidation" },
+          "example_value": { "type": ["string", "number", "boolean"] },
+          "options": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 120 }, "maxItems": 100, "uniqueItems": true },
+          "source": { "type": "string", "enum": ["runtime", "secret_reference"] },
+          "secret_reference": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,119}$" }
+        },
+        "additionalProperties": false
+      },
+      "CustomerAgentConfigurationV1": {
+        "type": "object", "required": ["schema_version", "identity", "context", "instructions", "objectives", "voice", "workflows"],
+        "properties": {
+          "schema_version": { "const": 1 },
+          "identity": { "type": "object", "required": ["name", "description"], "properties": { "name": { "type": ["string", "null"] }, "description": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "context": { "type": "object", "required": ["business_id"], "properties": { "business_id": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "instructions": { "type": "object", "required": ["system_prompt", "greeting"], "properties": { "system_prompt": { "type": ["string", "null"] }, "greeting": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "objectives": { "type": "object", "required": ["tags", "profile"], "properties": { "tags": { "type": "array", "items": { "type": "string" } }, "profile": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "voice": { "type": "object", "required": ["model_preference"], "properties": { "model_preference": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "workflows": { "$ref": "#/components/schemas/AgentWorkflows" }
+        },
+        "additionalProperties": false
+      },
+      "AgentWorkflows": {
+        "type": "object", "required": ["digit_capture", "payment"],
+        "properties": {
+          "digit_capture": { "type": "object", "required": ["supported", "requires_otp", "expected_length", "allow_terminator", "terminator_char"], "properties": { "supported": { "type": ["boolean", "null"] }, "requires_otp": { "type": "boolean" }, "expected_length": { "type": ["number", "null"] }, "allow_terminator": { "type": "boolean" }, "terminator_char": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "payment": { "type": "object", "required": ["supported", "enabled", "connector", "amount", "currency", "description", "policy", "messages"], "properties": { "supported": { "type": ["boolean", "null"] }, "enabled": { "type": "boolean" }, "connector": { "type": ["string", "null"] }, "amount": { "type": ["string", "null"] }, "currency": { "type": ["string", "null"] }, "description": { "type": ["string", "null"] }, "policy": { "type": ["object", "null"], "additionalProperties": true }, "messages": { "$ref": "#/components/schemas/PaymentMessages" } }, "additionalProperties": false }
+        },
+        "additionalProperties": false
+      },
+      "PaymentMessages": { "type": "object", "required": ["start", "success", "failure", "retry"], "properties": { "start": { "type": ["string", "null"] }, "success": { "type": ["string", "null"] }, "failure": { "type": ["string", "null"] }, "retry": { "type": ["string", "null"] } }, "additionalProperties": false },
+      "CustomerAgentConfigurationV2": {
+        "type": "object", "required": ["schema_version", "identity", "context", "instructions", "objectives", "voice", "workflows", "template_variables"],
+        "properties": {
+          "schema_version": { "const": 2 },
+          "identity": { "type": "object", "required": ["name", "description", "workspace_id", "agent_type", "lifecycle_status"], "properties": { "name": { "type": ["string", "null"] }, "description": { "type": ["string", "null"] }, "workspace_id": { "type": ["string", "null"] }, "agent_type": { "type": ["string", "null"] }, "lifecycle_status": { "type": ["string", "null"], "enum": ["draft", "active", "archived", null] } }, "additionalProperties": false },
+          "context": { "type": "object", "required": ["business_id"], "properties": { "business_id": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "instructions": { "type": "object", "required": ["system_prompt", "greeting"], "properties": { "system_prompt": { "type": ["string", "null"] }, "greeting": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "objectives": { "type": "object", "required": ["tags", "profile"], "properties": { "tags": { "type": "array", "items": { "type": "string", "maxLength": 120 }, "maxItems": 50 }, "profile": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "voice": { "type": "object", "required": ["model_preference"], "properties": { "model_preference": { "type": ["string", "null"] } }, "additionalProperties": false },
+          "workflows": { "$ref": "#/components/schemas/AgentWorkflows" },
+          "template_variables": { "type": "array", "maxItems": 50, "items": { "$ref": "#/components/schemas/TemplateVariable" } }
+        },
+        "additionalProperties": false
+      },
+      "CustomerAgent": {
+        "type": "object", "required": ["id", "name", "description", "system_prompt", "first_message", "status", "created_at", "updated_at", "template_variables", "agent_configuration", "agent_configuration_v2"],
+        "properties": {
+          "id": { "type": "string" }, "organization_id": { "type": "string" }, "name": { "type": "string" }, "description": { "type": ["string", "null"] }, "system_prompt": { "type": "string" }, "first_message": { "type": "string" }, "status": { "type": "string" }, "created_by": { "type": "string" }, "created_at": { "type": ["string", "null"] }, "updated_at": { "type": ["string", "null"] }, "version_number": { "type": ["integer", "null"] }, "published_version_number": { "type": ["integer", "null"] }, "published_at": { "type": ["string", "null"] }, "has_unpublished_changes": { "type": ["integer", "boolean"], "enum": [0, 1, true, false] }, "template_variables": { "type": "array", "items": { "$ref": "#/components/schemas/TemplateVariable" } }, "agent_configuration": { "$ref": "#/components/schemas/CustomerAgentConfigurationV1" }, "agent_configuration_v2": { "anyOf": [{ "$ref": "#/components/schemas/CustomerAgentConfigurationV2" }, { "type": "null" }] }
+        },
+        "additionalProperties": true
+      },
+      "CustomerAgentVersion": {
+        "type": "object", "required": ["id", "version_number", "name", "description", "system_prompt", "first_message", "created_by", "created_at", "rollback_of_version", "published_at", "is_published", "template_variables", "knowledge_bases", "agent_configuration", "agent_configuration_v2"],
+        "properties": { "id": { "type": "string" }, "version_number": { "type": "integer", "minimum": 1 }, "name": { "type": "string" }, "description": { "type": ["string", "null"] }, "system_prompt": { "type": "string" }, "first_message": { "type": "string" }, "created_by": { "type": "string" }, "created_at": { "type": "string" }, "rollback_of_version": { "type": ["integer", "null"] }, "published_at": { "type": ["string", "null"] }, "is_published": { "type": ["integer", "boolean"], "enum": [0, 1, true, false] }, "template_variables": { "type": "array", "items": { "$ref": "#/components/schemas/TemplateVariable" } }, "knowledge_bases": { "type": "array", "items": { "$ref": "#/components/schemas/KnowledgeBaseReference" } }, "agent_configuration": { "$ref": "#/components/schemas/CustomerAgentConfigurationV1" }, "agent_configuration_v2": { "anyOf": [{ "$ref": "#/components/schemas/CustomerAgentConfigurationV2" }, { "type": "null" }] } },
+        "additionalProperties": true
+      },
+      "KnowledgeBaseReference": { "type": "object", "required": ["id", "name"], "properties": { "id": { "type": "string" }, "name": { "type": "string" } }, "additionalProperties": false },
+      "CreateCustomerAgentRequest": { "type": "object", "required": ["name", "system_prompt", "first_message"], "properties": { "name": { "type": "string", "minLength": 2, "maxLength": 80 }, "description": { "type": ["string", "null"], "maxLength": 500 }, "system_prompt": { "type": "string", "minLength": 1, "maxLength": 12000 }, "first_message": { "type": "string", "minLength": 1, "maxLength": 1000 }, "template_variables": { "type": "array", "maxItems": 50, "items": { "$ref": "#/components/schemas/TemplateVariableInput" } } }, "additionalProperties": false },
+      "UpdateCustomerAgentRequest": { "type": "object", "minProperties": 1, "properties": { "name": { "type": "string", "minLength": 2, "maxLength": 80 }, "description": { "type": ["string", "null"], "maxLength": 500 }, "system_prompt": { "type": "string", "minLength": 1, "maxLength": 12000 }, "first_message": { "type": "string", "minLength": 1, "maxLength": 1000 }, "template_variables": { "type": "array", "maxItems": 50, "items": { "$ref": "#/components/schemas/TemplateVariableInput" } } }, "additionalProperties": false },
+      "CustomerAgentResponse": { "type": "object", "required": ["success", "agent", "request_id"], "properties": { "success": { "const": true }, "agent": { "$ref": "#/components/schemas/CustomerAgent" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "CustomerAgentsResponse": { "type": "object", "required": ["success", "agents", "request_id"], "properties": { "success": { "const": true }, "agents": { "type": "array", "items": { "$ref": "#/components/schemas/CustomerAgent" } }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "CustomerAgentVersionsResponse": { "type": "object", "required": ["success", "versions", "request_id"], "properties": { "success": { "const": true }, "versions": { "type": "array", "items": { "$ref": "#/components/schemas/CustomerAgentVersion" } }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "PublishCustomerAgentResponse": { "type": "object", "required": ["success", "agent", "published_version_id", "request_id"], "properties": { "success": { "const": true }, "agent": { "$ref": "#/components/schemas/CustomerAgent" }, "published_version_id": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "RollbackCustomerAgentRequest": { "type": "object", "required": ["version"], "properties": { "version": { "type": "integer", "minimum": 1 } }, "additionalProperties": false },
+      "RollbackCustomerAgentResponse": { "type": "object", "required": ["success", "agent", "rolled_back_from_version", "request_id"], "properties": { "success": { "const": true }, "agent": { "$ref": "#/components/schemas/CustomerAgent" }, "rolled_back_from_version": { "type": "integer", "minimum": 1 }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "ArchiveCustomerAgentResponse": { "type": "object", "required": ["success", "archived", "request_id"], "properties": { "success": { "const": true }, "archived": { "const": true }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "CustomerAgentTestCallRequest": { "type": "object", "required": ["number"], "properties": { "number": { "type": "string", "pattern": "^\\+[1-9][0-9]{1,14}$" }, "variables": { "type": "object", "maxProperties": 50, "additionalProperties": { "type": ["string", "number", "boolean"] } } }, "additionalProperties": false },
+      "CustomerAgentPreviewRequest": { "type": "object", "properties": { "version": { "type": "integer", "minimum": 1 }, "values": { "type": "object", "maxProperties": 50, "additionalProperties": { "type": ["string", "number", "boolean"] } } }, "additionalProperties": false },
+      "CustomerAgentTemplatePreviewIssue": { "type": "object", "required": ["code"], "properties": { "code": { "type": "string" }, "name": { "type": "string" }, "reference": { "type": "string" }, "path": { "type": "string", "enum": ["system_prompt", "first_message"] } }, "additionalProperties": false },
+      "CustomerAgentTemplatePreview": { "type": "object", "required": ["agent_id", "version_id", "version_number", "valid", "system_prompt", "first_message", "issues", "resolved_variable_names", "unresolved_secret_references"], "properties": { "agent_id": { "type": "string" }, "version_id": { "type": "string" }, "version_number": { "type": "integer", "minimum": 1 }, "valid": { "type": "boolean" }, "system_prompt": { "type": "string" }, "first_message": { "type": "string" }, "issues": { "type": "array", "items": { "$ref": "#/components/schemas/CustomerAgentTemplatePreviewIssue" } }, "resolved_variable_names": { "type": "array", "items": { "type": "string" } }, "unresolved_secret_references": { "type": "array", "items": { "type": "string" } } }, "additionalProperties": false },
+      "CustomerAgentPreviewResponse": { "type": "object", "required": ["success", "request_id"], "properties": { "success": { "type": "boolean" }, "preview": { "$ref": "#/components/schemas/CustomerAgentTemplatePreview" }, "error": { "type": "string" }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "CustomerAgentTestCallResponse": { "type": "object", "required": ["success", "call", "replayed", "request_id"], "properties": { "success": { "const": true }, "call": { "type": "object", "required": ["call_sid", "status", "provider", "customer_agent_version_id"], "properties": { "call_sid": { "type": "string" }, "status": { "type": "string" }, "provider": { "type": "string" }, "customer_agent_version_id": { "type": ["string", "null"] } }, "additionalProperties": false }, "replayed": { "type": "boolean" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "RequestId": { "type": ["string", "null"] },
+      "ErrorResponse": { "type": "object", "required": ["success", "error", "message", "request_id"], "properties": { "success": { "const": false }, "error": { "type": "string" }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" }, "current_version_number": { "type": "integer" }, "validation": { "type": "object" } }, "additionalProperties": true }
+    }
+  }
+}

@@ -1,5 +1,12 @@
 'use strict';
 
+/**
+ * @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseApprovalRequest']} ReleaseApprovalRequest
+ * @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseApprovalResponse']} ReleaseApprovalResponse
+ * @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseApprovalReplayResponse']} ReleaseApprovalReplayResponse
+ */
+
+/** @param {Record<string, string> | null | undefined} tokensByTelegramUserId @param {number | string | null | undefined} telegramUserId */
 function getNamedApprovalToken(tokensByTelegramUserId, telegramUserId) {
   const normalizedUserId = String(telegramUserId || '');
   const token = tokensByTelegramUserId?.[normalizedUserId];
@@ -8,6 +15,15 @@ function getNamedApprovalToken(tokensByTelegramUserId, telegramUserId) {
     : null;
 }
 
+/** @param {Record<string, string> | null | undefined} tokensByTelegramUserId @param {number | string | null | undefined} telegramUserId @param {string | null | undefined} sharedToken */
+function getAdminTokenForTelegramUser(tokensByTelegramUserId, telegramUserId, sharedToken) {
+  return getNamedApprovalToken(tokensByTelegramUserId, telegramUserId) || sharedToken || null;
+}
+
+/**
+ * @param {{ agentId: string, releaseId: string, payload: ReleaseApprovalRequest, telegramUserId: number | string, requestId?: string, tokensByTelegramUserId: Record<string, string> }} input
+ * @returns {{ method: 'post', url: string, data: ReleaseApprovalRequest, headers: Record<string, string>, includeRequestId: true, retry: { retries: 0 } }}
+ */
 function buildReleaseApprovalRequest({
   agentId,
   releaseId,
@@ -18,7 +34,7 @@ function buildReleaseApprovalRequest({
 }) {
   const token = getNamedApprovalToken(tokensByTelegramUserId, telegramUserId);
   if (!token) {
-    const error = new Error('A named administrator token is not configured for this Telegram account.');
+    const error = /** @type {Error & { code?: string }} */ (new Error('A named administrator token is not configured for this Telegram account.'));
     error.code = 'named_admin_approval_token_unavailable';
     throw error;
   }
@@ -37,4 +53,4 @@ function buildReleaseApprovalRequest({
   };
 }
 
-module.exports = { getNamedApprovalToken, buildReleaseApprovalRequest };
+module.exports = { getNamedApprovalToken, getAdminTokenForTelegramUser, buildReleaseApprovalRequest };

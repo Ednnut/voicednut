@@ -135,6 +135,41 @@ function createWebhookAuthGuard(ctx = {}) {
   };
 }
 
+const WEBHOOK_ACK_METRIC_ROUTES = new Set([
+  "/webhook/call-status",
+  "/webhook/speko",
+]);
+
+function withWebhookAckMetrics(route, handler, ctx = {}) {
+  if (!WEBHOOK_ACK_METRIC_ROUTES.has(route) || typeof handler !== "function") {
+    return handler;
+  }
+  return function measuredWebhookAcknowledgement(req, res, next) {
+    const startedAt = process.hrtime.bigint();
+    let recorded = false;
+    const recordCompletedResponse = () => {
+      if (recorded) return;
+      recorded = true;
+      const durationMs = Math.max(0, Math.round(Number(process.hrtime.bigint() - startedAt) / 1e6));
+      const statusCode = Number(res?.statusCode);
+      const details = {
+        operation: "response_completed",
+        route,
+        duration_ms: durationMs,
+        http_status: Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599
+          ? statusCode
+          : null,
+      };
+      try {
+        Promise.resolve(getDb(ctx)?.logServiceHealth("webhook_ack", "response_completed", details))
+          .catch(() => {});
+      } catch (_) {}
+    };
+    res?.once?.("finish", recordCompletedResponse);
+    return handler(req, res, next);
+  };
+}
+
 function getDb(ctx = {}) {
   return typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
 }
@@ -1141,19 +1176,27 @@ function createCallStatusWebhookHandler(ctx = {}) {
       if (!requireValidTwilioSignature(req, res, "/webhook/call-status")) {
         return;
       }
-      await processCallStatusWebhookPayload(req.body, { source: "provider" });
+      const result = await processCallStatusWebhookPayload(req.body, { source: "provider" });
+      if (result?.ok === false) {
+        return res.status(503).send("Service unavailable");
+      }
     } catch (error) {
-      console.error("Error processing fixed call status webhook:", error);
+      console.error("Error processing fixed call status webhook:", {
+        code: error?.code || "call_status_webhook_processing_failed",
+      });
       const db = getDb(ctx);
       try {
         await db?.logServiceHealth("webhook_system", "error", {
           operation: "process_webhook",
-          error: error.message,
+          code: error?.code || "call_status_webhook_processing_failed",
           call_sid: req.body?.CallSid,
         });
       } catch (logError) {
-        console.error("Failed to log webhook error:", logError);
+        console.error("Failed to log call status webhook failure:", {
+          code: logError?.code || "webhook_health_log_failed",
+        });
       }
+      return res.status(503).send("Service unavailable");
     }
     res.status(200).send("OK");
   };
@@ -2881,7 +2924,10 @@ function registerWebhookRoutes(app, ctx = {}) {
   app.get("/capture/secure", handleSecureCaptureView);
   app.post("/capture/secure", handleSecureCaptureSubmit);
   app.post("/webhook/telegram", withWebhookAuth("telegram", handleTelegramWebhook));
-  app.post("/webhook/speko", handleSpekoWebhook);
+  app.post(
+    "/webhook/speko",
+    withWebhookAckMetrics("/webhook/speko", handleSpekoWebhook, ctx),
+  );
   app.post("/webhook/speko/tools", handleSpekoAgentTool);
   app.get("/plivo/answer", withWebhookAuth("plivo_answer", handlePlivoAnswer));
   app.post("/plivo/answer", withWebhookAuth("plivo_answer", handlePlivoAnswer));
@@ -2892,7 +2938,11 @@ function registerWebhookRoutes(app, ctx = {}) {
   app.post("/event", withWebhookAuth("vonage_event", handleVonageEvent));
   app.post(
     "/webhook/call-status",
-    withWebhookAuth("twilio_call_status", handleCallStatusWebhook),
+    withWebhookAckMetrics(
+      "/webhook/call-status",
+      withWebhookAuth("twilio_call_status", handleCallStatusWebhook),
+      ctx,
+    ),
   );
   app.post(
     "/webhook/twilio-stream",
@@ -3045,6 +3095,9 @@ function createSpekoWebhookHandler(ctx = {}) {
     if (!eventId) return res.status(400).json({ error: "invalid_speko_event" });
 
     let inboxEventId = req.spekoInboxReplay ? eventId : null;
+    const inboxLeaseToken = req.spekoInboxReplay
+      ? String(req.spekoInboxLeaseToken || "")
+      : "";
     if (!req.spekoInboxReplay && typeof ctx.enqueueSpekoWebhookInbox === "function") {
       try {
         const sessionId = String(data.session_id || payload.session_id || data.call_id || payload.call_id || "").trim();
@@ -3072,7 +3125,9 @@ function createSpekoWebhookHandler(ctx = {}) {
       }
     }
     const acknowledge = async (body) => {
-      if (inboxEventId) await ctx.completeSpekoWebhookInboxEvent?.(inboxEventId);
+      if (inboxEventId) {
+        await ctx.completeSpekoWebhookInboxEvent?.(inboxEventId, inboxLeaseToken);
+      }
       return res.status(200).json(body);
     };
 
@@ -3112,7 +3167,9 @@ function createSpekoWebhookHandler(ctx = {}) {
         });
         return acknowledge({ status: "ok" });
       } catch (error) {
-        if (inboxEventId) await ctx.retrySpekoWebhookInboxEvent?.(inboxEventId, error?.code).catch(() => {});
+        if (inboxEventId) {
+          await ctx.retrySpekoWebhookInboxEvent?.(inboxEventId, error?.code, inboxLeaseToken).catch(() => {});
+        }
         await ctx.releaseProviderEventAsync?.("speko_human_call_control", dedupe).catch(() => {});
         console.error("Speko human call-control event processing failed:", { code: error?.code || "speko_human_event_failed" });
         return res.status(503).json({ error: "speko_human_event_processing_failed" });
@@ -3286,7 +3343,9 @@ function createSpekoWebhookHandler(ctx = {}) {
       await ctx
         .releaseProviderEventAsync?.("speko", dedupePayload)
         .catch(() => {});
-      if (inboxEventId) await ctx.retrySpekoWebhookInboxEvent?.(inboxEventId, error?.code).catch(() => {});
+      if (inboxEventId) {
+        await ctx.retrySpekoWebhookInboxEvent?.(inboxEventId, error?.code, inboxLeaseToken).catch(() => {});
+      }
       console.error("Speko webhook processing failed:", {
         code: error?.code || "speko_webhook_processing_failed",
       });
@@ -3324,6 +3383,7 @@ function createSpekoWebhookHandler(ctx = {}) {
       rawBody,
       body: record?.payload || JSON.parse(rawBody),
       spekoInboxReplay: true,
+      spekoInboxLeaseToken: record?.lease_token,
     }, response);
     return response;
   };
@@ -3332,6 +3392,8 @@ function createSpekoWebhookHandler(ctx = {}) {
 
 module.exports = {
   registerWebhookRoutes,
+  withWebhookAckMetrics,
+  createCallStatusWebhookHandler,
   createSpekoWebhookHandler,
   createSpekoAgentToolHandler,
   createVonageEventWebhookHandler,

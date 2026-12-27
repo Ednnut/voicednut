@@ -1,0 +1,85 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut customer workspace API",
+    "version": "1.0.0",
+    "description": "Contract snapshot for the existing authenticated customer profile and member reads/updates. These routes are not path-versioned."
+  },
+  "servers": [{ "url": "/api/customer", "description": "Existing customer API mount" }],
+  "security": [{ "customerBearer": [] }],
+  "paths": {
+    "/me": {
+      "get": {
+        "operationId": "getCustomerProfile",
+        "summary": "Read the current customer and workspace profile",
+        "responses": {
+          "200": { "description": "Current customer, active memberships, and available workspace features.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerProfileResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "patch": {
+        "operationId": "updateCustomerProfile",
+        "summary": "Update the current customer's display name",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateCustomerProfileRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated customer profile identity.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateCustomerProfileResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/organization/members": {
+      "get": {
+        "operationId": "listCustomerWorkspaceMembers",
+        "summary": "List active members in the current workspace",
+        "responses": {
+          "200": { "description": "Active customer accounts in the current organization.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CustomerMembersResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "post": {
+        "operationId": "addCustomerWorkspaceMember",
+        "summary": "Add an active customer account to the current workspace",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AddCustomerMemberRequest" } } } },
+        "responses": {
+          "201": { "description": "The account was added as a workspace member.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AddCustomerMemberResponse" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "500": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "customerBearer": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } },
+    "responses": { "Error": { "description": "The request could not be completed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } } },
+    "schemas": {
+      "RequestId": { "type": ["string", "null"] },
+      "CustomerUser": {
+        "type": "object", "required": ["id", "email", "display_name", "status"],
+        "properties": { "id": { "type": "string" }, "email": { "type": "string", "format": "email" }, "display_name": { "type": "string" }, "status": { "type": "string" }, "created_at": { "type": ["string", "null"] } },
+        "additionalProperties": false
+      },
+      "CustomerOrganization": {
+        "type": "object", "required": ["id", "name", "status", "role", "created_at"],
+        "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "status": { "type": "string" }, "role": { "type": ["string", "null"], "enum": ["owner", "member", null] }, "created_at": { "type": ["string", "null"] } },
+        "additionalProperties": false
+      },
+      "CustomerMember": {
+        "type": "object", "required": ["id", "email", "display_name", "status", "role", "created_at"],
+        "properties": { "id": { "type": "string" }, "email": { "type": "string", "format": "email" }, "display_name": { "type": "string" }, "status": { "type": "string" }, "role": { "type": "string", "enum": ["owner", "member"] }, "created_at": { "type": "string" } },
+        "additionalProperties": false
+      },
+      "AddedCustomerMember": {
+        "type": "object", "required": ["id", "email", "display_name", "status", "role"],
+        "properties": { "id": { "type": "string" }, "email": { "type": "string", "format": "email" }, "display_name": { "type": "string" }, "status": { "type": "string" }, "role": { "type": "string", "const": "member" } },
+        "additionalProperties": false
+      },
+      "WorkspaceFeatures": { "type": "object", "required": ["staging_test_calls_available"], "properties": { "staging_test_calls_available": { "type": "boolean" } }, "additionalProperties": false },
+      "CustomerProfileResponse": { "type": "object", "required": ["success", "user", "organization", "memberships", "features", "request_id"], "properties": { "success": { "const": true }, "user": { "$ref": "#/components/schemas/CustomerUser" }, "organization": { "$ref": "#/components/schemas/CustomerOrganization" }, "memberships": { "type": "array", "items": { "$ref": "#/components/schemas/CustomerOrganization" } }, "features": { "$ref": "#/components/schemas/WorkspaceFeatures" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "UpdateCustomerProfileRequest": { "type": "object", "required": ["display_name"], "properties": { "display_name": { "type": "string", "minLength": 2, "maxLength": 80 } }, "additionalProperties": true },
+      "UpdateCustomerProfileResponse": { "type": "object", "required": ["success", "user", "request_id"], "properties": { "success": { "const": true }, "user": { "$ref": "#/components/schemas/CustomerUser" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "CustomerMembersResponse": { "type": "object", "required": ["success", "members", "request_id"], "properties": { "success": { "const": true }, "members": { "type": "array", "items": { "$ref": "#/components/schemas/CustomerMember" } }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "AddCustomerMemberRequest": { "type": "object", "required": ["email"], "properties": { "email": { "type": "string", "format": "email", "maxLength": 254 } }, "additionalProperties": true },
+      "AddCustomerMemberResponse": { "type": "object", "required": ["success", "member", "request_id"], "properties": { "success": { "const": true }, "member": { "$ref": "#/components/schemas/AddedCustomerMember" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false },
+      "ErrorResponse": { "type": "object", "required": ["success", "error", "message", "request_id"], "properties": { "success": { "const": false }, "error": { "type": "string" }, "message": { "type": "string" }, "request_id": { "$ref": "#/components/schemas/RequestId" } }, "additionalProperties": false }
+    }
+  }
+}
