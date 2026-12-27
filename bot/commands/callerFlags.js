@@ -5,6 +5,7 @@ const { buildCallbackData } = require('../utils/actions');
 const { guardAgainstCommandInterrupt, OperationCancelledError, startOperation } = require('../utils/sessionState');
 const { getAccessProfile } = require('../utils/capabilities');
 const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
+const { listCallerFlags: fetchCallerFlagsResponse, upsertCallerFlag: submitCallerFlag } = require('../utils/callerFlagsApi');
 const {
   escapeMarkdown,
   renderMenu,
@@ -87,15 +88,10 @@ async function renderCallerFlagsMenu(ctx, note = '') {
 }
 
 async function fetchCallerFlags(params = {}) {
-  const response = await httpClient.get(null, `${config.apiUrl}/api/caller-flags`, {
-    params,
-    timeout: 15000,
-    headers: {
-      [ADMIN_HEADER_NAME]: config.admin.apiToken,
-      'Content-Type': 'application/json'
-    }
+  const response = await fetchCallerFlagsResponse(httpClient, config.apiUrl, params, {
+    [ADMIN_HEADER_NAME]: config.admin.apiToken,
   });
-  return response.data?.flags || [];
+  return Array.isArray(response?.flags) ? response.flags : [];
 }
 
 function formatFlagsList(flags = [], status = null) {
@@ -143,28 +139,22 @@ async function upsertCallerFlag(ctx, { phone, status, note } = {}) {
     throw new Error('Phone number is required');
   }
 
-  const response = await httpClient.post(
-    null,
-    `${config.apiUrl}/api/caller-flags`,
+  const response = await submitCallerFlag(
+    httpClient,
+    config.apiUrl,
     {
       phone_number: normalizedPhone,
       status: normalizedStatus,
       ...(note ? { note } : {})
     },
-    {
-      timeout: 15000,
-      headers: {
-        [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
-          config.admin?.namedApiTokensByTelegramUserId,
-          ctx.from?.id,
-          config.admin.apiToken,
-        ),
-        'Content-Type': 'application/json'
-      }
-    }
+    { [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+      config.admin?.namedApiTokensByTelegramUserId,
+      ctx.from?.id,
+      config.admin.apiToken,
+    ) }
   );
 
-  return response.data?.flag || {
+  return response?.flag || {
     phone_number: normalizedPhone,
     status: normalizedStatus,
     note: note || null

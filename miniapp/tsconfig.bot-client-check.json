@@ -7,5 +7,5 @@
     "rootDir": "..",
     "types": ["node"]
   },
-  "include": ["../bot/utils/operatorReadinessApi.js", "../bot/utils/callTimelineApi.js", "../bot/utils/callLogApi.js", "../bot/utils/releaseApprovalApi.js", "../bot/utils/spekoToolReadinessApi.js", "../bot/utils/operatorProviderApi.js", "../bot/utils/smsReadApi.js", "../bot/utils/operatorQueueApi.js"]
+  "include": ["../bot/utils/operatorReadinessApi.js", "../bot/utils/callTimelineApi.js", "../bot/utils/callLogApi.js", "../bot/utils/releaseApprovalApi.js", "../bot/utils/spekoToolReadinessApi.js", "../bot/utils/operatorProviderApi.js", "../bot/utils/smsReadApi.js", "../bot/utils/operatorQueueApi.js", "../bot/utils/callerFlagsApi.js"]
 }

@@ -1,0 +1,74 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot caller flags API",
+    "version": "snapshot",
+    "description": "Contract snapshot for existing administrator caller-flag list and upsert operations used by the Telegram Bot. The routes remain unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/caller-flags": {
+      "get": {
+        "operationId": "listCallerFlags",
+        "summary": "List caller allow, block, or spam flags",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["allowed", "blocked", "spam"] } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } }
+        ],
+        "responses": {
+          "200": { "description": "Caller flags in update order.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallerFlagsResponse" } } } },
+          "401": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Caller flag listing failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "post": {
+        "operationId": "upsertCallerFlag",
+        "summary": "Create or update a caller flag",
+        "security": [{ "adminToken": [] }],
+        "x-required-admin-scope": "admin:caller-flags:manage",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpsertCallerFlagRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Created or updated caller flag.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallerFlagResponse" } } } },
+          "400": { "description": "Invalid phone number or status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Administrator scope is missing.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Caller flag update failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "CallerFlag": {
+        "type": "object",
+        "required": ["phone_number", "status", "note", "updated_at", "updated_by", "source"],
+        "properties": {
+          "phone_number": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["allowed", "blocked", "spam"] },
+          "note": { "type": ["string", "null"] },
+          "updated_at": { "type": ["string", "null"] },
+          "updated_by": { "type": ["string", "null"] },
+          "source": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "CallerFlagsResponse": { "type": "object", "required": ["success", "flags"], "properties": { "success": { "const": true }, "flags": { "type": "array", "items": { "$ref": "#/components/schemas/CallerFlag" } } }, "additionalProperties": false },
+      "CallerFlagResponse": { "type": "object", "required": ["success", "flag"], "properties": { "success": { "const": true }, "flag": { "$ref": "#/components/schemas/CallerFlag" } }, "additionalProperties": false },
+      "UpsertCallerFlagRequest": {
+        "type": "object",
+        "required": ["phone_number", "status"],
+        "properties": {
+          "phone_number": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["allowed", "blocked", "spam"] },
+          "note": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}
