@@ -22,8 +22,14 @@ describe('Bot SMS OpenAPI contract', () => {
       const route = stack.find((layer) => layer.route?.path === expressPath && layer.route.methods?.get)?.route;
       assert.ok(route, `existing GET ${expressPath} route must remain registered`);
       assert.equal(route.stack[0]?.handle?.name, 'requireOutboundAuthorization');
-      assert.equal(contract.paths[contractPath].get.security[0].adminToken.length, 0);
+      assert.deepEqual(contract.paths[contractPath].get.security, [
+        { apiHmacTimestamp: [], apiHmacSignature: [] },
+        { adminToken: [] },
+      ]);
     }
+    assert.equal(contract.components.securitySchemes.apiHmacTimestamp.name, 'x-api-timestamp');
+    assert.equal(contract.components.securitySchemes.apiHmacSignature.name, 'x-api-signature');
+    assert.equal(contract.components.securitySchemes.adminToken.name, 'x-admin-token');
     assert.deepEqual(contract.paths['/api/sms/bulk/status'].get.parameters.map((parameter) => parameter.name), ['limit', 'hours']);
   });
 

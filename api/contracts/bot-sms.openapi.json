@@ -11,7 +11,7 @@
       "get": {
         "operationId": "getSmsStatus",
         "summary": "Read the status of an existing SMS message",
-        "security": [{ "adminToken": [] }],
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
         "parameters": [{ "name": "messageSid", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }],
         "responses": {
           "200": { "description": "SMS message status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsStatusResponse" } } } },
@@ -25,7 +25,7 @@
       "get": {
         "operationId": "listRecentSmsMessages",
         "summary": "List recent SMS messages",
-        "security": [{ "adminToken": [] }],
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
         "parameters": [
           { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
           { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } }
@@ -40,7 +40,7 @@
       "get": {
         "operationId": "getBulkSmsStatus",
         "summary": "Read recent bulk SMS operation summaries",
-        "security": [{ "adminToken": [] }],
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
         "parameters": [
           { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
           { "name": "hours", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 720, "default": 24 } }
@@ -55,7 +55,7 @@
       "get": {
         "operationId": "getSmsServiceStats",
         "summary": "Read current SMS service statistics",
-        "security": [{ "adminToken": [] }],
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
         "responses": {
           "200": { "description": "SMS service counters and health snapshot.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsStatsResponse" } } } },
           "500": { "description": "SMS service statistics unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
@@ -66,7 +66,7 @@
       "get": {
         "operationId": "getSmsDatabaseStats",
         "summary": "Read SMS database counters and recent rows",
-        "security": [{ "adminToken": [] }],
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
         "parameters": [{ "name": "hours", "in": "query", "required": false, "schema": { "type": "integer", "default": 24 } }],
         "responses": {
           "200": { "description": "Database counts, recent rows, and time range.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsDatabaseStatsResponse" } } } },
@@ -76,7 +76,9 @@
     }
   },
   "components": {
-    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "securitySchemes": { "apiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "apiHmacSignature": { "type": "apiKey", "in": "header", "name": "x-api-signature" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
     "schemas": {
       "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
       "SmsMessage": {
