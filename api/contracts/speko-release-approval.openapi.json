@@ -55,6 +55,24 @@
           "404": { "description": "Release not found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
+    },
+    "/admin/speko/agents/{agentId}/releases/{releaseId}/operations": {
+      "get": {
+        "operationId": "listSpekoReleaseOperations",
+        "summary": "List operation outcomes for one release",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "releaseId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Release-scoped operation outcomes", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseOperationHistoryResponse" } } } },
+          "400": { "description": "Invalid identifiers", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
     }
   },
   "components": {
@@ -115,6 +133,31 @@
             "properties": { "limit": { "type": "integer" }, "offset": { "type": "integer" }, "total": { "type": "integer", "minimum": 0 }, "has_more": { "type": "boolean" } },
             "additionalProperties": false
           }
+        },
+        "additionalProperties": false
+      },
+      "ReleaseOperationHistoryItem": {
+        "type": "object",
+        "required": ["id", "release_id", "agent_id", "manifest_digest", "draft_version", "target_version", "actor_id", "operation_type", "status", "provider_version", "observed_live_version", "error_code", "requested_at", "completed_at"],
+        "properties": {
+          "id": { "type": "string" }, "release_id": { "type": "string" }, "agent_id": { "type": "string" },
+          "manifest_digest": { "type": ["string", "null"] }, "draft_version": { "type": ["integer", "null"] },
+          "target_version": { "type": ["integer", "null"] }, "actor_id": { "type": ["string", "null"] },
+          "operation_type": { "type": "string" }, "status": { "type": "string" },
+          "provider_version": { "type": ["string", "null"] }, "observed_live_version": { "type": ["integer", "null"] },
+          "error_code": { "type": ["string", "null"] }, "requested_at": { "type": "string" },
+          "completed_at": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "ReleaseOperationHistoryResponse": {
+        "type": "object", "required": ["success", "release_id", "operations", "pagination"],
+        "properties": {
+          "success": { "const": true }, "release_id": { "type": "string" },
+          "operations": { "type": "array", "items": { "$ref": "#/components/schemas/ReleaseOperationHistoryItem" } },
+          "pagination": { "type": "object", "required": ["limit", "offset", "total", "has_more"],
+            "properties": { "limit": { "type": "integer" }, "offset": { "type": "integer" }, "total": { "type": "integer", "minimum": 0 }, "has_more": { "type": "boolean" } },
+            "additionalProperties": false }
         },
         "additionalProperties": false
       },

@@ -6,6 +6,7 @@ const {
   buildReleaseApprovalRequest,
   getNamedApprovalToken,
   getAdminTokenForTelegramUser,
+  buildReleaseOperationsRequest,
 } = require('../utils/releaseApprovalApi');
 
 const REQUIRED_FUNCTIONS = [
@@ -210,6 +211,15 @@ async function runTest(name, test) {
     assert.equal(getAdminTokenForTelegramUser(tokens, 123456789, sharedToken), namedToken);
     assert.equal(getAdminTokenForTelegramUser(tokens, 999999999, sharedToken), sharedToken);
     assert.equal(getAdminTokenForTelegramUser({}, 999999999, null), null);
+  });
+
+  await runTest('release operation polling uses the release-scoped authenticated API route', async () => {
+    assert.deepEqual(buildReleaseOperationsRequest({ agentId: 'agent/one', releaseId: 'release-1' }), {
+      method: 'get',
+      url: '/admin/speko/agents/agent%2Fone/releases/release-1/operations',
+      params: { limit: 100, offset: 0 },
+      retry: { retries: 0 },
+    });
   });
 
   await runTest('constructor rejects missing dependencies', async () => {

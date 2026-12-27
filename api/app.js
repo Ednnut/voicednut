@@ -24627,6 +24627,34 @@ app.get("/admin/speko/agents/:agentId/releases/:releaseId/approvals", requireAdm
   }
 });
 
+app.get("/admin/speko/agents/:agentId/releases/:releaseId/operations", requireAdminToken, async (req, res) => {
+  const agentId = String(req.params.agentId || "").trim();
+  const releaseId = String(req.params.releaseId || "").trim();
+  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 100));
+  const offset = Math.max(0, Math.min(1000000, Number.parseInt(req.query.offset, 10) || 0));
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(agentId) || !/^[A-Za-z0-9_-]{1,128}$/.test(releaseId)) {
+    return res.status(400).json({ success: false, error: "speko_invalid_release_operation_history_request" });
+  }
+  try {
+    const [operations, total] = await Promise.all([
+      new Promise((resolve, reject) => db.db.all(`SELECT id, release_id, agent_id, manifest_digest,
+        draft_version, target_version, actor_id, operation_type, status, provider_version,
+        observed_live_version, error_code, requested_at, completed_at
+        FROM speko_agent_release_operations WHERE agent_id = ? AND release_id = ?
+        ORDER BY requested_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+      [agentId, releaseId, limit, offset], (error, rows) => error ? reject(error) : resolve(rows || []))),
+      new Promise((resolve, reject) => db.db.get(`SELECT COUNT(*) AS total FROM speko_agent_release_operations
+        WHERE agent_id = ? AND release_id = ?`, [agentId, releaseId],
+      (error, row) => error ? reject(error) : resolve(Number(row?.total || 0)))),
+    ]);
+    return res.set("Cache-Control", "no-store").json({ success: true, release_id: releaseId, operations,
+      pagination: { limit, offset, total, has_more: offset + operations.length < total } });
+  } catch (error) {
+    console.error("SPEKO release operation history failed:", { code: error?.code || "speko_release_operation_history_failed" });
+    return res.status(500).json({ success: false, error: "speko_release_operation_history_failed" });
+  }
+});
+
 app.post("/admin/speko/agents/:agentId/releases/:releaseId/operations/:operationId/reconcile", requireAdminScope("speko:agent:release-reconcile"), async (req, res) => {
   try {
     const operation = await new Promise((resolve, reject) => db.db.get(`SELECT * FROM speko_agent_release_operations

@@ -38,6 +38,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/speko/agents/{agentId}/releases/{releaseId}/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List operation outcomes for one release */
+        get: operations["listSpekoReleaseOperations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -87,6 +104,34 @@ export interface components {
             success: true;
             release_id: string;
             approvals: components["schemas"]["ReleaseApprovalHistoryItem"][];
+            pagination: {
+                limit: number;
+                offset: number;
+                total: number;
+                has_more: boolean;
+            };
+        };
+        ReleaseOperationHistoryItem: {
+            id: string;
+            release_id: string;
+            agent_id: string;
+            manifest_digest: string | null;
+            draft_version: number | null;
+            target_version: number | null;
+            actor_id: string | null;
+            operation_type: string;
+            status: string;
+            provider_version: string | null;
+            observed_live_version: number | null;
+            error_code: string | null;
+            requested_at: string;
+            completed_at: string | null;
+        };
+        ReleaseOperationHistoryResponse: {
+            /** @constant */
+            success: true;
+            release_id: string;
+            operations: components["schemas"]["ReleaseOperationHistoryItem"][];
             pagination: {
                 limit: number;
                 offset: number;
@@ -238,6 +283,50 @@ export interface operations {
             };
             /** @description Release not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listSpekoReleaseOperations: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                agentId: string;
+                releaseId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Release-scoped operation outcomes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseOperationHistoryResponse"];
+                };
+            };
+            /** @description Invalid identifiers */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid administrator token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

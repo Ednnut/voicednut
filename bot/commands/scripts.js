@@ -36,6 +36,7 @@ const {
 } = require('../utils/ui');
 const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require('../utils/actions');
 /** @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseApprovalHistoryResponse']} SpekoReleaseApprovalHistoryResponse */
+/** @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseOperationHistoryResponse']} SpekoReleaseOperationHistoryResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -44,6 +45,7 @@ const {
   getNamedApprovalToken,
   getAdminTokenForTelegramUser,
   buildReleaseApprovalRequest,
+  buildReleaseOperationsRequest,
 } = require('../utils/releaseApprovalApi');
 const {
   PROFILE_FLOW_TYPES,
@@ -1843,10 +1845,8 @@ async function revalidateSpekoAgentRelease(agentId, releaseId, telegramUserId) {
 }
 
 async function fetchSpekoReleaseOperations(agentId, releaseId) {
-  const data = await scriptsApiRequest({ method: 'get',
-    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/operations`,
-    retry: { retries: 0 } });
-  return data.operations;
+  const data = await scriptsApiRequest(buildReleaseOperationsRequest({ agentId, releaseId }));
+  return /** @type {SpekoReleaseOperationHistoryResponse} */ (data).operations;
 }
 
 async function reconcileSpekoReleaseOperation(agentId, releaseId, operationId, telegramUserId) {

@@ -53,4 +53,17 @@ function buildReleaseApprovalRequest({
   };
 }
 
-module.exports = { getNamedApprovalToken, getAdminTokenForTelegramUser, buildReleaseApprovalRequest };
+/**
+ * @param {{ agentId: string, releaseId: string, limit?: number, offset?: number }} input
+ * @returns {{ method: 'get', url: string, params: { limit: number, offset: number }, retry: { retries: 0 } }}
+ */
+function buildReleaseOperationsRequest({ agentId, releaseId, limit = 100, offset = 0 }) {
+  return {
+    method: 'get',
+    url: `/admin/speko/agents/${encodeURIComponent(agentId)}/releases/${encodeURIComponent(releaseId)}/operations`,
+    params: { limit, offset },
+    retry: { retries: 0 },
+  };
+}
+
+module.exports = { getNamedApprovalToken, getAdminTokenForTelegramUser, buildReleaseApprovalRequest, buildReleaseOperationsRequest };
