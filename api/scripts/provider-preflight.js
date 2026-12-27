@@ -2,6 +2,7 @@
 
 const fetch = require("node-fetch");
 const { formatPreflightReport } = require("../providers/providerPreflight");
+const { formatSafeError } = require("./safeErrorOutput");
 
 function parseArgs(argv = []) {
   const result = {};
@@ -80,7 +81,7 @@ async function main() {
       },
     });
   } catch (error) {
-    console.error(`Preflight request failed: ${error.message || error}`);
+    console.error(formatRequestError(error));
     process.exit(2);
     return;
   }
@@ -111,7 +112,19 @@ async function main() {
   process.exit(0);
 }
 
-main().catch((error) => {
-  console.error(`Provider preflight CLI failed: ${error.message || error}`);
-  process.exit(2);
-});
+function formatRequestError(error) {
+  return formatSafeError("Preflight request failed", error);
+}
+
+function formatFatalError(error) {
+  return formatSafeError("Provider preflight CLI failed", error);
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(formatFatalError(error));
+    process.exit(2);
+  });
+}
+
+module.exports = { formatRequestError, formatFatalError };

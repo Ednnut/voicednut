@@ -11,6 +11,7 @@ const {
   buildCanonicalCallStatusEvent,
 } = require("../providers/providerFlowPolicy");
 const { buildProviderCallbackUrls } = require("../providers/providerPreflight");
+const { safeErrorCode, formatSafeError } = require("./safeErrorOutput");
 
 const { TwilioSmsAdapter, PlivoSmsAdapter, VonageSmsAdapter } = smsTestables || {};
 
@@ -33,16 +34,11 @@ function assert(condition, message) {
 }
 
 function redactError(error) {
-  const safeErrorCodes = new Set([
-    "assertion_failed",
-    "smoke_timeout",
-    "live_vonage_auth_timeout",
-  ]);
-  return safeErrorCodes.has(error?.code) ? error.code : "provider_check_failed";
+  return safeErrorCode(error);
 }
 
 function formatFatalError(error) {
-  return `Provider smoke runner failed: ${redactError(error)}`;
+  return formatSafeError("Provider smoke runner failed", error);
 }
 
 function withTimeout(promise, timeoutMs = 7000, timeoutCode = "smoke_timeout") {

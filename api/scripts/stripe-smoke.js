@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+const { safeErrorCode, formatSafeError } = require("./safeErrorOutput");
+
 const { StripePaymentService } = require("../integrations/payments/stripePaymentService");
 
 function boolFrom(value) {
@@ -122,8 +124,8 @@ async function runLiveReadback(report, config) {
   );
 
   if (session?.error) {
-    report.fail("live.checkout_session_create", session.message || session.error, {
-      error: session.error,
+    report.fail("live.checkout_session_create", safeErrorCode(session.error), {
+      error: safeErrorCode(session.error),
     });
     return;
   }
@@ -147,8 +149,8 @@ async function runLiveReadback(report, config) {
   });
 
   if (status?.error) {
-    report.fail("live.checkout_session_read", status.message || status.error, {
-      error: status.error,
+    report.fail("live.checkout_session_read", safeErrorCode(status.error), {
+      error: safeErrorCode(status.error),
       payment_link_id: session.payment_link_id,
     });
     return;
@@ -190,7 +192,15 @@ async function main() {
   process.exit(summary.fail > 0 ? 1 : 0);
 }
 
-main().catch((error) => {
-  console.error(`Stripe smoke failed: ${error.message}`);
-  process.exit(2);
-});
+function formatFatalError(error) {
+  return formatSafeError("Stripe smoke failed", error);
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(formatFatalError(error));
+    process.exit(2);
+  });
+}
+
+module.exports = { formatFatalError };

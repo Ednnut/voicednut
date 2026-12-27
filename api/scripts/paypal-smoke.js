@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+const { safeErrorCode, formatSafeError } = require("./safeErrorOutput");
+
 const { PaypalPaymentService } = require("../integrations/payments/paypalPaymentService");
 
 function boolFrom(value) {
@@ -122,7 +124,7 @@ async function runLiveReadback(report, config) {
   );
 
   if (order?.error) {
-    report.fail("live.order_create", order.message || order.error, { error: order.error });
+    report.fail("live.order_create", safeErrorCode(order.error), { error: safeErrorCode(order.error) });
     return;
   }
   if (!order?.order_id || !order?.payment_url) {
@@ -144,8 +146,8 @@ async function runLiveReadback(report, config) {
   });
 
   if (toolkit?.error) {
-    report.fail("live.agent_toolkit_get_order", toolkit.message || toolkit.error, {
-      error: toolkit.error,
+    report.fail("live.agent_toolkit_get_order", safeErrorCode(toolkit.error), {
+      error: safeErrorCode(toolkit.error),
       order_id: order.order_id,
     });
     return;
@@ -190,7 +192,15 @@ async function main() {
   process.exit(summary.fail > 0 ? 1 : 0);
 }
 
-main().catch((error) => {
-  console.error(`PayPal smoke failed: ${error.message}`);
-  process.exit(2);
-});
+function formatFatalError(error) {
+  return formatSafeError("PayPal smoke failed", error);
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(formatFatalError(error));
+    process.exit(2);
+  });
+}
+
+module.exports = { formatFatalError };

@@ -2,6 +2,7 @@
 
 const fetch = require("node-fetch");
 const PlivoVoiceAdapter = require("../providers/telephony/PlivoVoiceAdapter");
+const { safeErrorCode, formatSafeError } = require("./safeErrorOutput");
 
 function boolFrom(value, fallback = false) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -54,7 +55,7 @@ function createReport() {
       checks.push({
         name,
         status: "fail",
-        error: String(error?.message || error || "failed"),
+        error: safeErrorCode(error),
         details,
       });
     },
@@ -262,7 +263,15 @@ async function main() {
   process.exit(summary.fail > 0 ? 1 : 0);
 }
 
-main().catch((error) => {
-  console.error(`Plivo smoke failed: ${error?.message || error}`);
-  process.exit(2);
-});
+function formatFatalError(error) {
+  return formatSafeError("Plivo smoke failed", error);
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(formatFatalError(error));
+    process.exit(2);
+  });
+}
+
+module.exports = { createReport, formatFatalError };
