@@ -1,0 +1,104 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot SMS read API",
+    "version": "snapshot",
+    "description": "Contract snapshot for the existing authenticated SMS status, history, and statistics reads used by the Telegram Bot. Routes remain unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/sms/status/{messageSid}": {
+      "get": {
+        "operationId": "getSmsStatus",
+        "summary": "Read the status of an existing SMS message",
+        "security": [{ "adminToken": [] }],
+        "parameters": [{ "name": "messageSid", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }],
+        "responses": {
+          "200": { "description": "SMS message status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsStatusResponse" } } } },
+          "400": { "description": "Invalid message identifier.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "Message was not found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Message status unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/sms/messages/recent": {
+      "get": {
+        "operationId": "listRecentSmsMessages",
+        "summary": "List recent SMS messages",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Recent SMS messages and request bounds.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RecentSmsResponse" } } } },
+          "500": { "description": "SMS history unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/sms/bulk/status": {
+      "get": {
+        "operationId": "getBulkSmsStatus",
+        "summary": "Read recent bulk SMS operation summaries",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
+          { "name": "hours", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 720, "default": 24 } }
+        ],
+        "responses": {
+          "200": { "description": "Bulk operation rows and aggregate counts.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BulkSmsStatusResponse" } } } },
+          "500": { "description": "Bulk SMS status unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/sms/stats": {
+      "get": {
+        "operationId": "getSmsServiceStats",
+        "summary": "Read current SMS service statistics",
+        "security": [{ "adminToken": [] }],
+        "responses": {
+          "200": { "description": "SMS service counters and health snapshot.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsStatsResponse" } } } },
+          "500": { "description": "SMS service statistics unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/sms/database-stats": {
+      "get": {
+        "operationId": "getSmsDatabaseStats",
+        "summary": "Read SMS database counters and recent rows",
+        "security": [{ "adminToken": [] }],
+        "parameters": [{ "name": "hours", "in": "query", "required": false, "schema": { "type": "integer", "default": 24 } }],
+        "responses": {
+          "200": { "description": "Database counts, recent rows, and time range.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsDatabaseStatsResponse" } } } },
+          "500": { "description": "SMS database statistics unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "SmsMessage": {
+        "type": "object",
+        "properties": {
+          "message_sid": { "type": ["string", "null"] },
+          "direction": { "type": ["string", "null"] },
+          "from_number": { "type": ["string", "null"] },
+          "to_number": { "type": ["string", "null"] },
+          "body": { "type": ["string", "null"] },
+          "status": { "type": ["string", "null"] },
+          "created_at": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      },
+      "SmsStatusResponse": { "type": "object", "required": ["success", "message"], "properties": { "success": { "const": true }, "message": { "$ref": "#/components/schemas/SmsMessage" } }, "additionalProperties": true },
+      "RecentSmsResponse": { "type": "object", "required": ["success", "messages", "count", "limit", "offset"], "properties": { "success": { "const": true }, "messages": { "type": "array", "items": { "$ref": "#/components/schemas/SmsMessage" } }, "count": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 }, "offset": { "type": "integer", "minimum": 0 } }, "additionalProperties": true },
+      "BulkSmsOperation": { "type": "object", "properties": { "total_recipients": { "type": "integer", "minimum": 0 }, "successful": { "type": "integer", "minimum": 0 }, "failed": { "type": "integer", "minimum": 0 }, "created_at": { "type": ["string", "null"] } }, "additionalProperties": true },
+      "BulkSmsSummary": { "type": "object", "required": ["totalOperations", "totalRecipients", "totalSuccessful", "totalFailed", "successRate"], "properties": { "totalOperations": { "type": "integer", "minimum": 0 }, "totalRecipients": { "type": "integer", "minimum": 0 }, "totalSuccessful": { "type": "integer", "minimum": 0 }, "totalFailed": { "type": "integer", "minimum": 0 }, "successRate": { "type": "number", "minimum": 0, "maximum": 100 } }, "additionalProperties": true },
+      "BulkSmsStatusResponse": { "type": "object", "required": ["success", "summary", "operations", "time_period_hours"], "properties": { "success": { "const": true }, "summary": { "$ref": "#/components/schemas/BulkSmsSummary" }, "operations": { "type": "array", "items": { "$ref": "#/components/schemas/BulkSmsOperation" } }, "time_period_hours": { "type": "integer", "minimum": 1, "maximum": 720 } }, "additionalProperties": true },
+      "SmsStatsResponse": { "type": "object", "required": ["success", "statistics", "active_conversations", "provider_circuit_health", "reconcile", "sms_service_enabled"], "properties": { "success": { "const": true }, "statistics": { "type": "object", "properties": { "active_conversations": { "type": "integer", "minimum": 0 }, "scheduled_messages": { "type": "integer", "minimum": 0 }, "message_queue_size": { "type": "integer", "minimum": 0 } }, "additionalProperties": true }, "active_conversations": { "type": "array", "maxItems": 20, "items": { "type": "object", "additionalProperties": true } }, "provider_circuit_health": { "type": "object", "additionalProperties": true }, "reconcile": { "type": "object", "additionalProperties": true }, "sms_service_enabled": { "type": "boolean" } }, "additionalProperties": true },
+      "SmsDatabaseStatsResponse": { "type": "object", "required": ["success", "total_messages", "sent_messages", "received_messages", "delivered_count", "failed_count", "pending_count", "bulk_operations", "recent_messages", "recent_bulk_operations", "status_breakdown", "direction_breakdown", "time_period_hours", "success_rate"], "properties": { "success": { "const": true }, "total_messages": { "type": "integer", "minimum": 0 }, "sent_messages": { "type": "integer", "minimum": 0 }, "received_messages": { "type": "integer", "minimum": 0 }, "delivered_count": { "type": "integer", "minimum": 0 }, "failed_count": { "type": "integer", "minimum": 0 }, "pending_count": { "type": "integer", "minimum": 0 }, "bulk_operations": { "type": "integer", "minimum": 0 }, "recent_messages": { "type": "array", "maxItems": 5, "items": { "$ref": "#/components/schemas/SmsMessage" } }, "recent_bulk_operations": { "type": "array", "maxItems": 3, "items": { "$ref": "#/components/schemas/BulkSmsOperation" } }, "status_breakdown": { "type": "array", "items": { "type": "object", "properties": { "status": { "type": "string" }, "count": { "type": "integer", "minimum": 0 } }, "additionalProperties": true } }, "direction_breakdown": { "type": "array", "items": { "type": "object", "properties": { "direction": { "type": "string" }, "count": { "type": "integer", "minimum": 0 } }, "additionalProperties": true } }, "time_period_hours": { "type": "integer" }, "success_rate": { "type": "number", "minimum": 0, "maximum": 100 } }, "additionalProperties": true }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
+const { getSmsStatus, listRecentSmsMessages, getBulkSmsStatus, getSmsServiceStats, getSmsDatabaseStats } = require('../utils/smsReadApi');
 const { InlineKeyboard } = require('grammy');
 const {
     startOperation,
@@ -150,14 +151,12 @@ async function sendSmsStatusBySid(ctx, messageSid) {
         if (!allowed) {
             return;
         }
-        const response = await httpClient.get(null, `${config.apiUrl}/api/sms/status/${messageSid}`, {
-            timeout: 10000
-        });
-        if (!response.data?.success) {
-            await ctx.reply(`❌ ${response.data?.error || 'Message not found'}`);
+        const data = await getSmsStatus(httpClient, config.apiUrl, messageSid);
+        if (!data?.success) {
+            await ctx.reply(`❌ ${data?.error || 'Message not found'}`);
             return;
         }
-        const msg = response.data.message || {};
+        const msg = data.message || {};
         const statusText = formatSmsStatusMessage(msg);
         await ctx.reply(statusText, { parse_mode: 'Markdown' });
     } catch (error) {
@@ -252,11 +251,8 @@ async function sendRecentSms(ctx, options = {}) {
             : 10;
         const pageRaw = Number(normalized.page);
         const requestedPage = Number.isFinite(pageRaw) ? Math.max(1, Math.floor(pageRaw)) : 1;
-        const response = await httpClient.get(null, `${config.apiUrl}/api/sms/messages/recent`, {
-            params: { limit: requestedLimit },
-            timeout: 10000
-        });
-        if (!response.data?.success || !Array.isArray(response.data.messages) || response.data.messages.length === 0) {
+        const data = await listRecentSmsMessages(httpClient, config.apiUrl, requestedLimit);
+        if (!data?.success || !Array.isArray(data.messages) || data.messages.length === 0) {
             await renderMenu(
                 ctx,
                 formatSection('🕒 Recent SMS', [
@@ -268,7 +264,7 @@ async function sendRecentSms(ctx, options = {}) {
             );
             return;
         }
-        const messages = response.data.messages;
+        const messages = data.messages;
         const totalPages = Math.max(1, Math.ceil(messages.length / RECENT_SMS_PAGE_SIZE));
         const page = Math.min(requestedPage, totalPages);
         const offset = (page - 1) * RECENT_SMS_PAGE_SIZE;
@@ -354,11 +350,7 @@ async function smsStatsFlow(conversation, ctx) {
 }
 
 async function fetchBulkSmsStatus(ctx, { limit = 10, hours = 24 } = {}) {
-    const response = await httpClient.get(null, `${config.apiUrl}/api/sms/bulk/status`, {
-        params: { limit, hours },
-        timeout: 15000
-    });
-    return response.data;
+    return getBulkSmsStatus(httpClient, config.apiUrl, { limit, hours });
 }
 
 async function fetchSmsProviderStatus() {
@@ -1492,16 +1484,16 @@ async function getSmsStats(ctx) {
         console.log('Fetching SMS stats...');
         
         // Get stats from SMS service (in-memory data)
-        const serviceResponse = await httpClient.get(null, `${config.apiUrl}/api/sms/stats`, { timeout: 10000 });
+        const serviceData = await getSmsServiceStats(httpClient, config.apiUrl);
         
         // Get additional stats from database
-        const dbStatsResponse = await httpClient.get(null, `${config.apiUrl}/api/sms/database-stats`, { timeout: 10000 });
+        const dbStats = await getSmsDatabaseStats(httpClient, config.apiUrl);
 
         let statsText = `📊 *SMS Statistics*\n\n`;
 
-        if (serviceResponse.data.success) {
-            const stats = serviceResponse.data.statistics;
-            const conversations = serviceResponse.data.active_conversations || [];
+        if (serviceData.success) {
+            const stats = serviceData.statistics;
+            const conversations = serviceData.active_conversations || [];
 
             statsText += 
                 `**Active Service Data:**\n` +
@@ -1519,8 +1511,7 @@ async function getSmsStats(ctx) {
             }
         }
 
-        if (dbStatsResponse.data.success) {
-            const dbStats = dbStatsResponse.data;
+        if (dbStats.success) {
             statsText += 
                 `**Database Statistics:**\n` +
                 `📱 Total SMS Messages: ${dbStats.total_messages || 0}\n` +
@@ -1549,9 +1540,9 @@ async function getSmsStats(ctx) {
         
         // Fallback: try to get basic stats
         try {
-            const basicResponse = await httpClient.get(null, `${config.apiUrl}/api/sms/database-stats`, { timeout: 5000 });
-            if (basicResponse.data.success) {
-                const stats = basicResponse.data.statistics || basicResponse.data || {};
+            const basicStats = await getSmsDatabaseStats(httpClient, config.apiUrl, 5000);
+            if (basicStats.success) {
+                const stats = basicStats.statistics || basicStats || {};
                 const basicStatsText = 
                     `📊 *Basic SMS Statistics*\n\n` +
                     `💬 Active Conversations: ${stats.active_conversations || 0}\n` +
