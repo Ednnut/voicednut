@@ -37,6 +37,7 @@ const {
 const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require('../utils/actions');
 /** @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseApprovalHistoryResponse']} SpekoReleaseApprovalHistoryResponse */
 /** @typedef {import('../contracts/generated/spekoReleaseApproval').components['schemas']['ReleaseOperationHistoryResponse']} SpekoReleaseOperationHistoryResponse */
+/** @typedef {import('../contracts/generated/spekoAgentCalls').components['schemas']['SpekoAgentCallsResponse']} SpekoAgentCallsResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1578,7 +1579,7 @@ async function fetchSpekoReleaseApprovalHistory(agentId, releaseId, limit = 20, 
 }
 
 async function fetchSpekoAgentCalls(agentId, cursor, since) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoAgentCallsResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/calls`,
     params: {
@@ -1586,7 +1587,7 @@ async function fetchSpekoAgentCalls(agentId, cursor, since) {
       ...(cursor ? { cursor } : {}),
       ...(since ? { since } : {}),
     },
-  });
+  }));
   if (!Array.isArray(data?.calls) || (data.next_cursor !== null && typeof data.next_cursor !== 'string')) {
     throw new Error('Speko returned an invalid agent call list.');
   }

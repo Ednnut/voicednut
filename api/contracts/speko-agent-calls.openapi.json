@@ -1,0 +1,60 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO agent calls API",
+    "version": "1.0.0",
+    "description": "Read-only, metadata-only call history for one SPEKO agent. Phone numbers, provider call IDs, transcripts, and recordings are excluded."
+  },
+  "paths": {
+    "/admin/speko/agents/{agentId}/calls": {
+      "get": {
+        "operationId": "listSpekoAgentCalls",
+        "summary": "List bounded metadata-only call history for one SPEKO agent",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 } },
+          { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 256, "format": "date-time" } },
+          { "name": "since", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 64, "format": "date-time" } }
+        ],
+        "responses": {
+          "200": { "description": "A bounded page of call metadata", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentCallsResponse" } } } },
+          "400": { "description": "Invalid agent ID or pagination cursor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "502": { "description": "Provider response was invalid or unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoAgentCall": {
+        "type": "object",
+        "required": ["id", "status", "kind", "language", "created_at", "ended_at", "duration_seconds", "recording_status"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "status": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "kind": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "language": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "created_at": { "type": "string", "maxLength": 64, "format": "date-time" },
+          "ended_at": { "type": ["string", "null"], "maxLength": 64, "format": "date-time" },
+          "duration_seconds": { "type": ["number", "null"], "minimum": 0 },
+          "recording_status": { "type": ["string", "null"], "maxLength": 40 }
+        },
+        "additionalProperties": false
+      },
+      "SpekoAgentCallsResponse": {
+        "type": "object",
+        "required": ["success", "calls", "next_cursor"],
+        "properties": {
+          "success": { "const": true },
+          "calls": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/SpekoAgentCall" } },
+          "next_cursor": { "type": ["string", "null"], "maxLength": 256, "format": "date-time" }
+        },
+        "additionalProperties": false
+      },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}
