@@ -155,6 +155,7 @@ describe("scoped non-SPEKO admin route registration", () => {
       ["post", "/admin/payment/feature", "admin:payment:feature-manage"],
       ["post", "/admin/call-jobs/dlq/:id/replay", "admin:call-jobs:replay"],
       ["post", "/admin/email/dlq/:id/replay", "admin:email:dlq-replay"],
+      ["post", "/admin/provider-webhook-inbox/:eventRowId/replay", "provider:webhook-inbox:replay"],
       ["post", "/api/sms/reconcile", "admin:sms:reconcile"],
       ["post", "/api/payment/reconcile", "admin:payment:reconcile"],
     ];

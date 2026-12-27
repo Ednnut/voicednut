@@ -1,6 +1,6 @@
 # Data retention behavior inventory
 
-**Snapshot: 2026-12-26.** This records current repository behavior. It is not an approved privacy policy, a legal retention schedule, or evidence that cleanup is running in a deployed environment.
+**Snapshot: 2026-12-27.** This records current repository behavior. It is not an approved privacy policy, a legal retention schedule, or evidence that cleanup is running in a deployed environment.
 
 ## Cleanup entry point
 
@@ -17,6 +17,7 @@ The method rejects non-positive, fractional, non-finite, unsafe-integer, and non
 | Call and email dead-letter rows | Replayed, older than `daysToKeep` days | Open/non-replayed rows |
 | GPT call memory | Summary update older than `daysToKeep` days | Newer summaries |
 | Successful webhook notifications | Sent more than 7 days ago | Pending, failed, retrying, and newer sent notifications |
+| Provider webhook inbox events | Processed more than 7 days ago; dead-letter events received more than 30 days ago | Pending, processing, retrying, and newer rows |
 | User sessions | Last activity more than 90 days ago | More recently active sessions |
 
 The routine does not delete call rows or transcript rows. It also does not delete customer accounts, workspaces, agents, agent revisions, customer usage reservations, recordings, or customer access-audit rows. Customer agent deletion is a soft archive, and some revision/audit tables have database immutability guards. These are code observations, not a promise that every data store or backup follows the same behavior.

@@ -1026,6 +1026,27 @@ class EnhancedDatabase {
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
 
+            `CREATE TABLE IF NOT EXISTS provider_webhook_inbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                account_scope TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                call_id TEXT,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                lease_until DATETIME,
+                lease_token TEXT,
+                last_error_code TEXT,
+                received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                processed_at DATETIME,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(provider, account_scope, event_id)
+            )`,
+
             `CREATE TABLE IF NOT EXISTS speko_agent_release_manifests (
                 id TEXT PRIMARY KEY,
                 agent_id TEXT NOT NULL,
@@ -1170,6 +1191,10 @@ class EnhancedDatabase {
                 ON speko_webhook_inbox(status, next_attempt_at, received_at)`,
             `CREATE INDEX IF NOT EXISTS idx_speko_webhook_inbox_session_sequence
                 ON speko_webhook_inbox(session_id, sequence_number)`,
+            `CREATE INDEX IF NOT EXISTS idx_provider_webhook_inbox_pending
+                ON provider_webhook_inbox(status, next_attempt_at, received_at)`,
+            `CREATE INDEX IF NOT EXISTS idx_provider_webhook_inbox_call_order
+                ON provider_webhook_inbox(provider, account_scope, call_id, id, status)`,
 
             `CREATE TABLE IF NOT EXISTS speko_call_sequences (
                 call_sid TEXT PRIMARY KEY,
@@ -5577,6 +5602,172 @@ class EnhancedDatabase {
     async pruneSpekoWebhookInbox() {
         return new Promise((resolve, reject) => this.db.run(
             `DELETE FROM speko_webhook_inbox
+             WHERE (status='processed' AND processed_at < datetime('now','-7 days'))
+                OR (status='dead_letter' AND received_at < datetime('now','-30 days'))`,
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async enqueueProviderWebhookInbox(event = {}) {
+        const provider = String(event.provider || '').trim().toLowerCase();
+        const accountScope = String(event.account_scope || 'default').trim().slice(0, 128) || 'default';
+        const eventId = String(event.event_id || '').trim();
+        const eventType = String(event.event_type || '').trim().toLowerCase();
+        const callId = String(event.call_id || '').trim().slice(0, 128) || null;
+        const payload = event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)
+            ? event.payload
+            : null;
+        if (!/^[a-z0-9_-]{2,32}$/.test(provider) || !eventId || eventId.length > 128 || !eventType || eventType.length > 80 || !payload) {
+            throw new Error('provider_webhook_inbox_event_invalid');
+        }
+        const payloadJson = JSON.stringify(payload);
+        if (Buffer.byteLength(payloadJson, 'utf8') > 32768) {
+            throw new Error('provider_webhook_inbox_payload_too_large');
+        }
+        const payloadHash = String(event.payload_hash || '').trim();
+        if (!/^[a-f0-9]{64}$/.test(payloadHash)) {
+            throw new Error('provider_webhook_inbox_payload_hash_invalid');
+        }
+        return new Promise((resolve, reject) => this.db.run(
+            `INSERT OR IGNORE INTO provider_webhook_inbox
+             (provider,account_scope,event_id,call_id,event_type,payload_json,payload_hash)
+             VALUES (?,?,?,?,?,?,?)`,
+            [provider, accountScope, eventId, callId, eventType, payloadJson, payloadHash],
+            function(err) {
+                if (err) return reject(err);
+                resolve({ inserted: (this.changes || 0) > 0 });
+            },
+        ));
+    }
+
+    async leaseNextProviderWebhookInboxEvent(leaseSeconds = 30) {
+        const lease = Math.max(5, Math.min(Math.floor(Number(leaseSeconds) || 30), 300));
+        const leaseToken = randomUUID();
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `UPDATE provider_webhook_inbox
+                 SET status='processing',attempts=attempts+1,
+                     lease_until=datetime('now', ?),lease_token=?,updated_at=CURRENT_TIMESTAMP
+                 WHERE id=(
+                    SELECT ready.id FROM provider_webhook_inbox AS ready
+                    WHERE ((ready.status IN ('pending','retry') AND ready.next_attempt_at<=CURRENT_TIMESTAMP)
+                       OR (ready.status='processing' AND ready.lease_until<=CURRENT_TIMESTAMP))
+                      AND (ready.call_id IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM provider_webhook_inbox AS earlier
+                        WHERE earlier.provider=ready.provider AND earlier.account_scope=ready.account_scope
+                          AND earlier.call_id=ready.call_id AND earlier.id<ready.id AND earlier.status<>'processed'
+                      ))
+                    ORDER BY ready.received_at,ready.id LIMIT 1
+                 ) AND ((status IN ('pending','retry') AND next_attempt_at<=CURRENT_TIMESTAMP)
+                     OR (status='processing' AND lease_until<=CURRENT_TIMESTAMP))`,
+                [`+${lease} seconds`, leaseToken],
+                (err) => {
+                    if (err) return reject(err);
+                    this.db.get(
+                        `SELECT id,provider,account_scope,event_id,call_id,event_type,payload_json,status,
+                                attempts,next_attempt_at,lease_until,lease_token,last_error_code,received_at
+                         FROM provider_webhook_inbox WHERE lease_token=? AND status='processing'`,
+                        [leaseToken],
+                        (selectError, row) => {
+                            if (selectError) return reject(selectError);
+                            if (!row) return resolve(null);
+                            try { row.payload = JSON.parse(row.payload_json); } catch (_) { row.payload = null; }
+                            resolve(row);
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    async renewProviderWebhookInboxEventLease(eventId, leaseToken, leaseSeconds = 30) {
+        const id = Number(eventId);
+        const token = String(leaseToken || '').trim();
+        if (!Number.isSafeInteger(id) || id < 1 || !token) return 0;
+        const lease = Math.max(5, Math.min(Math.floor(Number(leaseSeconds) || 30), 300));
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE provider_webhook_inbox SET lease_until=datetime('now', ?),updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND status='processing' AND lease_token=?`,
+            [`+${lease} seconds`, id, token],
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async completeProviderWebhookInboxEvent(eventId, leaseToken) {
+        const id = Number(eventId);
+        const token = String(leaseToken || '').trim();
+        if (!Number.isSafeInteger(id) || id < 1 || !token) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE provider_webhook_inbox SET status='processed',processed_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,lease_token=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND status='processing' AND lease_token=?`,
+            [id, token], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async retryProviderWebhookInboxEvent(eventId, errorCode, maxAttempts = 8, options = {}) {
+        const id = Number(eventId);
+        const token = String(options?.leaseToken || '').trim();
+        if (!Number.isSafeInteger(id) || id < 1 || !token) return null;
+        const row = await new Promise((resolve, reject) => this.db.get(
+            `SELECT attempts FROM provider_webhook_inbox WHERE id=? AND status='processing' AND lease_token=?`,
+            [id, token], (err, value) => err ? reject(err) : resolve(value || null),
+        ));
+        if (!row) return null;
+        const deadLetter = Number(row.attempts) >= Math.max(1, Number(maxAttempts) || 8);
+        const baseDelay = Math.min(300, 2 ** Math.min(Number(row.attempts) || 1, 8));
+        const randomValue = typeof options?.random === 'function' ? Number(options.random()) : Math.random();
+        const random = Number.isFinite(randomValue) ? Math.max(0, Math.min(1, randomValue)) : 0.5;
+        const jitterRatio = Number.isFinite(Number(options?.jitterRatio))
+            ? Math.max(0, Math.min(0.5, Number(options.jitterRatio)))
+            : 0.2;
+        const delay = Math.max(1, Math.min(300,
+            Math.round(baseDelay * (1 + ((random * 2) - 1) * jitterRatio))));
+        const safeErrorCode = String(errorCode || 'provider_webhook_processing_failed')
+            .toLowerCase().replace(/[^a-z0-9_.-]/g, '_').slice(0, 80);
+        const updated = await new Promise((resolve, reject) => this.db.run(
+            `UPDATE provider_webhook_inbox SET status=?,next_attempt_at=datetime('now',?),
+             lease_until=NULL,lease_token=NULL,last_error_code=?,updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND status='processing' AND lease_token=?`,
+            [deadLetter ? 'dead_letter' : 'retry', `+${delay} seconds`, safeErrorCode, id, token],
+            function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+        return updated ? { status: deadLetter ? 'dead_letter' : 'retry', attempts: Number(row.attempts), next_attempt_seconds: deadLetter ? null : delay } : null;
+    }
+
+    async listProviderWebhookInbox(payload = {}) {
+        const allowedStatuses = new Set(['pending', 'processing', 'retry', 'processed', 'dead_letter']);
+        const status = String(payload.status || '').trim().toLowerCase();
+        const provider = String(payload.provider || '').trim().toLowerCase();
+        const limit = Math.max(1, Math.min(Number(payload.limit) || 50, 200));
+        const clauses = [];
+        const params = [];
+        if (allowedStatuses.has(status)) { clauses.push('status=?'); params.push(status); }
+        if (/^[a-z0-9_-]{2,32}$/.test(provider)) { clauses.push('provider=?'); params.push(provider); }
+        params.push(limit);
+        return new Promise((resolve, reject) => this.db.all(
+            `SELECT id,provider,account_scope,event_id,call_id,event_type,status,attempts,next_attempt_at,
+                    last_error_code,received_at,processed_at,updated_at
+             FROM provider_webhook_inbox ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+             ORDER BY received_at DESC,id DESC LIMIT ?`,
+            params, (err, rows) => err ? reject(err) : resolve(rows || []),
+        ));
+    }
+
+    async replayProviderWebhookInboxEvent(eventId) {
+        const id = Number(eventId);
+        if (!Number.isSafeInteger(id) || id < 1) return 0;
+        return new Promise((resolve, reject) => this.db.run(
+            `UPDATE provider_webhook_inbox SET status='pending',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,
+             lease_until=NULL,lease_token=NULL,last_error_code=NULL,processed_at=NULL,updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND status='dead_letter'`,
+            [id], function(err) { err ? reject(err) : resolve(this.changes || 0); },
+        ));
+    }
+
+    async pruneProviderWebhookInbox() {
+        return new Promise((resolve, reject) => this.db.run(
+            `DELETE FROM provider_webhook_inbox
              WHERE (status='processed' AND processed_at < datetime('now','-7 days'))
                 OR (status='dead_letter' AND received_at < datetime('now','-30 days'))`,
             function(err) { err ? reject(err) : resolve(this.changes || 0); },

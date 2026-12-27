@@ -1169,12 +1169,64 @@ function createTelegramWebhookHandler(ctx = {}) {
   };
 }
 
+function normalizeTwilioCallStatusPayload(body = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'invalid_twilio_call_status_payload' };
+  }
+  const limits = {
+    AccountSid: 128,
+    CallSid: 128,
+    CallStatus: 64,
+    Duration: 16,
+    CallDuration: 16,
+    DialCallDuration: 16,
+    AnsweredBy: 64,
+    ErrorCode: 32,
+    ErrorMessage: 512,
+    Direction: 32,
+    From: 32,
+    To: 32,
+    ParentCallSid: 128,
+    SequenceNumber: 32,
+    Timestamp: 80,
+  };
+  const payload = {};
+  for (const [field, maxLength] of Object.entries(limits)) {
+    if (body[field] === undefined || body[field] === null || body[field] === '') continue;
+    if (typeof body[field] !== 'string' && typeof body[field] !== 'number') {
+      return { error: 'invalid_twilio_call_status_payload' };
+    }
+    const value = String(body[field]).trim();
+    if (!value || value.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) {
+      return { error: 'invalid_twilio_call_status_payload' };
+    }
+    payload[field] = value;
+  }
+  if (!payload.CallSid || !payload.CallStatus) return { error: 'invalid_twilio_call_status_payload' };
+  const payloadJson = JSON.stringify(payload);
+  if (Buffer.byteLength(payloadJson, 'utf8') > 8192) return { error: 'invalid_twilio_call_status_payload' };
+  const payloadHash = crypto.createHash('sha256').update(payloadJson, 'utf8').digest('hex');
+  return {
+    payload,
+    payload_hash: payloadHash,
+    event_id: payloadHash,
+    call_id: payload.CallSid,
+    account_scope: payload.AccountSid || 'default',
+  };
+}
+
 function createCallStatusWebhookHandler(ctx = {}) {
-  const { requireValidTwilioSignature, processCallStatusWebhookPayload } = ctx;
+  const { requireValidTwilioSignature, processCallStatusWebhookPayload, enqueueTwilioCallStatusInbox } = ctx;
   return async function handleCallStatusWebhook(req, res) {
     try {
       if (!requireValidTwilioSignature(req, res, "/webhook/call-status")) {
         return;
+      }
+      if (typeof enqueueTwilioCallStatusInbox === 'function') {
+        const normalized = normalizeTwilioCallStatusPayload(req.body);
+        if (normalized.error) return res.status(400).send('Invalid webhook payload');
+        await enqueueTwilioCallStatusInbox(normalized);
+        return res.status(200).send('OK');
       }
       const result = await processCallStatusWebhookPayload(req.body, { source: "provider" });
       if (result?.ok === false) {
@@ -3394,6 +3446,7 @@ module.exports = {
   registerWebhookRoutes,
   withWebhookAckMetrics,
   createCallStatusWebhookHandler,
+  normalizeTwilioCallStatusPayload,
   createSpekoWebhookHandler,
   createSpekoAgentToolHandler,
   createVonageEventWebhookHandler,
@@ -3406,5 +3459,6 @@ module.exports = {
     WEBHOOK_AUTH_POLICIES,
     normalizeSpekoCallStatus,
     createWebhookAuthGuard,
+    normalizeTwilioCallStatusPayload,
   },
 };

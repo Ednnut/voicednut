@@ -78,6 +78,13 @@ describe("named administrator scope middleware", () => {
 
     config.admin.userScopes = { operator: ["speko:webhook-inbox:replay"] };
     assert.equal(invoke(actorToken, "speko:webhook-inbox:replay").passed, true);
+
+    config.admin.userScopes = { operator: ["speko:webhook-inbox:replay"] };
+    const providerDenied = invoke(actorToken, "provider:webhook-inbox:replay");
+    assert.equal(providerDenied.statusCode, 403);
+    assert.equal(providerDenied.body.required_scope, "provider:webhook-inbox:replay");
+    config.admin.userScopes = { operator: ["provider:webhook-inbox:replay"] };
+    assert.equal(invoke(actorToken, "provider:webhook-inbox:replay").passed, true);
   });
 
   it("requires the call-control operate scope for SPEKO call operations", () => {

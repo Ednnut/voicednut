@@ -1,0 +1,83 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut operator provider webhook inbox API",
+    "version": "snapshot",
+    "description": "Contract snapshot for sanitized provider webhook queue inspection and guarded replay. The route space is unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/provider-webhook-inbox": {
+      "get": {
+        "operationId": "listProviderWebhookInbox",
+        "summary": "List provider webhook inbox events",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "provider", "in": "query", "schema": { "type": "string", "minLength": 2, "maxLength": 32 } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["pending", "processing", "retry", "processed", "dead_letter"] } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } }
+        ],
+        "responses": {
+          "200": { "description": "Sanitized inbox rows; stored payloads are never returned.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderWebhookInboxResponse" } } } },
+          "403": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/ServerError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/admin/provider-webhook-inbox/{eventRowId}/replay": {
+      "parameters": [{ "$ref": "#/components/parameters/EventRowId" }],
+      "post": {
+        "operationId": "replayProviderWebhookInboxEvent",
+        "summary": "Replay a dead-letter provider webhook event",
+        "security": [{ "adminToken": [] }],
+        "x-required-admin-scope": "provider:webhook-inbox:replay",
+        "responses": {
+          "202": { "description": "Dead-letter event queued for replay.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReplayProviderWebhookInboxResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/ServerError" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "parameters": { "EventRowId": { "name": "eventRowId", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } } },
+    "responses": {
+      "BadRequest": { "description": "Invalid event row identifier.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Forbidden": { "description": "Required administrator scope is missing.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "NotFound": { "description": "Event is missing or is not a dead letter.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Unavailable": { "description": "Provider webhook inbox persistence is unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServerError": { "description": "Administrator authentication is not configured.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "ProviderWebhookInboxRow": {
+        "type": "object",
+        "required": ["id", "provider", "account_scope", "event_id", "event_type", "status", "attempts", "received_at"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "provider": { "type": "string" },
+          "account_scope": { "type": "string" },
+          "event_id": { "type": "string" },
+          "call_id": { "type": ["string", "null"] },
+          "event_type": { "type": "string" },
+          "status": { "type": "string", "enum": ["pending", "processing", "retry", "processed", "dead_letter"] },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "next_attempt_at": { "type": ["string", "null"] },
+          "last_error_code": { "type": ["string", "null"] },
+          "received_at": { "type": ["string", "null"] },
+          "processed_at": { "type": ["string", "null"] },
+          "updated_at": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "ProviderWebhookInboxResponse": { "type": "object", "required": ["success", "rows"], "properties": { "success": { "const": true }, "rows": { "type": "array", "items": { "$ref": "#/components/schemas/ProviderWebhookInboxRow" } } }, "additionalProperties": false },
+      "ReplayProviderWebhookInboxResponse": { "type": "object", "required": ["success", "event_id", "status"], "properties": { "success": { "const": true }, "event_id": { "type": "integer", "minimum": 1 }, "status": { "const": "pending" } }, "additionalProperties": false }
+    }
+  }
+}

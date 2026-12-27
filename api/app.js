@@ -24,9 +24,11 @@ const {
 } = require("./integrations/sms/EnhancedSmsService");
 const { EmailService } = require("./integrations/email/EmailService");
 const { createTwilioGatherHandler } = require("./gateway/twilioGatherHandler");
+const { createProviderWebhookInboxWorker } = require("./core/providerWebhookInboxWorker");
 const { TwilioVoiceAdapter } = require("./providers/telephony/TwilioVoiceAdapter");
 const { registerCallRoutes } = require("./routes/calls");
 const { registerPersonaRoutes } = require("./routes/personaRoutes");
+const { registerProviderWebhookInboxRoutes } = require("./routes/providerWebhookInboxRoutes");
 const { registerStatusRoutes } = require("./routes/statusRoutes");
 const { registerWebhookRoutes } = require("./routes/webhookRoutes");
 const {
@@ -379,6 +381,7 @@ let callCanaryState = {
 };
 let backgroundWorkersStarted = false;
 let spekoWebhookInboxWorkerRunning = false;
+let providerWebhookInboxWorker = null;
 const outboundRateBuckets = new Map(); // namespace:key -> { count, windowStart }
 const callLifecycleCleanupTimers = new Map();
 const CALL_STATUS_DEDUPE_MS = 3000;
@@ -14731,6 +14734,36 @@ function startBackgroundWorkers() {
   if (backgroundWorkersStarted) return;
   backgroundWorkersStarted = true;
 
+  providerWebhookInboxWorker = createProviderWebhookInboxWorker({
+    db,
+    leaseSeconds: 30,
+    maxAttempts: 8,
+    processEvent: async (event) => {
+      if (event.provider !== "twilio" || event.event_type !== "call_status") {
+        const error = new Error("provider_webhook_event_processor_unavailable");
+        error.code = "provider_webhook_event_processor_unavailable";
+        throw error;
+      }
+      return processCallStatusWebhookPayload(event.payload, {
+        source: "provider",
+        skipDedupe: true,
+      });
+    },
+  });
+  const processProviderWebhookInbox = () => providerWebhookInboxWorker?.runBatch(10).catch((error) => {
+    console.error("provider_webhook_inbox_worker_error", { code: error?.code || "provider_webhook_inbox_worker_failed" });
+  });
+  const providerWebhookInboxTimer = setInterval(processProviderWebhookInbox, 1000);
+  providerWebhookInboxTimer.unref?.();
+  processProviderWebhookInbox();
+  const providerWebhookInboxCleanupTimer = setInterval(() => {
+    db?.pruneProviderWebhookInbox?.().catch((error) => {
+      console.error("provider_webhook_inbox_cleanup_failed", { code: error?.code || "provider_webhook_inbox_cleanup_failed" });
+    });
+  }, 24 * 60 * 60 * 1000);
+  providerWebhookInboxCleanupTimer.unref?.();
+  db?.pruneProviderWebhookInbox?.().catch(() => {});
+
   const processSpekoWebhookInbox = async () => {
     if (spekoWebhookInboxWorkerRunning || !db?.leaseNextSpekoWebhookInboxEvent) return;
     spekoWebhookInboxWorkerRunning = true;
@@ -27522,6 +27555,7 @@ app.post("/admin/email/dlq/:id/replay", requireAdminScope("admin:email:dlq-repla
 
 // Runtime personas are distinct from customer agents and provider-side agents.
 registerPersonaRoutes(app, { db, builtinPersonas, requireOutboundAuthorization, requireAdminScope });
+registerProviderWebhookInboxRoutes(app, { db, requireAdminToken, requireAdminScope });
 
 const callScriptMutationIdempotency = new Map();
 const CALL_SCRIPT_MUTATION_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
@@ -37294,6 +37328,11 @@ registerWebhookRoutes(app, {
   requireValidVonageWebhook,
   requireValidTelegramWebhook,
   processCallStatusWebhookPayload,
+  enqueueTwilioCallStatusInbox: (normalized) => db.enqueueProviderWebhookInbox({
+    ...normalized,
+    provider: "twilio",
+    event_type: "call_status",
+  }),
   getDb: () => db,
   streamStatusDedupe,
   activeStreamConnections,

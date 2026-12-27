@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { __testables } = require("../../app");
-const { createCallStatusWebhookHandler } = require("../../routes/webhookRoutes");
+const { createCallStatusWebhookHandler, normalizeTwilioCallStatusPayload } = require("../../routes/webhookRoutes");
 
 function response() {
   return {
@@ -45,6 +45,88 @@ describe("Twilio call status webhook acknowledgement", () => {
     await failedWrite({ body: { CallSid: "twilio_status_storage" } }, storageResponse);
     assert.equal(storageResponse.statusCode, 503);
     assert.equal(storageResponse.body, "Service unavailable");
+  });
+
+  it("authenticates before enqueueing a bounded normalized event and acknowledges only durable inserts", async () => {
+    const order = [];
+    const handler = createCallStatusWebhookHandler({
+      requireValidTwilioSignature: () => { order.push('authenticated'); return true; },
+      enqueueTwilioCallStatusInbox: async (event) => {
+        order.push('persisted');
+        assert.equal(event.provider, undefined);
+        assert.equal(event.call_id, 'CA_status_queue_01');
+        assert.equal(event.event_type, undefined);
+        assert.deepEqual(event.payload, {
+          AccountSid: 'AC_account_01',
+          CallSid: 'CA_status_queue_01',
+          CallStatus: 'ringing',
+          SequenceNumber: '4',
+          From: '+12015550123',
+          To: '+12015550199',
+        });
+      },
+    });
+    const result = response();
+    await handler({ body: {
+      AccountSid: 'AC_account_01',
+      CallSid: 'CA_status_queue_01',
+      CallStatus: 'ringing',
+      SequenceNumber: '4',
+      From: '+12015550123',
+      To: '+12015550199',
+      UnrecognizedField: 'must not be persisted',
+    } }, result);
+    assert.deepEqual(order, ['authenticated', 'persisted']);
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body, 'OK');
+  });
+
+  it("does not enqueue after signature rejection, payload validation failure, or inbox failure", async () => {
+    let enqueues = 0;
+    const rejectedSignature = createCallStatusWebhookHandler({
+      requireValidTwilioSignature: () => false,
+      enqueueTwilioCallStatusInbox: async () => { enqueues += 1; },
+    });
+    const signatureResponse = response();
+    await rejectedSignature({ body: { CallSid: 'CA_denied', CallStatus: 'ringing' } }, signatureResponse);
+    assert.equal(enqueues, 0);
+
+    const handler = createCallStatusWebhookHandler({
+      requireValidTwilioSignature: () => true,
+      enqueueTwilioCallStatusInbox: async () => {
+        enqueues += 1;
+        const error = new Error('private database detail');
+        error.code = 'SQLITE_BUSY';
+        throw error;
+      },
+    });
+    const invalidResponse = response();
+    await handler({ body: { CallSid: 'CA_missing_status' } }, invalidResponse);
+    assert.equal(invalidResponse.statusCode, 400);
+    assert.equal(enqueues, 0);
+
+    const storageResponse = response();
+    await handler({ body: { CallSid: 'CA_storage_error', CallStatus: 'completed' } }, storageResponse);
+    assert.equal(storageResponse.statusCode, 503);
+    assert.equal(storageResponse.body, 'Service unavailable');
+    assert.equal(enqueues, 1);
+  });
+
+  it("creates an event identity from only validated status fields", () => {
+    const normalized = normalizeTwilioCallStatusPayload({
+      CallSid: 'CA_fingerprint_01',
+      CallStatus: 'completed',
+      Timestamp: '2026-12-27T10:00:00Z',
+      AccountSid: 'AC_account_01',
+      Prompt: 'untrusted arbitrary webhook content',
+    });
+    assert.equal(normalized.call_id, 'CA_fingerprint_01');
+    assert.equal(normalized.account_scope, 'AC_account_01');
+    assert.match(normalized.event_id, /^[a-f0-9]{64}$/);
+    assert.equal(normalized.payload.Prompt, undefined);
+    assert.deepEqual(normalizeTwilioCallStatusPayload({ CallSid: {}, CallStatus: 'ringing' }), {
+      error: 'invalid_twilio_call_status_payload',
+    });
   });
 
   it("retries persistent dedupe after a storage failure instead of consuming the in-memory key", async () => {

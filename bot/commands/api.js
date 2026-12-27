@@ -5,6 +5,7 @@ const { getAccessProfile, getDeniedAuditSummary } = require('../utils/capabiliti
 const { getDeadLetterStatusFields } = require('../utils/deadLetterStatus');
 const { getProviderStatusFields } = require('../utils/providerStatus');
 const { listCallbackTasks, listReviewCases } = require('../utils/operatorQueueApi');
+const { listProviderWebhookInbox } = require('../utils/providerWebhookInboxApi');
 const { buildCallbackData } = require('../utils/actions');
 const {
     getOperatorReadiness,
@@ -60,6 +61,15 @@ function formatSpekoWebhookTriageLine(entry) {
     const attempts = Math.max(0, Math.min(99, Number(entry?.attempts) || 0));
     const action = entry?.replay_eligible === true ? 'guarded replay available' : 'review required';
     return `• ${escapeMarkdown(eventId)} · ${escapeMarkdown(eventType)} · ${attempts} attempt(s) · ${action}`;
+}
+
+function summarizeProviderWebhookInbox(rows) {
+    const counts = { pending: 0, processing: 0, retry: 0, dead_letter: 0 };
+    for (const row of Array.isArray(rows) ? rows : []) {
+        const status = String(row?.status || '').toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status] += 1;
+    }
+    return `pending ${counts.pending} · processing ${counts.processing} · retry ${counts.retry} · dead letter ${counts.dead_letter}`;
 }
 
 function formatReviewCaseLine(reviewCase) {
@@ -119,6 +129,13 @@ async function handleStatusCommand(ctx) {
         } catch (_) {
             // Status remains useful if the optional webhook triage endpoint is unavailable.
         }
+        let providerWebhookSummary = null;
+        try {
+            const inboxResponse = await listProviderWebhookInbox(httpClient, config.apiUrl, healthHeaders, { limit: 50 });
+            providerWebhookSummary = summarizeProviderWebhookInbox(inboxResponse.rows);
+        } catch (_) {
+            // Status remains useful if provider webhook triage is temporarily unavailable.
+        }
 
         const apiHealthStatus = health.status || 'healthy';
         let message = `🔍 *System Status Report*\n\n`;
@@ -127,6 +144,9 @@ async function handleStatusCommand(ctx) {
         message += `🤖 Bot: ✅ Online & Responsive\n`;
         message += `🌐 API: ${health.status === 'healthy' ? '✅' : '❌'} ${escapeMarkdown(apiHealthStatus)}\n`;
         message += `${buildLine('⚡', 'API Response Time', `${responseTime}ms`)}\n\n`;
+        if (providerWebhookSummary) {
+            message += `${buildLine('📬', 'Recent Provider Webhooks', escapeMarkdown(providerWebhookSummary))}\n\n`;
+        }
 
         if (health.services) {
             message += `*🔧 Services Status:*\n`;
@@ -476,4 +496,5 @@ module.exports = {
     handleDomainStatsCommand,
     formatDeadLetterLine,
     formatSpekoWebhookTriageLine,
+    summarizeProviderWebhookInbox,
 };

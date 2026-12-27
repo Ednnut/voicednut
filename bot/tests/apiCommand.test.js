@@ -41,9 +41,11 @@ async function testStatusCommand() {
   };
   try {
     await handleStatusCommand(ctx);
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     assert.match(calls[1], /webhook-inbox\?status=dead_letter&limit=3$/);
+    assert.match(calls[2], /admin\/provider-webhook-inbox$/);
     assert.match(replies.at(-1), /evt:status-1 · call\.report · 2 attempt\(s\) · guarded replay available/);
+    assert.match(replies.at(-1), /Recent Provider Webhooks/);
     assert.match(replies.at(-1), /System Status Report/);
 
     httpClient.get = async (_ctx, url) => {
