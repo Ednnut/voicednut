@@ -3,6 +3,7 @@ const config = require('../config');
 const { withRetry } = require('../utils/httpClient');
 const { getAccessProfile } = require('../utils/capabilities');
 const { attachHmacAuth } = require('../utils/apiAuth');
+const { buildPersonaAdminHeaders } = require('../utils/personaAdminAuth');
 const {
   startOperation,
   ensureOperationActive,
@@ -23,6 +24,11 @@ const {
 const {
   section
 } = require('../utils/ui');
+
+/** @typedef {import('../contracts/generated/botPersonas').components['schemas']['PersonaResponse']} PersonaResponse */
+/** @typedef {import('../contracts/generated/botPersonas').components['schemas']['DeletePersonaResponse']} DeletePersonaResponse */
+/** @typedef {import('../contracts/generated/botPersonas').components['schemas']['CreatePersonaRequest']} CreatePersonaRequest */
+/** @typedef {import('../contracts/generated/botPersonas').components['schemas']['UpdatePersonaRequest']} UpdatePersonaRequest */
 
 const personaApi = axios.create({
   baseURL: config.apiUrl.replace(/\/+$/, ''),
@@ -69,19 +75,40 @@ async function personaApiRequest(ctx, ensureActive, options) {
 }
 
 async function fetchPersonas(ctx, ensureActive) {
-  return personaApiRequest(ctx, ensureActive, { method: 'get', url: '/api/personas' });
+  return personaApiRequest(ctx, ensureActive, {
+    method: 'get',
+    url: '/api/personas',
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id),
+  });
 }
 
+/** @param {object} ctx @param {() => void} ensureActive @param {CreatePersonaRequest} payload @returns {Promise<PersonaResponse>} */
 async function createPersona(ctx, ensureActive, payload) {
-  return personaApiRequest(ctx, ensureActive, { method: 'post', url: '/api/personas', data: payload });
+  return personaApiRequest(ctx, ensureActive, {
+    method: 'post',
+    url: '/api/personas',
+    data: payload,
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id)
+  });
 }
 
+/** @param {object} ctx @param {() => void} ensureActive @param {string} slug @param {UpdatePersonaRequest} payload @returns {Promise<PersonaResponse>} */
 async function updatePersona(ctx, ensureActive, slug, payload) {
-  return personaApiRequest(ctx, ensureActive, { method: 'put', url: `/api/personas/${encodeURIComponent(slug)}`, data: payload });
+  return personaApiRequest(ctx, ensureActive, {
+    method: 'put',
+    url: `/api/personas/${encodeURIComponent(slug)}`,
+    data: payload,
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id)
+  });
 }
 
+/** @param {object} ctx @param {() => void} ensureActive @param {string} slug @returns {Promise<DeletePersonaResponse>} */
 async function deletePersona(ctx, ensureActive, slug) {
-  return personaApiRequest(ctx, ensureActive, { method: 'delete', url: `/api/personas/${encodeURIComponent(slug)}` });
+  return personaApiRequest(ctx, ensureActive, {
+    method: 'delete',
+    url: `/api/personas/${encodeURIComponent(slug)}`,
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id)
+  });
 }
 
 async function fetchCallScriptsSummary(ctx, ensureActive) {

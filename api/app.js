@@ -26,6 +26,7 @@ const { EmailService } = require("./integrations/email/EmailService");
 const { createTwilioGatherHandler } = require("./gateway/twilioGatherHandler");
 const { TwilioVoiceAdapter } = require("./providers/telephony/TwilioVoiceAdapter");
 const { registerCallRoutes } = require("./routes/calls");
+const { registerPersonaRoutes } = require("./routes/personaRoutes");
 const { registerStatusRoutes } = require("./routes/statusRoutes");
 const { registerWebhookRoutes } = require("./routes/webhookRoutes");
 const {
@@ -27519,14 +27520,8 @@ app.post("/admin/email/dlq/:id/replay", requireAdminScope("admin:email:dlq-repla
   }
 });
 
-// Personas list for bot selection
-app.get("/api/personas", async (req, res) => {
-  res.json({
-    success: true,
-    builtin: builtinPersonas,
-    custom: [],
-  });
-});
+// Runtime personas are distinct from customer agents and provider-side agents.
+registerPersonaRoutes(app, { db, builtinPersonas, requireOutboundAuthorization, requireAdminScope });
 
 const callScriptMutationIdempotency = new Map();
 const CALL_SCRIPT_MUTATION_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;

@@ -1,0 +1,83 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot runtime personas API",
+    "version": "snapshot",
+    "description": "Contract for the existing runtime-persona Bot workflow. Runtime personas are separate from customer agents, operator call scripts, and provider-side agents."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/personas": {
+      "get": {
+        "operationId": "listRuntimePersonas",
+        "summary": "List built-in and custom runtime personas",
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
+        "responses": {
+          "200": { "description": "Built-in profiles and persisted custom personas.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PersonaListResponse" } } } },
+          "500": { "description": "Persona storage unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "post": {
+        "operationId": "createRuntimePersona",
+        "summary": "Create an administrator-managed runtime persona",
+        "security": [{ "adminToken": [] }],
+        "x-required-admin-scope": "admin:personas:manage",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreatePersonaRequest" } } } },
+        "responses": {
+          "200": { "description": "Created persona.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PersonaResponse" } } } },
+          "400": { "description": "Persona input is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Administrator scope is missing.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "409": { "description": "Persona slug already exists.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Persona could not be persisted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/personas/{slug}": {
+      "parameters": [{ "name": "slug", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-z0-9_-]{3,64}$" } }],
+      "put": {
+        "operationId": "updateRuntimePersona",
+        "summary": "Update a custom runtime persona",
+        "security": [{ "adminToken": [] }],
+        "x-required-admin-scope": "admin:personas:manage",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdatePersonaRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated persona.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PersonaResponse" } } } },
+          "400": { "description": "Persona input is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Administrator scope is missing.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "Custom persona was not found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Persona could not be updated.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "delete": {
+        "operationId": "deleteRuntimePersona",
+        "summary": "Delete a custom runtime persona",
+        "security": [{ "adminToken": [] }],
+        "x-required-admin-scope": "admin:personas:manage",
+        "responses": {
+          "200": { "description": "Deleted persona slug.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeletePersonaResponse" } } } },
+          "400": { "description": "Persona slug is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Administrator scope is missing.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "Custom persona was not found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Persona could not be deleted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "apiHmacSignature": { "type": "apiKey", "in": "header", "name": "x-api-signature" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "PersonaPurpose": { "type": "object", "required": ["id", "label"], "properties": { "id": { "type": "string" }, "label": { "type": "string" }, "defaultEmotion": { "type": ["string", "null"] }, "defaultUrgency": { "type": ["string", "null"] }, "defaultTechnicalLevel": { "type": ["string", "null"] } }, "additionalProperties": true },
+      "RuntimePersona": { "type": "object", "required": ["label"], "properties": { "id": { "type": "string" }, "slug": { "type": "string" }, "custom": { "type": "boolean" }, "label": { "type": "string" }, "description": { "type": ["string", "null"] }, "purposes": { "type": "array", "items": { "$ref": "#/components/schemas/PersonaPurpose" } }, "default_purpose": { "type": ["string", "null"] }, "default_emotion": { "type": ["string", "null"] }, "default_urgency": { "type": ["string", "null"] }, "default_technical_level": { "type": ["string", "null"] }, "call_script_id": { "type": ["integer", "null"] }, "sms_script_name": { "type": ["string", "null"] }, "created_by": { "type": ["string", "null"] }, "updated_by": { "type": ["string", "null"] }, "created_at": { "type": ["string", "null"] }, "updated_at": { "type": ["string", "null"] } }, "additionalProperties": true },
+      "PersonaListResponse": { "type": "object", "required": ["success", "builtin", "custom"], "properties": { "success": { "const": true }, "builtin": { "type": "array", "items": { "$ref": "#/components/schemas/RuntimePersona" } }, "custom": { "type": "array", "items": { "$ref": "#/components/schemas/RuntimePersona" } } }, "additionalProperties": false },
+      "CreatePersonaRequest": { "type": "object", "required": ["slug", "label", "purposes"], "properties": { "slug": { "type": "string", "pattern": "^[a-z0-9_-]{3,64}$" }, "label": { "type": "string", "minLength": 1 }, "description": { "type": ["string", "null"] }, "purposes": { "type": "array", "items": { "$ref": "#/components/schemas/PersonaPurpose" } }, "default_purpose": { "type": ["string", "null"] }, "default_emotion": { "type": ["string", "null"] }, "default_urgency": { "type": ["string", "null"] }, "default_technical_level": { "type": ["string", "null"] }, "call_script_id": { "type": ["integer", "null"], "minimum": 1 }, "sms_script_name": { "type": ["string", "null"] }, "created_by": { "type": "string" } }, "additionalProperties": false },
+      "UpdatePersonaRequest": { "type": "object", "minProperties": 1, "properties": { "description": { "type": ["string", "null"] }, "default_purpose": { "type": ["string", "null"] }, "default_emotion": { "type": ["string", "null"] }, "default_urgency": { "type": ["string", "null"] }, "default_technical_level": { "type": ["string", "null"] }, "call_script_id": { "type": ["integer", "null"], "minimum": 1 }, "sms_script_name": { "type": ["string", "null"] }, "updated_by": { "type": "string" } }, "additionalProperties": false },
+      "PersonaResponse": { "type": "object", "required": ["success", "persona"], "properties": { "success": { "const": true }, "persona": { "$ref": "#/components/schemas/RuntimePersona" } }, "additionalProperties": false },
+      "DeletePersonaResponse": { "type": "object", "required": ["success", "slug"], "properties": { "success": { "const": true }, "slug": { "type": "string" } }, "additionalProperties": false }
+    }
+  }
+}

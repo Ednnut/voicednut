@@ -10,6 +10,8 @@ const {
 } = require('./ui');
 const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require('./actions');
 
+/** @typedef {import('../contracts/generated/botPersonas').components['schemas']['PersonaListResponse']} PersonaListResponse */
+
 const FALLBACK_PERSONAS = [
   {
     id: 'custom',
@@ -280,8 +282,11 @@ let personaCache = {
 
 async function fetchRemotePersonas() {
   try {
-  const response = await httpClient.get(null, `${config.apiUrl}/api/personas`, { timeout: 10000 });
-    const data = response.data || {};
+  const response = await httpClient.get(null, `${config.apiUrl}/api/personas`, {
+    timeout: 10000,
+    headers: { 'x-admin-token': config.admin.apiToken },
+  });
+    const data = /** @type {PersonaListResponse} */ (response.data || {});
     const builtin = Array.isArray(data.builtin) ? data.builtin : [];
     const custom = Array.isArray(data.custom) ? data.custom : [];
     const normalized = [...builtin, ...custom].map(normalizePersonaProfile).filter(Boolean);

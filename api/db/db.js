@@ -594,6 +594,15 @@ class EnhancedDatabase {
                 source TEXT
             )`,
 
+            `CREATE TABLE IF NOT EXISTS custom_personas (
+                slug TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                created_by TEXT,
+                updated_by TEXT,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )`,
+
             // Digit capture events (DTMF, spoken, gather)
             `CREATE TABLE IF NOT EXISTS call_digits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2828,6 +2837,74 @@ class EnhancedDatabase {
                 } else {
                     resolve(rows || []);
                 }
+            });
+        });
+    }
+
+    async listCustomPersonas() {
+        return new Promise((resolve, reject) => {
+            this.db.all(
+                'SELECT slug, payload, created_by, updated_by, created_at, updated_at FROM custom_personas ORDER BY updated_at DESC, slug ASC',
+                [],
+                (err, rows) => {
+                    if (err) return reject(err);
+                    const personas = (rows || []).map((row) => {
+                        let payload = {};
+                        try { payload = JSON.parse(row.payload) || {}; } catch (_) {}
+                        return { ...payload, slug: row.slug, created_by: row.created_by, updated_by: row.updated_by, created_at: row.created_at, updated_at: row.updated_at };
+                    });
+                    resolve(personas);
+                },
+            );
+        });
+    }
+
+    async createCustomPersona(persona, actorId = null) {
+        const slug = String(persona?.slug || '').trim();
+        const now = new Date().toISOString();
+        const payload = { ...persona, slug };
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                'INSERT INTO custom_personas (slug, payload, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+                [slug, JSON.stringify(payload), actorId, actorId, now, now],
+                (err) => {
+                    if (err) return reject(err);
+                    resolve({ ...payload, created_by: actorId, updated_by: actorId, created_at: now, updated_at: now });
+                },
+            );
+        });
+    }
+
+    async updateCustomPersona(slug, updates, actorId = null) {
+        const current = await new Promise((resolve, reject) => {
+            this.db.get('SELECT payload, created_by, updated_by, created_at FROM custom_personas WHERE slug = ?', [slug], (err, row) => {
+                if (err) return reject(err);
+                resolve(row || null);
+            });
+        });
+        if (!current) return null;
+        let payload = {};
+        try { payload = JSON.parse(current.payload) || {}; } catch (_) {}
+        const next = { ...payload, ...updates, slug };
+        const now = new Date().toISOString();
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                'UPDATE custom_personas SET payload = ?, updated_by = ?, updated_at = ? WHERE slug = ?',
+                [JSON.stringify(next), actorId, now, slug],
+                function onUpdate(err) {
+                    if (err) return reject(err);
+                    if (!this.changes) return resolve(null);
+                    resolve({ ...next, created_by: current.created_by, updated_by: actorId, created_at: current.created_at, updated_at: now });
+                },
+            );
+        });
+    }
+
+    async deleteCustomPersona(slug) {
+        return new Promise((resolve, reject) => {
+            this.db.run('DELETE FROM custom_personas WHERE slug = ?', [slug], function onDelete(err) {
+                if (err) return reject(err);
+                resolve(this.changes || 0);
             });
         });
     }

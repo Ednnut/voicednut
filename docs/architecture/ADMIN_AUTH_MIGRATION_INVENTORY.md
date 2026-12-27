@@ -1,6 +1,6 @@
 # Administrator credential migration inventory
 
-**Snapshot: 2026-12-26.** This is a SPEKO and Bot-focused inventory from the current worktree. It is an implementation map, not staging evidence or approval to enable scope enforcement globally.
+**Snapshot: 2026-12-27.** This is a SPEKO and Bot-focused inventory from the current worktree. It is an implementation map, not staging evidence or approval to enable scope enforcement globally.
 
 ## API route coverage
 
@@ -9,6 +9,7 @@
 | Call-control operations | `speko:call-control:operate` when enforcement is enabled | Covers dial, in-call commands, call transfers, presence registration/heartbeat/status, presence-token issuance, and call joining. Identify and provision named actors for each operator caller; provider presence-token, heartbeat, and join methods do not persist admin actor metadata. The Mini App uses separate session-authenticated presence routes. |
 | Global provider selection | `admin:provider:manage` when enforcement is enabled | Bot `/provider` now passes the Telegram actor ID and selects that user's named token when configured. Shared fallback remains for compatibility while enforcement is disabled; changing a provider still runs the existing activation preflight. |
 | Caller-flag writes | `admin:caller-flags:manage` when enforcement is enabled | Bot `commands/callerFlags.js` now selects the mapped Telegram actor token; the API records the authenticated named actor as `updated_by`. Shared fallback remains while scope enforcement is disabled. |
+| Runtime persona CRUD | `admin:personas:manage` when enforcement is enabled | Existing Bot Persona Studio selects the mapped Telegram actor token for writes; API create/update actor fields derive from authenticated token identity. Provision intended actor scopes before enabling enforcement. |
 | Inbound default-script changes | `admin:inbound:script-manage` when enforcement is enabled | Bot Scripts flow passes the Telegram actor ID through the scripts API helper, which selects the mapped named token when present. Shared fallback remains while enforcement is disabled. |
 | Call-script CRUD/clone | `admin:call-scripts:manage` when enforcement is enabled | Bot Scripts passes its Telegram actor ID for create, update, delete, and clone. The API records the authenticated named actor in version history for create/update/clone operations. |
 | Call-script rollback | `admin:call-scripts:rollback` when enforcement is enabled | The Bot passes its Telegram actor ID through the confirmed rollback flow and selects the mapped named token when configured. |
