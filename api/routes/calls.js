@@ -2718,6 +2718,8 @@ module.exports = {
   __testables: {
     createOutboundCallHandler,
     createUpdateCallbackTaskStatusHandler,
+    createListCallbackTasksHandler,
+    createListReviewCasesHandler,
     createGetCallDetailsHandler,
     createGetCallTimelineHandler,
     createGetSpekoRecordingHandler,

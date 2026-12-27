@@ -4,6 +4,7 @@ const { escapeMarkdown, buildLine, sendEphemeral, buildMainMenuReplyMarkup } = r
 const { getAccessProfile, getDeniedAuditSummary } = require('../utils/capabilities');
 const { getDeadLetterStatusFields } = require('../utils/deadLetterStatus');
 const { getProviderStatusFields } = require('../utils/providerStatus');
+const { listCallbackTasks, listReviewCases } = require('../utils/operatorQueueApi');
 const { buildCallbackData } = require('../utils/actions');
 const {
     getOperatorReadiness,
@@ -359,10 +360,8 @@ async function handleCallbackTasksCommand(ctx) {
 
         await sendEphemeral(ctx, '📞 Loading callback tasks...');
 
-        const response = await httpClient.get(null, `${config.apiUrl}/api/callback-tasks?limit=10`, {
-            timeout: 15000
-        });
-        const callbackTasks = getArrayPayload(response, 'callback_tasks');
+        const response = await listCallbackTasks(httpClient, config.apiUrl);
+        const callbackTasks = Array.isArray(response.callback_tasks) ? response.callback_tasks : [];
 
         let message = '📞 *Callback Tasks*\n\n';
         if (!callbackTasks.length) {
@@ -390,10 +389,8 @@ async function handleReviewCasesCommand(ctx) {
 
         await sendEphemeral(ctx, '🗂️ Loading review cases...');
 
-        const response = await httpClient.get(null, `${config.apiUrl}/api/review-cases?limit=10`, {
-            timeout: 15000
-        });
-        const reviewCases = getArrayPayload(response, 'review_cases');
+        const response = await listReviewCases(httpClient, config.apiUrl);
+        const reviewCases = Array.isArray(response.review_cases) ? response.review_cases : [];
 
         let message = '🗂️ *Review Cases*\n\n';
         if (!reviewCases.length) {
@@ -424,7 +421,7 @@ async function handleDomainStatsCommand(ctx) {
         const response = await httpClient.get(null, `${config.apiUrl}/api/calls?limit=20`, {
             timeout: 15000
         });
-        const calls = getArrayPayload(response, 'calls');
+        const calls = Array.isArray(response.data?.calls) ? response.data.calls : [];
         const topDispositions = summarizeDispositionCounts(calls);
         const recentOutcomes = calls
             .filter((call) => call?.call_disposition || call?.call_disposition_label)

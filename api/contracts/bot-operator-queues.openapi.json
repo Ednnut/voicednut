@@ -1,0 +1,95 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot operator queue read API",
+    "version": "snapshot",
+    "description": "Contract snapshot for existing callback-task and review-case reads used by the Telegram Bot. Routes remain unversioned and require the API HMAC signature or administrator token."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/callback-tasks": {
+      "get": {
+        "operationId": "listCallbackTasks",
+        "summary": "List scheduled callback tasks",
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["pending", "running", "completed", "failed"] } }
+        ],
+        "responses": {
+          "200": { "description": "Callback task rows.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallbackTasksResponse" } } } },
+          "400": { "description": "Invalid callback task status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Callback task storage unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/review-cases": {
+      "get": {
+        "operationId": "listReviewCases",
+        "summary": "List call review cases",
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["open", "in_progress", "resolved", "closed"] } }
+        ],
+        "responses": {
+          "200": { "description": "Review case rows.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReviewCasesResponse" } } } },
+          "400": { "description": "Invalid review case status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Review case storage unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "apiHmacSignature": { "type": "apiKey", "in": "header", "name": "x-api-signature" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "CallbackTask": {
+        "type": "object",
+        "required": ["id", "type", "status", "run_at", "attempts", "last_error", "source_call_sid", "phone_number", "user_chat_id", "created_at", "updated_at", "completed_at", "payload"],
+        "properties": {
+          "id": { "type": ["integer", "string"] },
+          "type": { "type": "string", "const": "callback_call" },
+          "status": { "type": "string", "enum": ["pending", "running", "completed", "failed"] },
+          "run_at": { "type": ["string", "null"] },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "last_error": { "type": ["string", "null"] },
+          "source_call_sid": { "type": ["string", "null"] },
+          "phone_number": { "type": ["string", "null"] },
+          "user_chat_id": { "type": ["integer", "string", "null"] },
+          "created_at": { "type": ["string", "null"] },
+          "updated_at": { "type": ["string", "null"] },
+          "completed_at": { "type": ["string", "null"] },
+          "payload": { "type": "object", "additionalProperties": true }
+        },
+        "additionalProperties": false
+      },
+      "CallbackTasksResponse": { "type": "object", "required": ["success", "callback_tasks"], "properties": { "success": { "const": true }, "callback_tasks": { "type": "array", "items": { "$ref": "#/components/schemas/CallbackTask" } } }, "additionalProperties": false },
+      "ReviewCase": {
+        "type": "object",
+        "required": ["id", "call_sid", "phone_number", "requested_action", "reason", "notes", "source", "status", "created_by", "metadata", "created_at", "updated_at", "resolved_at"],
+        "properties": {
+          "id": { "type": ["integer", "string"] },
+          "call_sid": { "type": ["string", "null"] },
+          "phone_number": { "type": ["string", "null"] },
+          "requested_action": { "type": ["string", "null"] },
+          "reason": { "type": ["string", "null"] },
+          "notes": { "type": ["string", "null"] },
+          "source": { "type": ["string", "null"] },
+          "status": { "type": "string", "enum": ["open", "in_progress", "resolved", "closed"] },
+          "created_by": { "type": ["string", "null"] },
+          "metadata": { "type": ["object", "null"], "additionalProperties": true },
+          "created_at": { "type": ["string", "null"] },
+          "updated_at": { "type": ["string", "null"] },
+          "resolved_at": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "ReviewCasesResponse": { "type": "object", "required": ["success", "review_cases"], "properties": { "success": { "const": true }, "review_cases": { "type": "array", "items": { "$ref": "#/components/schemas/ReviewCase" } } }, "additionalProperties": false }
+    }
+  }
+}
