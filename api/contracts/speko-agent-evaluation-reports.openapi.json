@@ -1,0 +1,57 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO agent evaluation reports API",
+    "version": "1.0.0",
+    "description": "Read-only, paginated operator-attested SPEKO evaluation reports. These rows are explicitly unverified provider evidence."
+  },
+  "paths": {
+    "/admin/speko/agents/{agentId}/evaluation-reports": {
+      "get": {
+        "operationId": "listSpekoAgentEvaluationReports",
+        "summary": "List evaluation report history for one SPEKO agent",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } },
+          { "name": "cursor", "in": "query", "required": false, "description": "Numeric offset cursor, from 0 through 5000.", "schema": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0 } },
+          { "name": "version_number", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } }
+        ],
+        "responses": {
+          "200": { "description": "Operator-attested report history page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentEvaluationReportsResponse" } } } },
+          "400": { "description": "Invalid agent, paging, or version filter", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Evaluation history could not be read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "503": { "description": "Evaluation store is unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoAgentEvaluationReportsResponse": {
+        "type": "object", "required": ["success", "reports", "next_cursor"],
+        "properties": {
+          "success": { "const": true },
+          "reports": { "type": "array", "maxItems": 50, "items": { "$ref": "#/components/schemas/SpekoAgentEvaluationReport" } },
+          "next_cursor": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      },
+      "SpekoAgentEvaluationReport": {
+        "type": "object",
+        "required": ["report_id", "agent_id", "target", "version_number", "outcome", "source", "reported_at", "verified_by_speko", "provenance", "verification_status", "suite_id", "run_id", "test_case_ids"],
+        "properties": {
+          "report_id": { "type": "string" }, "agent_id": { "type": "string" }, "target": { "type": "string" },
+          "version_number": { "type": ["number", "null"] }, "outcome": { "type": "string" }, "source": { "type": "string" },
+          "reported_at": { "type": ["string", "null"] }, "verified_by_speko": { "const": false },
+          "provenance": { "const": "operator_attested" }, "verification_status": { "const": "unverified" },
+          "suite_id": {}, "run_id": {}, "test_case_ids": { "type": "array", "items": {} }
+        },
+        "additionalProperties": false
+      },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}

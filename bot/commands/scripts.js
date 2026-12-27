@@ -41,6 +41,7 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 /** @typedef {import('../contracts/generated/spekoAgentOperations').components['schemas']['SpekoAgentOperationsResponse']} SpekoAgentOperationsResponse */
 /** @typedef {import('../contracts/generated/spekoAgentLifecycleAudit').components['schemas']['SpekoAgentLifecycleAuditResponse']} SpekoAgentLifecycleAuditResponse */
 /** @typedef {import('../contracts/generated/spekoAgentWorkflow').components['schemas']['SpekoAgentWorkflowResponse']} SpekoAgentWorkflowResponse */
+/** @typedef {import('../contracts/generated/spekoAgentEvaluationReports').components['schemas']['SpekoAgentEvaluationReportsResponse']} SpekoAgentEvaluationReportsResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1666,16 +1667,20 @@ async function fetchSpekoRouterModels(kind) {
 }
 
 async function fetchSpekoAgentEvaluationReports(agentId, versionNumber) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoAgentEvaluationReportsResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/evaluation-reports`,
     params: versionNumber ? { version_number: versionNumber, limit: 10 } : { limit: 10 },
-  });
+  }));
+  if (!Array.isArray(data?.reports)) {
+    throw new Error('Speko returned an invalid evaluation report list.');
+  }
   return data.reports;
 }
 
+/** @returns {Promise<SpekoAgentEvaluationReportsResponse>} */
 async function fetchSpekoAgentEvaluationReportPage(agentId, versionNumber, cursor = null) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoAgentEvaluationReportsResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: `/admin/speko/agents/${encodeURIComponent(agentId)}/evaluation-reports`,
     params: {
@@ -1683,7 +1688,7 @@ async function fetchSpekoAgentEvaluationReportPage(agentId, versionNumber, curso
       limit: 50,
       ...(cursor !== null ? { cursor } : {}),
     },
-  });
+  }));
   if (!Array.isArray(data?.reports)
     || (data.next_cursor !== null && typeof data.next_cursor !== 'string')) {
     throw new Error('Speko returned an invalid evaluation report page.');
