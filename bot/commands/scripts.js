@@ -43,6 +43,7 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 /** @typedef {import('../contracts/generated/spekoAgentWorkflow').components['schemas']['SpekoAgentWorkflowResponse']} SpekoAgentWorkflowResponse */
 /** @typedef {import('../contracts/generated/spekoAgentEvaluationReports').components['schemas']['SpekoAgentEvaluationReportsResponse']} SpekoAgentEvaluationReportsResponse */
 /** @typedef {import('../contracts/generated/spekoAgentTools').components['schemas']['SpekoAgentToolsResponse']} SpekoAgentToolsResponse */
+/** @typedef {import('../contracts/generated/spekoKnowledgeBases').components['schemas']['SpekoKnowledgeBasesResponse']} SpekoKnowledgeBasesResponse */
 const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
@@ -1774,11 +1775,14 @@ async function recordSpekoAgentEvaluationReport(agentId, payload, telegramUserId
 }
 
 async function fetchSpekoAgentKnowledgeBases(agentId) {
-  const data = await scriptsApiRequest({
+  const data = /** @type {SpekoKnowledgeBasesResponse} */ (await scriptsApiRequest({
     method: 'get',
     url: '/admin/speko/knowledge-bases',
     params: { agentId },
-  });
+  }));
+  if (!Array.isArray(data?.knowledge_bases)) {
+    throw new Error('Speko returned an invalid knowledge-base list.');
+  }
   return data.knowledge_bases;
 }
 

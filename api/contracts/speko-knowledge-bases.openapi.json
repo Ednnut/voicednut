@@ -1,0 +1,46 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut SPEKO knowledge base list API",
+    "version": "1.0.0",
+    "description": "Read-only SPEKO knowledge-base list matching the installed @spekoai/sdk 0.5.7 KnowledgeBaseRow contract."
+  },
+  "paths": {
+    "/admin/speko/knowledge-bases": {
+      "get": {
+        "operationId": "listSpekoKnowledgeBases",
+        "summary": "List SPEKO knowledge bases, optionally scoped to an agent",
+        "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "agentId", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Knowledge-base rows", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoKnowledgeBasesResponse" } } } },
+          "401": { "description": "Missing or invalid administrator token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "502": { "description": "Provider knowledge-base list could not be read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "AdminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "SpekoKnowledgeBasesResponse": {
+        "type": "object", "required": ["success", "knowledge_bases"],
+        "properties": { "success": { "const": true }, "knowledge_bases": { "type": "array", "items": { "$ref": "#/components/schemas/SpekoKnowledgeBase" } } },
+        "additionalProperties": false
+      },
+      "SpekoKnowledgeBase": {
+        "type": "object", "required": ["id", "organizationId", "agentId", "name", "description", "embeddingModel", "documentCount", "chunkCount", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string" }, "organizationId": { "type": "string" }, "agentId": { "type": "string" },
+          "name": { "type": "string" }, "description": { "type": ["string", "null"] }, "embeddingModel": { "type": "string" },
+          "documentCount": { "type": "integer" }, "chunkCount": { "type": "integer" },
+          "createdAt": { "type": "string", "format": "date-time" }, "updatedAt": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": false
+      },
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true }
+    }
+  }
+}
