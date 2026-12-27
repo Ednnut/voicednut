@@ -70,6 +70,8 @@ const {
   resetSession,
   OperationCancelledError,
 } = require("./utils/sessionState");
+const { database } = require("./db/db");
+const { createEncryptedConversationStorageAdapter } = require("./utils/conversationStorage");
 
 // Bot initialization
 const token = config.botToken;
@@ -95,7 +97,10 @@ function wrapConversation(handler, name) {
 }
 
 // IMPORTANT: Add session middleware BEFORE conversations
-bot.use(session({ initial: initialSessionState }));
+const conversationStorage = createEncryptedConversationStorageAdapter(database, {
+  secret: config.apiAuth.hmacSecret,
+});
+bot.use(session({ initial: initialSessionState, storage: conversationStorage }));
 
 // Ensure every update touches a session object
 bot.use(async (ctx, next) => {

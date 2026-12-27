@@ -7,7 +7,7 @@
     "start": "node .",
     "dev": "nodemon .",
     "setup": "node setup-env.js",
-    "test": "node tests/callCommand.test.js && node tests/agentFlows.test.js && node tests/apiCommand.test.js && node tests/operatorReadinessApi.test.js && node tests/operatorReadinessContract.test.js && node tests/callTimelineApi.test.js && node tests/callLogApi.test.js && node tests/spekoToolReadinessApi.test.js && node tests/operatorProviderApi.test.js && node tests/commandContracts.test.js"
+    "test": "node tests/callCommand.test.js && node tests/agentFlows.test.js && node tests/apiCommand.test.js && node tests/operatorReadinessApi.test.js && node tests/operatorReadinessContract.test.js && node tests/callTimelineApi.test.js && node tests/callLogApi.test.js && node tests/spekoToolReadinessApi.test.js && node tests/operatorProviderApi.test.js && node tests/commandContracts.test.js && node tests/conversationStorage.test.js"
   },
   "dependencies": {
     "@grammyjs/conversations": "^1.2.0",

@@ -345,6 +345,7 @@ function getLatestScriptVersion(scriptId, scriptType) {
 }
 
 module.exports = {
+  database: db,
   getUser, addUser, getUserList, promoteUser, removeUser,
   isAdmin, expireInactiveUsers,
   getPendingCallAttempt, savePendingCallAttempt, clearPendingCallAttempt, resolvePendingCallAttempt,

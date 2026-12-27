@@ -2,7 +2,9 @@
 
 **Snapshot: 2026-12-27 (status refresh; older per-workstream checks retain their dates).** This status file supplements [`../master.md`](../master.md); release labels are sequencing guidance, not launch approval. Continue in small independently testable increments. Do not activate customer calls, billing, or tools until their listed gates pass.
 
-## Progress refresh — 2026-12-26
+## Progress refresh — 2026-12-27
+
+- Phase 8: grammY conversation checkpoints now persist in SQLite across Bot restarts through the installed grammY session storage adapter. Only the conversation checkpoint is stored; it is AES-256-GCM encrypted with a purpose-derived key from the existing API HMAC secret, the Telegram session key is HMAC-digested, and rows expire after 24 hours. Focused tests cover restart persistence, isolation, omitted non-conversation session fields, expiry, tampering, and removal. Rotating the API HMAC secret invalidates existing checkpoints; a checkpoint that expires or fails authentication restarts the conversation. Independent Bot/Mini App release and rollback proof remains open.
 
 - This continuation hardened `cleanupOldRecords()` input handling and bound all retention intervals; stale uncertain outbound-call idempotency rows are retained until explicit reconciliation/completion. The SQLite retention regression, payment-state policy characterization, and existing Twilio boundary suites pass **6 tests** together. The full API package run exited 255 in this sandbox after test servers repeatedly failed with `listen EPERM` on `0.0.0.0`, causing cascading Supertest failures; package-wide status is therefore unverified here.
 - Phase 10: extracted payment state normalization and transition rules from `Digit.js` into a pure policy module, leaving persistence and side effects in the service. Focused policy and adapter checks pass; no payment operation was made.
