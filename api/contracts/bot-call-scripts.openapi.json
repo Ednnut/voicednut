@@ -1,0 +1,86 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot call script read API",
+    "version": "snapshot",
+    "description": "Contract snapshot for the existing Bot call-script list and detail reads. Routes remain unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/call-scripts": {
+      "get": {
+        "operationId": "listCallScriptsForBot",
+        "summary": "List call scripts for Bot selection",
+        "security": [{ "adminToken": [] }],
+        "responses": {
+          "200": { "description": "Available call scripts.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallScriptListResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    },
+    "/api/call-scripts/{id}": {
+      "get": {
+        "operationId": "getCallScriptForBot",
+        "summary": "Get a selected call script",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "number" } }
+        ],
+        "responses": {
+          "200": { "description": "The requested call script.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallScriptDetailResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "responses": {
+      "BadRequest": { "description": "Invalid call-script query or identifier.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "NotFound": { "description": "Call script does not exist.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServerError": { "description": "Call-script read failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "CallScriptListItem": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "name": { "type": "string" },
+          "description": { "type": ["string", "null"] },
+          "flow_type": { "type": ["string", "null"] },
+          "flow_types": { "type": "array", "items": { "type": "string" } },
+          "lifecycle": { "type": "object", "additionalProperties": true }
+        },
+        "additionalProperties": true
+      },
+      "CallScriptDetail": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "name": { "type": "string" },
+          "description": { "type": ["string", "null"] },
+          "first_message": { "type": ["string", "null"] },
+          "prompt": { "type": ["string", "null"] },
+          "persona_config": { "type": ["object", "null"], "additionalProperties": true },
+          "business_id": { "type": ["string", "integer", "null"] },
+          "voice_model": { "type": ["string", "null"] },
+          "speko_agent_id": { "type": ["string", "null"] },
+          "speko_agent_version": { "type": ["string", "integer", "null"] },
+          "flow_type": { "type": ["string", "null"] },
+          "flow_types": { "type": "array", "items": { "type": "string" } },
+          "lifecycle": { "type": "object", "additionalProperties": true }
+        },
+        "additionalProperties": true
+      },
+      "CallScriptListResponse": { "type": "object", "required": ["success", "scripts"], "properties": { "success": { "const": true }, "scripts": { "type": "array", "items": { "$ref": "#/components/schemas/CallScriptListItem" } } }, "additionalProperties": true },
+      "CallScriptDetailResponse": { "type": "object", "required": ["success", "script"], "properties": { "success": { "const": true }, "script": { "$ref": "#/components/schemas/CallScriptDetail" } }, "additionalProperties": true }
+    }
+  }
+}

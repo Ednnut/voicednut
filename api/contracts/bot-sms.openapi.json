@@ -7,6 +7,19 @@
   },
   "servers": [{ "url": "/" }],
   "paths": {
+    "/api/sms/conversation/{phone}": {
+      "get": {
+        "operationId": "getActiveSmsConversation",
+        "summary": "Read a currently active in-memory SMS conversation",
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
+        "parameters": [{ "name": "phone", "in": "path", "required": true, "schema": { "type": "string", "minLength": 6, "maxLength": 21, "pattern": "^\\+?[1-9]\\d{5,19}$" } }],
+        "responses": {
+          "200": { "description": "Active conversation, or null when the number has no in-memory session.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActiveSmsConversationResponse" } } } },
+          "400": { "description": "Phone number is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "503": { "description": "Active conversation is unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
     "/api/sms/status/{messageSid}": {
       "get": {
         "operationId": "getSmsStatus",
@@ -33,6 +46,22 @@
         "responses": {
           "200": { "description": "Recent SMS messages and request bounds.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RecentSmsResponse" } } } },
           "500": { "description": "SMS history unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/sms/messages/conversation/{phone}": {
+      "get": {
+        "operationId": "getStoredSmsConversation",
+        "summary": "Read recent stored SMS messages for a phone number",
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
+        "parameters": [
+          { "name": "phone", "in": "path", "required": true, "schema": { "type": "string", "minLength": 6, "maxLength": 21, "pattern": "^\\+?[1-9]\\d{5,19}$" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } }
+        ],
+        "responses": {
+          "200": { "description": "Stored SMS messages for the requested phone number.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SmsConversationResponse" } } } },
+          "400": { "description": "Phone number is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "Stored SMS conversation is unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
     },
@@ -94,8 +123,22 @@
         },
         "additionalProperties": true
       },
+      "ActiveSmsConversationMessage": {
+        "type": "object",
+        "required": ["role", "content", "timestamp"],
+        "properties": { "role": { "type": "string" }, "content": { "type": "string" }, "timestamp": { "type": ["string", "null"] } },
+        "additionalProperties": false
+      },
+      "ActiveSmsConversation": {
+        "type": "object",
+        "required": ["phone", "messages", "created_at", "last_activity"],
+        "properties": { "phone": { "type": "string" }, "messages": { "type": "array", "items": { "$ref": "#/components/schemas/ActiveSmsConversationMessage" } }, "created_at": { "type": ["string", "null"] }, "last_activity": { "type": ["string", "null"] } },
+        "additionalProperties": false
+      },
+      "ActiveSmsConversationResponse": { "type": "object", "required": ["success", "conversation"], "properties": { "success": { "const": true }, "conversation": { "oneOf": [{ "$ref": "#/components/schemas/ActiveSmsConversation" }, { "type": "null" }] } }, "additionalProperties": false },
       "SmsStatusResponse": { "type": "object", "required": ["success", "message"], "properties": { "success": { "const": true }, "message": { "$ref": "#/components/schemas/SmsMessage" } }, "additionalProperties": true },
       "RecentSmsResponse": { "type": "object", "required": ["success", "messages", "count", "limit", "offset"], "properties": { "success": { "const": true }, "messages": { "type": "array", "items": { "$ref": "#/components/schemas/SmsMessage" } }, "count": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 }, "offset": { "type": "integer", "minimum": 0 } }, "additionalProperties": true },
+      "SmsConversationResponse": { "type": "object", "required": ["success", "phone", "messages", "message_count"], "properties": { "success": { "const": true }, "phone": { "type": "string" }, "messages": { "type": "array", "items": { "$ref": "#/components/schemas/SmsMessage" } }, "message_count": { "type": "integer", "minimum": 0 } }, "additionalProperties": true },
       "BulkSmsOperation": { "type": "object", "properties": { "total_recipients": { "type": "integer", "minimum": 0 }, "successful": { "type": "integer", "minimum": 0 }, "failed": { "type": "integer", "minimum": 0 }, "created_at": { "type": ["string", "null"] } }, "additionalProperties": true },
       "BulkSmsSummary": { "type": "object", "required": ["totalOperations", "totalRecipients", "totalSuccessful", "totalFailed", "successRate"], "properties": { "totalOperations": { "type": "integer", "minimum": 0 }, "totalRecipients": { "type": "integer", "minimum": 0 }, "totalSuccessful": { "type": "integer", "minimum": 0 }, "totalFailed": { "type": "integer", "minimum": 0 }, "successRate": { "type": "number", "minimum": 0, "maximum": 100 } }, "additionalProperties": true },
       "BulkSmsStatusResponse": { "type": "object", "required": ["success", "summary", "operations", "time_period_hours"], "properties": { "success": { "const": true }, "summary": { "$ref": "#/components/schemas/BulkSmsSummary" }, "operations": { "type": "array", "items": { "$ref": "#/components/schemas/BulkSmsOperation" } }, "time_period_hours": { "type": "integer", "minimum": 1, "maximum": 720 } }, "additionalProperties": true },

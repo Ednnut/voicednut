@@ -1,0 +1,49 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot SPEKO agent catalog API",
+    "version": "snapshot",
+    "description": "Contract snapshot for the read-only SPEKO agent catalog used by call setup."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/speko/agents": {
+      "get": {
+        "operationId": "listSpekoAgentsForCallSetup",
+        "summary": "List available SPEKO agents",
+        "security": [{ "adminToken": [] }],
+        "responses": {
+          "200": { "description": "Available agents and the configured default when it is present in the result.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoAgentCatalogResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "502": { "$ref": "#/components/responses/ProviderUnavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "responses": {
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ProviderUnavailable": { "description": "SPEKO agent catalog is unavailable or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "SpekoAgent": {
+        "type": "object",
+        "required": ["id"],
+        "properties": { "id": { "type": ["string", "integer"] }, "name": { "type": ["string", "null"] } },
+        "additionalProperties": true
+      },
+      "SpekoAgentCatalogResponse": {
+        "type": "object",
+        "required": ["success", "agents", "default_agent_id"],
+        "properties": {
+          "success": { "const": true },
+          "agents": { "type": "array", "items": { "$ref": "#/components/schemas/SpekoAgent" } },
+          "default_agent_id": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

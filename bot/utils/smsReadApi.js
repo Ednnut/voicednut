@@ -2,6 +2,8 @@
 
 /** @typedef {import('../contracts/generated/botSms').components['schemas']['SmsStatusResponse']} SmsStatusResponse */
 /** @typedef {import('../contracts/generated/botSms').components['schemas']['RecentSmsResponse']} RecentSmsResponse */
+/** @typedef {import('../contracts/generated/botSms').components['schemas']['SmsConversationResponse']} SmsConversationResponse */
+/** @typedef {import('../contracts/generated/botSms').components['schemas']['ActiveSmsConversationResponse']} ActiveSmsConversationResponse */
 /** @typedef {import('../contracts/generated/botSms').components['schemas']['BulkSmsStatusResponse']} BulkSmsStatusResponse */
 /** @typedef {import('../contracts/generated/botSms').components['schemas']['SmsStatsResponse']} SmsStatsResponse */
 /** @typedef {import('../contracts/generated/botSms').components['schemas']['SmsDatabaseStatsResponse']} SmsDatabaseStatsResponse */
@@ -17,6 +19,18 @@ async function getSmsStatus(transport, apiUrl, messageSid) {
 async function listRecentSmsMessages(transport, apiUrl, limit) {
   const response = await transport.get(null, `${apiUrl}/api/sms/messages/recent`, { params: { limit }, timeout: 10000 });
   return /** @type {RecentSmsResponse} */ (response.data);
+}
+
+/** @param {SmsReadTransport} transport @param {string} apiUrl @param {string} phone @returns {Promise<SmsConversationResponse>} */
+async function getStoredSmsConversation(transport, apiUrl, phone) {
+  const response = await transport.get(null, `${apiUrl}/api/sms/messages/conversation/${encodeURIComponent(phone)}`, { timeout: 15000 });
+  return /** @type {SmsConversationResponse} */ (response.data);
+}
+
+/** @param {SmsReadTransport} transport @param {string} apiUrl @param {string} phone @returns {Promise<ActiveSmsConversationResponse>} */
+async function getActiveSmsConversation(transport, apiUrl, phone) {
+  const response = await transport.get(null, `${apiUrl}/api/sms/conversation/${encodeURIComponent(phone)}`, { timeout: 15000 });
+  return /** @type {ActiveSmsConversationResponse} */ (response.data);
 }
 
 /** @param {SmsReadTransport} transport @param {string} apiUrl @param {{ limit: number, hours: number }} params @returns {Promise<BulkSmsStatusResponse>} */
@@ -37,4 +51,4 @@ async function getSmsDatabaseStats(transport, apiUrl, timeout = 10000) {
   return /** @type {SmsDatabaseStatsResponse} */ (response.data);
 }
 
-module.exports = { getSmsStatus, listRecentSmsMessages, getBulkSmsStatus, getSmsServiceStats, getSmsDatabaseStats };
+module.exports = { getSmsStatus, listRecentSmsMessages, getStoredSmsConversation, getActiveSmsConversation, getBulkSmsStatus, getSmsServiceStats, getSmsDatabaseStats };

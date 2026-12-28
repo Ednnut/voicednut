@@ -1,6 +1,8 @@
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
-const { getSmsStatus, listRecentSmsMessages, getBulkSmsStatus, getSmsServiceStats, getSmsDatabaseStats } = require('../utils/smsReadApi');
+const { getSmsStatus, listRecentSmsMessages, getStoredSmsConversation, getActiveSmsConversation, getBulkSmsStatus, getSmsServiceStats, getSmsDatabaseStats } = require('../utils/smsReadApi');
+const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
+const { getSmsScript, listSmsScripts } = require('../utils/smsScriptsReadApi');
 const { InlineKeyboard } = require('grammy');
 const {
     startOperation,
@@ -354,15 +356,11 @@ async function fetchBulkSmsStatus(ctx, { limit = 10, hours = 24 } = {}) {
 }
 
 async function fetchSmsProviderStatus() {
-    const response = await httpClient.get(null, `${config.apiUrl}/admin/provider`, {
-        params: { channel: 'sms' },
-        timeout: 10000,
-        headers: {
-            'x-admin-token': config.admin.apiToken,
-            'Content-Type': 'application/json'
-        }
-    });
-    return response.data || {};
+    const status = await getOperatorProviderStatus(httpClient, config.apiUrl, {
+        'x-admin-token': config.admin.apiToken,
+        'Content-Type': 'application/json'
+    }, { channel: 'sms' });
+    return status || {};
 }
 
 async function sendBulkSmsPreflightCard(ctx) {
@@ -645,6 +643,9 @@ async function smsFlow(conversation, ctx) {
             release();
         }
     };
+    const scriptReadTransport = {
+        get: (_ctx, url, options) => guardedGet(url, options),
+    };
 
     try {
         ensureActive();
@@ -810,9 +811,7 @@ How comfortable is the recipient with technical details?`,
         // Fetch available scripts
         let scriptChoices = [];
         try {
-            const scriptResponse = await guardedGet(`${config.apiUrl}/api/sms/scripts`, {
-                params: { include_builtins: true, detailed: true }
-            });
+            const scriptResponse = await listSmsScripts(scriptReadTransport, config.apiUrl);
 
             const builtinScripts = (scriptResponse.data.builtin || []).map((script) => ({
                 id: script.name,
@@ -879,9 +878,7 @@ Tap an option below to continue.`;
             scriptName = scriptSelection.id;
 
             try {
-                const scriptResponse = await guardedGet(`${config.apiUrl}/api/sms/scripts/${scriptName}`, {
-                    params: { detailed: true }
-                });
+                const scriptResponse = await getSmsScript(scriptReadTransport, config.apiUrl, scriptName);
 
                 const scriptPayload = scriptResponse.data.script;
                 let scriptText = scriptPayload?.content || '';
@@ -1377,14 +1374,10 @@ async function viewSmsConversation(ctx, phoneNumber) {
         console.log('Fetching SMS conversation');
         
         // First try to get conversation from SMS service (in-memory)
-        const response = await httpClient.get(
-            null,
-            `${config.apiUrl}/api/sms/conversation/${encodeURIComponent(phoneNumber)}`,
-            { timeout: 15000 }
-        );
+        const response = await getActiveSmsConversation(httpClient, config.apiUrl, phoneNumber);
 
-        if (response.data.success && response.data.conversation) {
-            const conversation = response.data.conversation;
+        if (response.success && response.conversation) {
+            const conversation = response.conversation;
             const messages = conversation.messages;
 
             let conversationText =
@@ -1429,11 +1422,7 @@ async function viewSmsConversation(ctx, phoneNumber) {
 async function viewStoredSmsConversation(ctx, phoneNumber) {
     try {
         // Call API endpoint to get stored SMS messages from database
-        const response = await httpClient.get(
-            null,
-            `${config.apiUrl}/api/sms/messages/conversation/${encodeURIComponent(phoneNumber)}`,
-            { timeout: 15000 }
-        );
+        const response = { data: await getStoredSmsConversation(httpClient, config.apiUrl, phoneNumber) };
 
         if (response.data.success && response.data.messages.length > 0) {
             const messages = response.data.messages;

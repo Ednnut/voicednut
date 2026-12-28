@@ -1,5 +1,7 @@
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
+const { getProviderPreflight } = require('../utils/providerPreflightApi');
+const { getSpekoSupportReference } = require('../utils/spekoSupportReferenceApi');
 const { InlineKeyboard } = require('grammy');
 const { buildLine, section, escapeMarkdown, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
@@ -141,19 +143,12 @@ async function spekoSupportReferenceFlow(conversation, ctx) {
             return;
         }
 
-        const response = await httpClient.get(
-            null,
-            `${config.apiUrl}/admin/speko/support-references/${encodeURIComponent(reference)}`,
-            {
-                timeout: 10000,
-                headers: {
-                    [ADMIN_HEADER_NAME]: config.admin.apiToken,
-                    'Content-Type': 'application/json',
-                },
-            },
-        );
+        const response = await getSpekoSupportReference(httpClient, config.apiUrl, reference, {
+            [ADMIN_HEADER_NAME]: config.admin.apiToken,
+            'Content-Type': 'application/json',
+        });
         ensureActive();
-        await ctx.reply(formatSpekoSupportReference(response.data, reference));
+        await ctx.reply(formatSpekoSupportReference(response, reference));
     } catch (error) {
         if (error?.name === 'OperationCancelledError' || error?.name === 'AbortError') return;
         if (error.response?.status === 401 || error.response?.status === 403) {
@@ -317,10 +312,11 @@ async function renderProviderConfirm(ctx, requestedProvider) {
         let preflightNotice = null;
         if (callReady === null) {
             try {
-                const preflight = await httpClient.get(null, `${config.apiUrl}/admin/provider/preflight`, {
+                const preflight = await getProviderPreflight(httpClient, null, config.apiUrl, {
+                    channel: 'call', provider: normalized, network: 1,
+                }, {
                     timeout: 20000,
                     headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
-                    params: { channel: 'call', provider: normalized, network: 1 },
                 });
                 callReady = preflight.data?.success === true;
                 preflightNotice = callReady

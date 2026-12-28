@@ -1,0 +1,70 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot email message read API",
+    "version": "snapshot",
+    "description": "Contract snapshot for the existing Bot email message timeline read. The route remains unversioned."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/email/messages/{id}": {
+      "get": {
+        "operationId": "getEmailMessageTimeline",
+        "summary": "Get an email message and its delivery events",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } }
+        ],
+        "responses": {
+          "200": { "description": "The normalized email message and its event timeline.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EmailMessageTimelineResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Email message not found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiHmac": { "type": "apiKey", "in": "header", "name": "x-api-signature", "description": "HMAC signature; the x-api-timestamp header must also be sent." },
+      "ApiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "responses": {
+      "BadRequest": { "description": "The message identifier is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Unauthorized": { "description": "Outbound authorization is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServerError": { "description": "The email message read failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "EmailMessage": {
+        "type": "object",
+        "properties": {
+          "message_id": { "type": "string" },
+          "status": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "EmailEvent": {
+        "type": "object",
+        "properties": {
+          "event_type": { "type": "string" },
+          "timestamp": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "EmailMessageTimelineResponse": {
+        "type": "object",
+        "required": ["success", "message", "events"],
+        "properties": {
+          "success": { "const": true },
+          "message": { "$ref": "#/components/schemas/EmailMessage" },
+          "events": { "type": "array", "items": { "$ref": "#/components/schemas/EmailEvent" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

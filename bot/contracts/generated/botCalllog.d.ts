@@ -91,6 +91,10 @@ export interface components {
             provider?: string | null;
             transcript_count?: number;
             matching_text?: string | null;
+            call_disposition?: string | null;
+            call_disposition_label?: string | null;
+            call_disposition_source?: string | null;
+            call_disposition_updated_at?: string | null;
         } & {
             [key: string]: unknown;
         };

@@ -6,6 +6,8 @@ const { getDeadLetterStatusFields } = require('../utils/deadLetterStatus');
 const { getProviderStatusFields } = require('../utils/providerStatus');
 const { listCallbackTasks, listReviewCases } = require('../utils/operatorQueueApi');
 const { listProviderWebhookInbox } = require('../utils/providerWebhookInboxApi');
+const { getPublicHealth } = require('../utils/healthReadApi');
+const { getRecentCalls } = require('../utils/callLogApi');
 const { buildCallbackData } = require('../utils/actions');
 const {
     getOperatorReadiness,
@@ -329,16 +331,8 @@ async function handleHealthCommand(ctx) {
         const startTime = Date.now();
 
         try {
-            const response = await httpClient.get(null, `${config.apiUrl}/health`, {
-                timeout: 8000,
-                headers: {
-                    'Accept': 'application/json',
-                    'Content-Type': 'application/json'
-                }
-            });
+            const health = await getPublicHealth(httpClient, config.apiUrl);
             const responseTime = Date.now() - startTime;
-
-            const health = response.data;
 
             let message = `🏥 *Health Check*\n\n`;
             message += `🤖 Bot: ✅ Responsive\n`;
@@ -438,10 +432,8 @@ async function handleDomainStatsCommand(ctx) {
 
         await sendEphemeral(ctx, '📊 Loading recent domain outcomes...');
 
-        const response = await httpClient.get(null, `${config.apiUrl}/api/calls?limit=20`, {
-            timeout: 15000
-        });
-        const calls = Array.isArray(response.data?.calls) ? response.data.calls : [];
+        const response = await getRecentCalls(httpClient, config.apiUrl);
+        const calls = Array.isArray(response?.calls) ? response.calls : [];
         const topDispositions = summarizeDispositionCounts(calls);
         const recentOutcomes = calls
             .filter((call) => call?.call_disposition || call?.call_disposition_label)

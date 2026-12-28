@@ -1,0 +1,81 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot SPEKO support-reference API",
+    "version": "snapshot",
+    "description": "Contract for the bounded, sanitized support-reference lookup used by the Telegram Bot."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/speko/support-references/{requestId}": {
+      "get": {
+        "operationId": "getSpekoSupportReference",
+        "summary": "Look up calls and webhook events by support reference",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "requestId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[A-Za-z0-9._:-]+$" } }
+        ],
+        "responses": {
+          "200": { "description": "Sanitized bounded support-reference evidence.", "headers": { "Cache-Control": { "schema": { "type": "string", "const": "no-store" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoSupportReferenceResponse" } } } },
+          "400": { "description": "Invalid support reference.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "responses": {
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Unavailable": { "description": "The support-reference store is unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": false },
+      "SpekoSupportCall": {
+        "type": "object",
+        "required": ["call_id", "call_status", "created_at", "session_id", "attempt_status", "attempt_updated_at", "reconciliation"],
+        "properties": {
+          "call_id": { "type": ["string", "null"] },
+          "call_status": { "type": "string" },
+          "created_at": { "type": ["string", "null"], "format": "date-time" },
+          "session_id": { "type": ["string", "null"] },
+          "attempt_status": { "type": "string" },
+          "attempt_updated_at": { "type": ["string", "null"], "format": "date-time" },
+          "reconciliation": { "type": "object", "required": ["status", "attempted_at", "reconciled_at"], "properties": { "status": { "type": "string" }, "attempted_at": { "type": ["string", "null"], "format": "date-time" }, "reconciled_at": { "type": ["string", "null"], "format": "date-time" } }, "additionalProperties": false }
+        },
+        "additionalProperties": false
+      },
+      "SpekoSupportWebhookEvent": {
+        "type": "object",
+        "required": ["event_id", "event_type", "session_id", "status", "attempts", "received_at", "processed_at", "updated_at"],
+        "properties": {
+          "event_id": { "type": ["string", "null"] },
+          "event_type": { "type": "string" },
+          "session_id": { "type": ["string", "null"] },
+          "status": { "type": "string" },
+          "attempts": { "type": "integer", "minimum": 0, "maximum": 1000 },
+          "received_at": { "type": ["string", "null"], "format": "date-time" },
+          "processed_at": { "type": ["string", "null"], "format": "date-time" },
+          "updated_at": { "type": ["string", "null"], "format": "date-time" }
+        },
+        "additionalProperties": false
+      },
+      "SpekoSupportReferenceResponse": {
+        "type": "object",
+        "required": ["success", "request_id", "status", "call_count", "calls", "webhook_event_count", "webhook_events", "truncated"],
+        "properties": {
+          "success": { "const": true },
+          "request_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["complete", "partial", "not_found"] },
+          "call_count": { "type": "integer", "minimum": 0, "maximum": 100000 },
+          "calls": { "type": "array", "maxItems": 5, "items": { "$ref": "#/components/schemas/SpekoSupportCall" } },
+          "webhook_event_count": { "type": "integer", "minimum": 0, "maximum": 100000 },
+          "webhook_events": { "type": "array", "maxItems": 10, "items": { "$ref": "#/components/schemas/SpekoSupportWebhookEvent" } },
+          "truncated": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

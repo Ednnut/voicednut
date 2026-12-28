@@ -1,0 +1,85 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot provider preflight API",
+    "version": "snapshot",
+    "description": "Contract for the existing read-only provider preflight probe used by Bot call setup and provider selection."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/provider/preflight": {
+      "get": {
+        "operationId": "runProviderPreflightProbe",
+        "summary": "Run provider configuration and optional reachability checks",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "channel", "in": "query", "schema": { "type": "string", "enum": ["call", "sms", "email", "payment"] } },
+          { "name": "provider", "in": "query", "schema": { "type": "string" } },
+          { "name": "network", "in": "query", "schema": { "type": "string", "enum": ["0", "1"] } },
+          { "name": "reachability", "in": "query", "schema": { "type": "string", "enum": ["0", "1"] } },
+          { "name": "timeout_ms", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 20000 } }
+        ],
+        "responses": {
+          "200": { "description": "The preflight completed successfully.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderPreflightResponse" } } } },
+          "400": { "description": "The requested channel or provider is unsupported.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderPreflightErrorResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "description": "The preflight completed and found one or more failed checks.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderPreflightResponse" } } } },
+          "500": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "responses": {
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderPreflightErrorResponse" } } } },
+      "ServerError": { "description": "The provider preflight could not be completed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderPreflightErrorResponse" } } } }
+    },
+    "schemas": {
+      "ProviderPreflightCheck": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string" },
+          "ready": { "type": "boolean" },
+          "status": { "type": "string" },
+          "code": { "type": "string" },
+          "reason": { "type": "string" },
+          "suggestedFix": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "ProviderPreflightReport": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "checks": { "type": "array", "items": { "$ref": "#/components/schemas/ProviderPreflightCheck" } }
+        },
+        "additionalProperties": true
+      },
+      "ProviderPreflightResponse": {
+        "type": "object",
+        "required": ["success", "provider", "channel", "report", "summary"],
+        "properties": {
+          "success": { "type": "boolean" },
+          "provider": { "type": "string" },
+          "channel": { "type": "string" },
+          "report": { "$ref": "#/components/schemas/ProviderPreflightReport" },
+          "summary": { "type": "string" }
+        },
+        "additionalProperties": true
+      },
+      "ProviderPreflightErrorResponse": {
+        "type": "object",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "const": false },
+          "error": { "type": "string" },
+          "channel": { "type": "string" },
+          "provider": { "type": "string" },
+          "report": { "$ref": "#/components/schemas/ProviderPreflightReport" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

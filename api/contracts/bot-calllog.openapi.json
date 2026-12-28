@@ -92,7 +92,11 @@
           "phone_number": { "type": ["string", "null"] },
           "provider": { "type": ["string", "null"] },
           "transcript_count": { "type": "integer", "minimum": 0 },
-          "matching_text": { "type": ["string", "null"] }
+          "matching_text": { "type": ["string", "null"] },
+          "call_disposition": { "type": ["string", "null"] },
+          "call_disposition_label": { "type": ["string", "null"] },
+          "call_disposition_source": { "type": ["string", "null"] },
+          "call_disposition_updated_at": { "type": ["string", "null"] }
         },
         "additionalProperties": true
       },

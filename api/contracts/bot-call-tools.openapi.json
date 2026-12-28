@@ -1,0 +1,65 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot call-tool capability API",
+    "version": "snapshot",
+    "description": "Contract for the existing read-only provider tool capability summary used by Bot call setup."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/call-tools": {
+      "get": {
+        "operationId": "getCallToolCapabilities",
+        "summary": "Read shared tool and optional SPEKO agent tool capability",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "name": "provider", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "agent_id", "in": "query", "schema": { "type": "string", "maxLength": 128 } }
+        ],
+        "responses": {
+          "200": { "description": "Shared tool descriptors and optional provider runtime or agent availability details.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallToolCapabilitiesResponse" } } } },
+          "400": { "description": "The agent identifier is invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "description": "SPEKO agent tool availability could not be read.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "responses": {
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "CallToolDescriptor": {
+        "type": "object",
+        "required": ["name", "description", "class", "risk_class", "approval_required"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string", "maxLength": 240 },
+          "class": { "type": "string" },
+          "risk_class": { "type": "string" },
+          "approval_required": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      },
+      "AgentToolAvailability": { "type": "object", "required": ["name", "configured"], "properties": { "name": { "type": "string" }, "configured": { "type": "boolean" } }, "additionalProperties": false },
+      "ToolRuntimeReadiness": { "type": "object", "required": ["status"], "properties": { "status": { "type": "string" } }, "additionalProperties": true },
+      "CallToolCapabilitiesResponse": {
+        "type": "object",
+        "required": ["success", "provider", "mode", "tools"],
+        "properties": {
+          "success": { "const": true },
+          "provider": { "type": "string" },
+          "mode": { "type": "string" },
+          "tool_runtime": { "oneOf": [{ "$ref": "#/components/schemas/ToolRuntimeReadiness" }, { "type": "null" }] },
+          "agent_id": { "type": "string" },
+          "agent_tools": { "type": ["array", "null"], "items": { "$ref": "#/components/schemas/AgentToolAvailability" } },
+          "tools": { "type": "array", "items": { "$ref": "#/components/schemas/CallToolDescriptor" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

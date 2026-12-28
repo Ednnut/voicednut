@@ -1,0 +1,48 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot public health API",
+    "version": "snapshot",
+    "description": "Contract snapshot for the Bot's public API health probe. This is intentionally distinct from authenticated /ready."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getPublicHealth",
+        "summary": "Check public API health",
+        "responses": {
+          "200": { "description": "Minimal healthy or degraded public health status.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PublicHealthResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "PublicHealthResponse": {
+        "type": "object",
+        "required": ["status", "timestamp"],
+        "properties": {
+          "status": { "type": "string", "enum": ["healthy", "degraded", "unhealthy"] },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "public": { "type": "boolean", "const": true },
+          "readiness": { "type": "string", "enum": ["ready", "degraded"] },
+          "active_calls": { "type": "integer", "minimum": 0 },
+          "services": {
+            "type": "object",
+            "properties": {
+              "database": {
+                "type": "object",
+                "properties": { "connected": { "type": "boolean" } },
+                "required": ["connected"],
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

@@ -27,6 +27,9 @@ const {
 const { buildCallbackData } = require('../utils/actions');
 const { getAccessProfile } = require('../utils/capabilities');
 const { askOptionWithButtons } = require('../utils/persona');
+const { getBulkEmailHistory, getBulkEmailStats, getBulkEmailJob } = require('../utils/emailBulkReadApi');
+const { getEmailMessageTimeline } = require('../utils/emailMessageReadApi');
+const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
 
 const BULK_EMAIL_HISTORY_PAGE_SIZE = 6;
 
@@ -1219,15 +1222,11 @@ async function renderBulkEmailMenu(ctx) {
 }
 
 async function fetchEmailProviderStatus() {
-  const response = await httpClient.get(null, `${config.apiUrl}/admin/provider`, {
-    params: { channel: 'email' },
-    timeout: 10000,
-    headers: {
-      'x-admin-token': config.admin.apiToken,
-      'Content-Type': 'application/json'
-    }
-  });
-  return response.data || {};
+  const status = await getOperatorProviderStatus(httpClient, config.apiUrl, {
+    'x-admin-token': config.admin.apiToken,
+    'Content-Type': 'application/json'
+  }, { channel: 'email' });
+  return status || {};
 }
 
 async function sendBulkEmailPreflightCard(ctx) {
@@ -1273,11 +1272,7 @@ async function sendBulkEmailPreflightCard(ctx) {
 }
 
 async function fetchBulkEmailHistory(ctx, { limit = 10, offset = 0 } = {}) {
-  const response = await httpClient.get(ctx, `${config.apiUrl}/email/bulk/history`, {
-    params: { limit, offset },
-    timeout: 15000
-  });
-  return response.data;
+  return getBulkEmailHistory(httpClient, config.apiUrl, ctx, { limit, offset });
 }
 
 function buildBulkEmailHistoryKeyboard(ctx, page, hasNextPage) {
@@ -1359,11 +1354,7 @@ async function bulkEmailHistoryFlow(conversation, ctx) {
 }
 
 async function fetchBulkEmailStats(ctx, { hours = 24 } = {}) {
-  const response = await httpClient.get(ctx, `${config.apiUrl}/email/bulk/stats`, {
-    params: { hours },
-    timeout: 15000
-  });
-  return response.data;
+  return getBulkEmailStats(httpClient, config.apiUrl, ctx, { hours });
 }
 
 async function sendBulkEmailStats(ctx, { hours = 24 } = {}) {
@@ -1558,10 +1549,14 @@ function formatBulkStatusCard(job) {
 }
 
 async function guardedGet(ctx, url, options = {}) {
+  return withGuardedGet(ctx, (signal) => httpClient.get(ctx, url, { timeout: 20000, signal, ...options }));
+}
+
+async function withGuardedGet(ctx, request) {
   const controller = new AbortController();
   const release = registerAbortController(ctx, controller);
   try {
-    return await httpClient.get(ctx, url, { timeout: 20000, signal: controller.signal, ...options });
+    return await request(controller.signal);
   } finally {
     release();
   }
@@ -1588,7 +1583,9 @@ async function guardedPut(ctx, url, data, options = {}) {
 }
 
 async function sendEmailStatusCard(ctx, messageId, options = {}) {
-  const response = await guardedGet(ctx, `${config.apiUrl}/email/messages/${messageId}`);
+  const response = await withGuardedGet(ctx, async (signal) => ({
+    data: await getEmailMessageTimeline(httpClient, config.apiUrl, ctx, messageId, { signal }),
+  }));
   const message = response.data?.message;
   const events = response.data?.events || [];
   if (!message) {
@@ -1616,7 +1613,9 @@ async function sendEmailStatusCard(ctx, messageId, options = {}) {
 }
 
 async function sendEmailTimeline(ctx, messageId) {
-  const response = await guardedGet(ctx, `${config.apiUrl}/email/messages/${messageId}`);
+  const response = await withGuardedGet(ctx, async (signal) => ({
+    data: await getEmailMessageTimeline(httpClient, config.apiUrl, ctx, messageId, { signal }),
+  }));
   const message = response.data?.message;
   const events = response.data?.events || [];
   if (!message) {
@@ -1634,7 +1633,9 @@ async function sendEmailTimeline(ctx, messageId) {
 }
 
 async function sendBulkStatusCard(ctx, jobId, options = {}) {
-  const response = await guardedGet(ctx, `${config.apiUrl}/email/bulk/${jobId}`);
+  const response = await withGuardedGet(ctx, async (signal) => ({
+    data: await getBulkEmailJob(httpClient, config.apiUrl, ctx, jobId, { signal }),
+  }));
   const job = response.data?.job;
   if (!job) {
     await ctx.reply('❌ Bulk job not found.');

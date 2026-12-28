@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { getCallLogDetails, listCallLogCalls, searchCallLog } = require('../utils/callLogApi');
+const { getCallLogDetails, getRecentCalls, listCallLogCalls, searchCallLog } = require('../utils/callLogApi');
 
 async function main() {
   const signal = new AbortController().signal;
@@ -55,6 +55,26 @@ async function main() {
     'https://api.example.test/api/calls',
   ]);
   assert.ok(fallbackCalls.every((call) => call.options.signal === signal));
+
+  const domainCallRecords = [{
+    call_sid: 'call-domain-1',
+    call_disposition: 'appointment_booked',
+    call_disposition_label: 'Appointment booked',
+    call_disposition_source: 'operator',
+    call_disposition_updated_at: '2026-12-27T03:00:00.000Z',
+  }];
+  const recentCalls = await getRecentCalls({
+    async get(ctx, url, options) {
+      calls.push({ ctx, url, options });
+      return { data: { success: true, calls: domainCallRecords, pagination: { limit: 20, offset: 0, has_more: false } } };
+    },
+  }, 'https://api.example.test');
+  assert.deepEqual(recentCalls.calls, domainCallRecords);
+  assert.deepEqual(calls.at(-1), {
+    ctx: null,
+    url: 'https://api.example.test/api/calls?limit=20',
+    options: { timeout: 15000 },
+  });
 
   const searchCalls = [];
   const searchResponse = { success: true, query: 'hello', results: filteredCalls, result_count: 1, enhanced_search: true };

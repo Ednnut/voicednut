@@ -34,7 +34,21 @@ async function main() {
     url: 'https://api.example.test/admin/provider',
     options: { timeout: 10000, headers },
   }]);
-  console.log('✓ operator provider status client preserves the authenticated status GET');
+
+  const channelCases = [
+    { channel: 'call', headers: { 'x-admin-token': 'admin-token' } },
+    { channel: 'sms', headers: { 'x-admin-token': 'admin-token', 'Content-Type': 'application/json' } },
+    { channel: 'email', headers: { 'x-admin-token': 'admin-token', 'Content-Type': 'application/json' } },
+  ];
+  for (const item of channelCases) {
+    await getOperatorProviderStatus(transport, 'https://api.example.test', item.headers, { channel: item.channel });
+  }
+  assert.deepEqual(calls.slice(1), channelCases.map(({ channel, headers: requestHeaders }) => ({
+    ctx: null,
+    url: 'https://api.example.test/admin/provider',
+    options: { timeout: 10000, headers: requestHeaders, params: { channel } },
+  })));
+  console.log('✓ operator provider status client preserves default and per-channel authenticated GET contracts');
 }
 
 main().catch((error) => {

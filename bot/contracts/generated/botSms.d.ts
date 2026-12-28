@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/sms/conversation/{phone}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a currently active in-memory SMS conversation */
+        get: operations["getActiveSmsConversation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sms/status/{messageSid}": {
         parameters: {
             query?: never;
@@ -30,6 +47,23 @@ export interface paths {
         };
         /** List recent SMS messages */
         get: operations["listRecentSmsMessages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sms/messages/conversation/{phone}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read recent stored SMS messages for a phone number */
+        get: operations["getStoredSmsConversation"];
         put?: never;
         post?: never;
         delete?: never;
@@ -111,6 +145,22 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        ActiveSmsConversationMessage: {
+            role: string;
+            content: string;
+            timestamp: string | null;
+        };
+        ActiveSmsConversation: {
+            phone: string;
+            messages: components["schemas"]["ActiveSmsConversationMessage"][];
+            created_at: string | null;
+            last_activity: string | null;
+        };
+        ActiveSmsConversationResponse: {
+            /** @constant */
+            success: true;
+            conversation: components["schemas"]["ActiveSmsConversation"] | null;
+        };
         SmsStatusResponse: {
             /** @constant */
             success: true;
@@ -125,6 +175,15 @@ export interface components {
             count: number;
             limit: number;
             offset: number;
+        } & {
+            [key: string]: unknown;
+        };
+        SmsConversationResponse: {
+            /** @constant */
+            success: true;
+            phone: string;
+            messages: components["schemas"]["SmsMessage"][];
+            message_count: number;
         } & {
             [key: string]: unknown;
         };
@@ -215,6 +274,46 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getActiveSmsConversation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                phone: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active conversation, or null when the number has no in-memory session. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActiveSmsConversationResponse"];
+                };
+            };
+            /** @description Phone number is invalid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Active conversation is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     getSmsStatus: {
         parameters: {
             query?: never;
@@ -286,6 +385,48 @@ export interface operations {
                 };
             };
             /** @description SMS history unavailable. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getStoredSmsConversation: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                phone: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stored SMS messages for the requested phone number. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmsConversationResponse"];
+                };
+            };
+            /** @description Phone number is invalid. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Stored SMS conversation is unavailable. */
             500: {
                 headers: {
                     [name: string]: unknown;

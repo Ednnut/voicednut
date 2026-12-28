@@ -86,6 +86,7 @@ const {
 } = require("./observability/callQualityMetrics");
 const { AssistantResponseTimingTracker } = require("./observability/assistantResponseTiming");
 const { createSpekoSupportReferenceLookupHandler } = require("./observability/spekoSupportReference");
+const { createActiveSmsConversationHandler } = require("./routes/smsConversationRoutes");
 const Database = require("./db/db");
 const { webhookService } = require("./gateway/statusWebhookService");
 const twilioSignature = require("./middleware/twilioSignature");
@@ -34276,24 +34277,6 @@ app.get("/email/messages/:id", requireOutboundAuthorization, async (req, res) =>
   }
 });
 
-app.get("/email/bulk/:jobId", requireOutboundAuthorization, async (req, res) => {
-  try {
-    const jobId = req.params.jobId;
-    if (!isSafeId(jobId, { max: 128 })) {
-      return res.status(400).json({ success: false, error: "Invalid bulk job identifier" });
-    }
-    const job = await db.getEmailBulkJob(jobId);
-    if (!job) {
-      return res
-        .status(404)
-        .json({ success: false, error: "Bulk job not found" });
-    }
-    res.json({ success: true, job: normalizeEmailJobForApi(job) });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
 app.get("/email/bulk/history", requireOutboundAuthorization, async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit, 10) || 10, 50);
@@ -34318,6 +34301,24 @@ app.get("/email/bulk/stats", requireOutboundAuthorization, async (req, res) => {
     );
     const stats = await db.getEmailBulkStats({ hours });
     res.json({ success: true, stats, hours });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get("/email/bulk/:jobId", requireOutboundAuthorization, async (req, res) => {
+  try {
+    const jobId = req.params.jobId;
+    if (!isSafeId(jobId, { max: 128 })) {
+      return res.status(400).json({ success: false, error: "Invalid bulk job identifier" });
+    }
+    const job = await db.getEmailBulkJob(jobId);
+    if (!job) {
+      return res
+        .status(404)
+        .json({ success: false, error: "Bulk job not found" });
+    }
+    res.json({ success: true, job: normalizeEmailJobForApi(job) });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -36507,6 +36508,12 @@ app.get(
 );
 
 // Get recent SMS messages from database
+app.get(
+  "/api/sms/conversation/:phone",
+  requireOutboundAuthorization,
+  createActiveSmsConversationHandler({ smsService }),
+);
+
 app.get("/api/sms/messages/recent", requireOutboundAuthorization, async (req, res) => {
   try {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 50);

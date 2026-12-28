@@ -50,6 +50,18 @@ async function listCallLogCalls(transport, apiUrl, options) {
 /**
  * @param {CallLogTransport} transport
  * @param {string} apiUrl
+ * @returns {Promise<CallListResponse>}
+ */
+async function getRecentCalls(transport, apiUrl) {
+  const response = await transport.get(null, `${apiUrl}/api/calls?limit=20`, {
+    timeout: 15000,
+  });
+  return /** @type {CallListResponse} */ (response.data);
+}
+
+/**
+ * @param {CallLogTransport} transport
+ * @param {string} apiUrl
  * @param {string} query
  * @param {{ limit: number, signal?: AbortSignal }} options
  * @returns {Promise<CallSearchResponse>}
@@ -78,4 +90,4 @@ async function getCallLogDetails(transport, apiUrl, callSid, options = {}) {
   return /** @type {CallDetailResponse} */ (response.data);
 }
 
-module.exports = { getCallLogDetails, listCallLogCalls, searchCallLog };
+module.exports = { getCallLogDetails, getRecentCalls, listCallLogCalls, searchCallLog };

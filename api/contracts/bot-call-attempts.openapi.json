@@ -1,0 +1,56 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot outbound call attempt lookup API",
+    "version": "snapshot",
+    "description": "Read-only contract for same-attempt reconciliation. This lookup never submits a call."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/call-attempts/{idempotencyKey}": {
+      "get": {
+        "operationId": "getOutboundCallAttempt",
+        "summary": "Read the status of an existing outbound call attempt",
+        "security": [{ "ApiHmac": [], "ApiHmacTimestamp": [] }, { "adminToken": [] }],
+        "parameters": [
+          { "name": "idempotencyKey", "in": "path", "required": true, "schema": { "type": "string", "minLength": 8, "maxLength": 160, "pattern": "^[A-Za-z0-9._:-]+$" } },
+          { "name": "telegram_chat_id", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Stored attempt and call status, scoped to the requesting Telegram chat when supplied.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutboundCallAttemptResponse" } } } },
+          "400": { "description": "Invalid idempotency key.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "No visible attempt was found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "503": { "$ref": "#/components/responses/ServerError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiHmac": { "type": "apiKey", "in": "header", "name": "x-api-signature", "description": "HMAC signature; the x-api-timestamp header must also be sent." },
+      "ApiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "responses": {
+      "Unauthorized": { "description": "Outbound authorization is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServerError": { "description": "The call-attempt store is temporarily unavailable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } }, "additionalProperties": true },
+      "OutboundCallAttemptResponse": {
+        "type": "object",
+        "required": ["idempotency_key", "provider", "attempt_status", "call_sid", "call_status", "updated_at"],
+        "properties": {
+          "idempotency_key": { "type": "string" },
+          "provider": { "type": ["string", "null"] },
+          "attempt_status": { "type": "string" },
+          "call_sid": { "type": ["string", "null"] },
+          "call_status": { "type": ["string", "null"] },
+          "updated_at": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

@@ -1,6 +1,14 @@
 const { randomUUID } = require('crypto');
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
+const { getCallScriptForBot, listCallScriptsForBot } = require('../utils/callScriptReadApi');
+const { getOutboundCallAttempt } = require('../utils/callAttemptReadApi');
+const { getSpekoAgentCatalog } = require('../utils/spekoAgentCatalogApi');
+const { listSpekoTtsVoices } = require('../utils/spekoTtsVoicesApi');
+const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
+const { getProviderPreflight } = require('../utils/providerPreflightApi');
+const { getCallToolCapabilities } = require('../utils/callToolCapabilitiesApi');
+const { getSpekoCallPreflight } = require('../utils/spekoCallPreflightApi');
 const {
   isCallOutcomeUncertain,
   getCallFailureMessage,
@@ -232,26 +240,18 @@ function replacePlaceholders(text = '', values = {}) {
 }
 
 async function getCallScriptById(scriptId) {
-  const response = await httpClient.get(null, `${scriptsApiBase}/api/call-scripts/${scriptId}`, { timeout: 12000 });
-  return response.data;
+  return getCallScriptForBot(httpClient, scriptsApiBase, scriptId);
 }
 
 async function getCallScripts() {
-  const response = await httpClient.get(null, `${scriptsApiBase}/api/call-scripts`, { timeout: 12000 });
-  return response.data;
+  return listCallScriptsForBot(httpClient, scriptsApiBase);
 }
 
 async function getActiveCallProvider() {
-  const response = await httpClient.get(null, `${scriptsApiBase}/admin/provider`, {
-    timeout: 10000,
-    headers: {
-      'x-admin-token': config.admin.apiToken
-    },
-    params: {
-      channel: 'call'
-    }
-  });
-  return String(response?.data?.provider || '').trim().toLowerCase() || null;
+  const status = await getOperatorProviderStatus(httpClient, scriptsApiBase, {
+    'x-admin-token': config.admin.apiToken,
+  }, { channel: 'call' });
+  return String(status?.provider || '').trim().toLowerCase() || null;
 }
 
 async function collectPlaceholderValues(conversation, ctx, placeholders, ensureActive) {
@@ -283,12 +283,11 @@ async function fetchCallScriptById(id) {
 }
 
 async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureActive) {
-  const response = await httpClient.get(null, `${scriptsApiBase}/admin/speko/agents`, {
-    timeout: 10000,
-    headers: { 'x-admin-token': config.admin.apiToken },
+  const response = await getSpekoAgentCatalog(httpClient, scriptsApiBase, {
+    'x-admin-token': config.admin.apiToken,
   });
   ensureActive();
-  const { agents, defaultAgentId } = normalizeSpekoAgentCatalog(response?.data);
+  const { agents, defaultAgentId } = normalizeSpekoAgentCatalog(response);
   if (!agents.length) {
     throw new Error('Speko returned no available agents.');
   }
@@ -858,12 +857,13 @@ async function callFlow(conversation, ctx) {
           return;
         }
         try {
-          const query = new URLSearchParams({ telegram_chat_id: String(ctx.from?.id || '') });
           const polled = await pollOutboundCallAttempt({
-            lookup: () => httpClient.get(
+            lookup: () => getOutboundCallAttempt(
+              httpClient,
+              config.apiUrl,
               ctx,
-              `${config.apiUrl}/api/call-attempts/${encodeURIComponent(key)}?${query.toString()}`,
-              { timeout: 10000, retry: { retries: 0 } },
+              key,
+              String(ctx.from?.id || ''),
             ),
           });
           ensureActive();
@@ -1110,14 +1110,11 @@ async function callFlow(conversation, ctx) {
     let availableVoiceModels = [];
     if (String(activeProviderForVoice || '').toLowerCase() === 'speko') {
       try {
-        const response = await httpClient.get(null, `${scriptsApiBase}/admin/speko/tts/voices`, {
-          timeout: 10000,
-          headers: {
-            'x-admin-token': config.admin.apiToken,
-          },
+        const response = await listSpekoTtsVoices(httpClient, scriptsApiBase, {
+          'x-admin-token': config.admin.apiToken,
         });
         ensureActive();
-        availableVoiceModels = normalizeSpekoVoiceCatalog(response?.data);
+        availableVoiceModels = normalizeSpekoVoiceCatalog(response);
         if (!availableVoiceModels.length) {
           await ctx.reply('ℹ️ Speko returned no selectable voices. Auto voice selection is still available.');
         }
@@ -1204,17 +1201,17 @@ async function callFlow(conversation, ctx) {
     let modelCatalogSummary = null;
     let providerPreflightSummary = 'Not checked';
     try {
-      const toolQuery = new URLSearchParams({ provider: String(activeProvider || '') });
+      const toolQuery = { provider: String(activeProvider || '') };
       if (activeProvider === 'speko' && payload.speko_agent_id) {
-        toolQuery.set('agent_id', String(payload.speko_agent_id));
+        toolQuery.agent_id = String(payload.speko_agent_id);
       }
-      const toolResponse = await httpClient.get(
+      const toolData = await getCallToolCapabilities(
+        httpClient,
         ctx,
-        `${scriptsApiBase}/admin/call-tools?${toolQuery.toString()}`,
-        { timeout: 10000 },
+        scriptsApiBase,
+        toolQuery,
       );
       ensureActive();
-      const toolData = toolResponse?.data;
       if (toolData?.success === true && Array.isArray(toolData.tools)) {
         const toolMode = toolData.mode === 'signed_webhook'
           ? 'provider callback'
@@ -1248,20 +1245,21 @@ async function callFlow(conversation, ctx) {
           payload,
           script: scriptForRecovery,
           runPreflight: async (currentPayload) => {
-            const query = new URLSearchParams({
+            const query = {
               agent_id: String(currentPayload.speko_agent_id || '').trim(),
               voice_id: String(currentPayload.voice_model || '').trim(),
               number: String(number || '').trim(),
               catalog: '1',
-            });
+            };
             if (currentPayload.speko_agent_version !== undefined && currentPayload.speko_agent_version !== null &&
                 currentPayload.speko_agent_version !== '') {
-              query.set('agent_version', String(currentPayload.speko_agent_version));
+              query.agent_version = String(currentPayload.speko_agent_version);
             }
-            return httpClient.get(
+            return getSpekoCallPreflight(
+              httpClient,
               ctx,
-              `${scriptsApiBase}/admin/speko/call-preflight?${query.toString()}`,
-              { timeout: 15000 },
+              scriptsApiBase,
+              query,
             );
           },
           selectAgent: async ({ script }) => selectSpekoAgentForCall(
@@ -1314,9 +1312,11 @@ async function callFlow(conversation, ctx) {
           reachability: '1',
           timeout_ms: '7000',
         });
-        const response = await httpClient.get(
+        const response = await getProviderPreflight(
+          httpClient,
           ctx,
-          `${scriptsApiBase}/admin/provider/preflight?${query.toString()}`,
+          scriptsApiBase,
+          Object.fromEntries(query.entries()),
           { timeout: 12000, retry: { retries: 0 } },
         );
         ensureActive();

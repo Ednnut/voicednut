@@ -1,0 +1,54 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Telegram Bot SPEKO TTS voice API",
+    "version": "snapshot",
+    "description": "Contract snapshot for the existing SPEKO TTS voice list used during call setup."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/admin/speko/tts/voices": {
+      "get": {
+        "operationId": "listSpekoTtsVoicesForCallSetup",
+        "summary": "List SPEKO text-to-speech voices",
+        "security": [{ "adminToken": [] }],
+        "responses": {
+          "200": { "description": "The provider voice payload in the API envelope.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SpekoTtsVoiceResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "default": { "$ref": "#/components/responses/ProviderUnavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "responses": {
+      "Unauthorized": { "description": "Administrator token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ProviderUnavailable": { "description": "The provider voice list is unavailable or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["success", "error"], "properties": { "success": { "const": false }, "error": { "type": "string" } }, "additionalProperties": true },
+      "SpekoTtsVoice": {
+        "type": "object",
+        "properties": {
+          "id": { "type": ["string", "integer"] },
+          "name": { "type": ["string", "null"] },
+          "vendor": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      },
+      "SpekoTtsVoicePayload": {
+        "type": "object",
+        "required": ["voices"],
+        "properties": { "voices": { "type": "array", "items": { "$ref": "#/components/schemas/SpekoTtsVoice" } } },
+        "additionalProperties": true
+      },
+      "SpekoTtsVoiceResponse": {
+        "type": "object",
+        "required": ["success", "voices"],
+        "properties": { "success": { "const": true }, "voices": { "$ref": "#/components/schemas/SpekoTtsVoicePayload" } },
+        "additionalProperties": false
+      }
+    }
+  }
+}
