@@ -41,7 +41,7 @@
     "express-ws": "^5.0.2",
     "helmet": "^8.1.0",
     "ioredis": "^6.2.0",
-    "node-fetch": "^2.7.0",
+    "node-fetch": "^3.3.2",
     "openai": "^4.22.0",
     "sqlite3": "^5.1.7",
     "twilio": "^4.19.3",
