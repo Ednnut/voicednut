@@ -168,6 +168,25 @@ function createProviderCompatibilityHandler(ctx = {}) {
   };
 }
 
+function createApiMetaHandler(ctx = {}) {
+  const apiVersion = String(ctx.appVersion || "unknown");
+  return function handleApiMeta(_req, res) {
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      contract_version: "1.0.0",
+      api_version: apiVersion,
+      capabilities: [
+        "health",
+        "readiness",
+        "provider_status",
+        "outbound_call",
+        "call_timeline",
+      ],
+    });
+  };
+}
+
 function isSqliteCorruptionError(error) {
   const code = String(error?.code || "").toUpperCase();
   const message = String(error?.message || "").toLowerCase();
@@ -564,6 +583,7 @@ function registerStatusRoutes(app, ctx = {}) {
   const handleProviderCompatibility = createProviderCompatibilityHandler(ctx);
   const handleHealth = createHealthHandler(ctx);
   const handleGptObservability = createGptObservabilityHandler(ctx);
+  const handleApiMeta = createApiMetaHandler(ctx);
 
   app.get("/api/calls/:callSid/status", requireOutboundAuthorization, handleGetCallStatus);
   app.get("/api/observability/gpt", requireOutboundAuthorization, handleGptObservability);
@@ -571,11 +591,13 @@ function registerStatusRoutes(app, ctx = {}) {
   app.get("/ready", handleHealth);
   app.get("/status", handleSystemStatus);
   app.get("/health", handleHealth);
+  app.get("/api/v1/meta", requireOutboundAuthorization, handleApiMeta);
 }
 
 module.exports = {
   registerStatusRoutes,
   __testables: {
     createHealthHandler,
+    createApiMetaHandler,
   },
 };

@@ -1,8 +1,13 @@
-const axios = require('axios');
 const config = require('../config');
-const { withRetry } = require('../utils/httpClient');
+const httpClient = require('../utils/httpClient');
+const {
+  personaListResponseSchema,
+  createPersonaRequestSchema,
+  updatePersonaRequestSchema,
+  personaResponseSchema,
+  deletePersonaResponseSchema,
+} = require('../utils/apiSchemas');
 const { getAccessProfile } = require('../utils/capabilities');
-const { attachHmacAuth } = require('../utils/apiAuth');
 const { buildPersonaAdminHeaders } = require('../utils/personaAdminAuth');
 const {
   startOperation,
@@ -30,26 +35,6 @@ const {
 /** @typedef {import('../contracts/generated/botPersonas').components['schemas']['CreatePersonaRequest']} CreatePersonaRequest */
 /** @typedef {import('../contracts/generated/botPersonas').components['schemas']['UpdatePersonaRequest']} UpdatePersonaRequest */
 
-const personaApi = axios.create({
-  baseURL: config.apiUrl.replace(/\/+$/, ''),
-  timeout: 15000,
-  headers: { 'Content-Type': 'application/json' }
-});
-
-let apiOrigin;
-try {
-  apiOrigin = new URL(config.apiUrl).origin;
-} catch (_) {
-  apiOrigin = null;
-}
-if (apiOrigin) {
-  attachHmacAuth(personaApi, {
-    secret: config.apiAuth?.hmacSecret,
-    allowedOrigins: [apiOrigin],
-    defaultBaseUrl: config.apiUrl
-  });
-}
-
 const CANCEL_KEYWORDS = new Set(['cancel', 'exit', 'stop']);
 
 function safeEnsureActiveFactory(ctx, ensureActive) {
@@ -63,10 +48,21 @@ async function personaApiRequest(ctx, ensureActive, options) {
   const controller = new AbortController();
   const release = registerAbortController(ctx, controller);
   try {
-    const response = await withRetry(() => personaApi.request({
-      ...options,
-      signal: controller.signal
-    }), options.retry || {});
+    const response = await httpClient.request(
+      options.method,
+      ctx,
+      new URL(options.url, `${config.apiUrl.replace(/\/+$/, '')}/`).toString(),
+      options.data,
+      {
+        timeout: options.timeout || 15000,
+        headers: options.headers,
+        params: options.params,
+        signal: controller.signal,
+        retry: options.retry,
+        requestSchema: options.requestSchema,
+        responseSchema: options.responseSchema,
+      },
+    );
     ensureActive();
     return response.data;
   } finally {
@@ -79,6 +75,7 @@ async function fetchPersonas(ctx, ensureActive) {
     method: 'get',
     url: '/api/personas',
     headers: buildPersonaAdminHeaders(config, ctx.from?.id),
+    responseSchema: personaListResponseSchema,
   });
 }
 
@@ -88,7 +85,9 @@ async function createPersona(ctx, ensureActive, payload) {
     method: 'post',
     url: '/api/personas',
     data: payload,
-    headers: buildPersonaAdminHeaders(config, ctx.from?.id)
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id),
+    requestSchema: createPersonaRequestSchema,
+    responseSchema: personaResponseSchema,
   });
 }
 
@@ -98,7 +97,9 @@ async function updatePersona(ctx, ensureActive, slug, payload) {
     method: 'put',
     url: `/api/personas/${encodeURIComponent(slug)}`,
     data: payload,
-    headers: buildPersonaAdminHeaders(config, ctx.from?.id)
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id),
+    requestSchema: updatePersonaRequestSchema,
+    responseSchema: personaResponseSchema,
   });
 }
 
@@ -107,7 +108,8 @@ async function deletePersona(ctx, ensureActive, slug) {
   return personaApiRequest(ctx, ensureActive, {
     method: 'delete',
     url: `/api/personas/${encodeURIComponent(slug)}`,
-    headers: buildPersonaAdminHeaders(config, ctx.from?.id)
+    headers: buildPersonaAdminHeaders(config, ctx.from?.id),
+    responseSchema: deletePersonaResponseSchema,
   });
 }
 

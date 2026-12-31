@@ -8,8 +8,10 @@ const budgetPath = path.join(apiRoot, "contracts/module-size-budgets.json");
 describe("Phase 10 module size budgets", () => {
   const budget = JSON.parse(fs.readFileSync(budgetPath, "utf8"));
 
-  it("defines explicit ceilings for the three roadmap target modules", () => {
+  it("defines explicit ceilings for the roadmap's large decomposition targets", () => {
     assert.deepEqual(Object.keys(budget.modules).sort(), [
+      "app.js",
+      "db/db.js",
       "functions/ConnectorPacks.js",
       "functions/Digit.js",
       "functions/profileRegistry.js",

@@ -1,0 +1,43 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Voicednut Bot startup compatibility metadata",
+    "version": "1.0.0",
+    "description": "Authenticated metadata used by the Bot startup handshake. This establishes the /api/v1 namespace metadata contract only."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/v1/meta": {
+      "get": {
+        "operationId": "getApiV1Meta",
+        "summary": "Get API contract major version and available Bot capabilities",
+        "security": [{ "apiHmacTimestamp": [], "apiHmacSignature": [] }, { "adminToken": [] }],
+        "responses": {
+          "200": { "description": "API contract metadata.", "headers": { "Cache-Control": { "schema": { "type": "string", "const": "no-store" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiMetaResponse" } } } },
+          "401": { "description": "Outbound authorization failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiHmacTimestamp": { "type": "apiKey", "in": "header", "name": "x-api-timestamp" },
+      "apiHmacSignature": { "type": "apiKey", "in": "header", "name": "x-api-signature" },
+      "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" }
+    },
+    "schemas": {
+      "ErrorResponse": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } }, "additionalProperties": true },
+      "ApiMetaResponse": {
+        "type": "object",
+        "required": ["success", "contract_version", "api_version", "capabilities"],
+        "properties": {
+          "success": { "const": true },
+          "contract_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+          "api_version": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "capabilities": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

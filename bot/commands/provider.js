@@ -144,7 +144,11 @@ async function spekoSupportReferenceFlow(conversation, ctx) {
         }
 
         const response = await getSpekoSupportReference(httpClient, config.apiUrl, reference, {
-            [ADMIN_HEADER_NAME]: config.admin.apiToken,
+            [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+                config.admin.namedApiTokensByTelegramUserId,
+                ctx.from?.id,
+                config.admin.apiToken,
+            ),
             'Content-Type': 'application/json',
         });
         ensureActive();
@@ -171,7 +175,11 @@ async function showSpekoToolReadiness(ctx) {
         const data = await getSpekoToolReadiness(
             httpClient,
             config.apiUrl,
-            { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+            { [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+                config.admin.namedApiTokensByTelegramUserId,
+                ctx.from?.id,
+                config.admin.apiToken,
+            ) },
         );
         await ctx.reply(formatSpekoToolReadiness(data || {}));
     } catch (error) {
@@ -193,7 +201,11 @@ async function showSpekoInboundAssignment(ctx) {
         const data = await getSpekoInboundReadiness(
             httpClient,
             config.apiUrl,
-            { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+            { [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+                config.admin.namedApiTokensByTelegramUserId,
+                ctx.from?.id,
+                config.admin.apiToken,
+            ) },
         );
         await ctx.reply(formatSpekoInboundAssignment(data || {}));
     } catch (error) {
@@ -216,12 +228,16 @@ function buildProviderConfirmKeyboard(ctx, provider, canApply) {
     return keyboard;
 }
 
-async function fetchProviderStatus({ force = false } = {}) {
+async function fetchProviderStatus({ force = false, telegramUserId = null } = {}) {
     if (!force && statusCache.value && Date.now() - statusCache.fetchedAt < STATUS_CACHE_TTL_MS) {
         return statusCache.value;
     }
     const status = await getOperatorProviderStatus(httpClient, config.apiUrl, {
-        [ADMIN_HEADER_NAME]: config.admin.apiToken,
+        [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+            config.admin.namedApiTokensByTelegramUserId,
+            telegramUserId,
+            config.admin.apiToken,
+        ),
         'Content-Type': 'application/json',
     });
     statusCache.value = status;
@@ -270,7 +286,7 @@ async function renderProviderMenu(ctx, { status, notice, forceRefresh = false } 
         let cachedNotice = null;
         if (!resolvedStatus) {
             try {
-                resolvedStatus = await fetchProviderStatus({ force: forceRefresh });
+                resolvedStatus = await fetchProviderStatus({ force: forceRefresh, telegramUserId: ctx.from?.id });
             } catch (error) {
                 if (statusCache.value) {
                     resolvedStatus = statusCache.value;
@@ -297,7 +313,7 @@ async function renderProviderMenu(ctx, { status, notice, forceRefresh = false } 
 
 async function renderProviderConfirm(ctx, requestedProvider) {
     try {
-        const status = await fetchProviderStatus({ force: true });
+        const status = await fetchProviderStatus({ force: true, telegramUserId: ctx.from?.id });
         const { supported, active } = normalizeProviders(status);
         const normalized = String(requestedProvider || '').toLowerCase();
         if (!normalized || !supported.includes(normalized)) {
@@ -316,7 +332,13 @@ async function renderProviderConfirm(ctx, requestedProvider) {
                     channel: 'call', provider: normalized, network: 1,
                 }, {
                     timeout: 20000,
-                    headers: { [ADMIN_HEADER_NAME]: config.admin.apiToken },
+                    headers: {
+                        [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+                            config.admin.namedApiTokensByTelegramUserId,
+                            ctx.from?.id,
+                            config.admin.apiToken,
+                        ),
+                    },
                 });
                 callReady = preflight.data?.success === true;
                 preflightNotice = callReady
@@ -372,7 +394,7 @@ async function ensureAuthorizedAdmin(ctx) {
 
 async function handleProviderSwitch(ctx, requestedProvider) {
     try {
-        const status = await fetchProviderStatus();
+        const status = await fetchProviderStatus({ telegramUserId: ctx.from?.id });
         const { supported } = normalizeProviders(status);
         const normalized = String(requestedProvider || '').toLowerCase();
         if (!normalized || !supported.includes(normalized)) {
@@ -384,7 +406,7 @@ async function handleProviderSwitch(ctx, requestedProvider) {
         }
 
         const result = await updateProvider(normalized, ctx.from?.id);
-        const refreshed = await fetchProviderStatus({ force: true });
+        const refreshed = await fetchProviderStatus({ force: true, telegramUserId: ctx.from?.id });
         const activeLabel = (refreshed.provider || normalized).toUpperCase();
         const notice = result.changed === false
             ? `ℹ️ Provider already set to *${activeLabel}*.`

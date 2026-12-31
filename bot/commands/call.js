@@ -9,6 +9,7 @@ const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
 const { getProviderPreflight } = require('../utils/providerPreflightApi');
 const { getCallToolCapabilities } = require('../utils/callToolCapabilitiesApi');
 const { getSpekoCallPreflight } = require('../utils/spekoCallPreflightApi');
+const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
 const {
   isCallOutcomeUncertain,
   getCallFailureMessage,
@@ -83,7 +84,17 @@ async function notifyCallError(ctx, lines = [], requestId = null) {
 }
 const { buildCallbackData } = require('../utils/actions');
 
-const scriptsApiBase = config.scriptsApiUrl.replace(/\/+$/, '');
+const scriptsApiBase = config.apiUrl;
+function buildCallAdminHeaders(telegramUserId) {
+  return {
+    'x-admin-token': getAdminTokenForTelegramUser(
+      config.admin?.namedApiTokensByTelegramUserId,
+      telegramUserId,
+      config.admin?.apiToken,
+    ),
+  };
+}
+
 const DEFAULT_FIRST_MESSAGE = 'Hello! This is an automated call. How can I help you today?';
 const PROFILE_FLOW_TYPE_SET = new Set(PROFILE_FLOW_TYPES);
 
@@ -239,18 +250,17 @@ function replacePlaceholders(text = '', values = {}) {
   return output;
 }
 
-async function getCallScriptById(scriptId) {
-  return getCallScriptForBot(httpClient, scriptsApiBase, scriptId);
+async function getCallScriptById(scriptId, telegramUserId) {
+  return getCallScriptForBot(httpClient, scriptsApiBase, scriptId, buildCallAdminHeaders(telegramUserId));
 }
 
-async function getCallScripts() {
-  return listCallScriptsForBot(httpClient, scriptsApiBase);
+async function getCallScripts(telegramUserId) {
+  return listCallScriptsForBot(httpClient, scriptsApiBase, buildCallAdminHeaders(telegramUserId));
 }
 
-async function getActiveCallProvider() {
-  const status = await getOperatorProviderStatus(httpClient, scriptsApiBase, {
-    'x-admin-token': config.admin.apiToken,
-  }, { channel: 'call' });
+async function getActiveCallProvider(telegramUserId) {
+  const status = await getOperatorProviderStatus(httpClient, scriptsApiBase,
+    buildCallAdminHeaders(telegramUserId), { channel: 'call' });
   return String(status?.provider || '').trim().toLowerCase() || null;
 }
 
@@ -272,20 +282,19 @@ async function collectPlaceholderValues(conversation, ctx, placeholders, ensureA
   return values;
 }
 
-async function fetchCallScripts() {
-  const data = await getCallScripts();
+async function fetchCallScripts(telegramUserId) {
+  const data = await getCallScripts(telegramUserId);
   return data.scripts || [];
 }
 
-async function fetchCallScriptById(id) {
-  const data = await getCallScriptById(id);
+async function fetchCallScriptById(id, telegramUserId) {
+  const data = await getCallScriptById(id, telegramUserId);
   return data.script;
 }
 
 async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureActive) {
-  const response = await getSpekoAgentCatalog(httpClient, scriptsApiBase, {
-    'x-admin-token': config.admin.apiToken,
-  });
+  const response = await getSpekoAgentCatalog(httpClient, scriptsApiBase,
+    buildCallAdminHeaders(ctx.from?.id));
   ensureActive();
   const { agents, defaultAgentId } = normalizeSpekoAgentCatalog(response);
   if (!agents.length) {
@@ -343,7 +352,7 @@ async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureAct
 async function selectCallScript(conversation, ctx, ensureActive, providerSnapshot) {
   let scripts;
   try {
-    scripts = await fetchCallScripts();
+    scripts = await fetchCallScripts(ctx.from?.id);
     ensureActive();
   } catch (error) {
     await ctx.reply(httpClient.getUserMessage(error, 'Unable to load call scripts.'));
@@ -390,7 +399,7 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
 
   let script;
   try {
-    script = await fetchCallScriptById(scriptId);
+    script = await fetchCallScriptById(scriptId, ctx.from?.id);
     ensureActive();
   } catch (error) {
     await ctx.reply(httpClient.getUserMessage(error, 'Unable to load the selected script.'));
@@ -909,7 +918,7 @@ async function callFlow(conversation, ctx) {
       return;
     }
     try {
-      providerSnapshot = await getActiveCallProvider();
+      providerSnapshot = await getActiveCallProvider(ctx.from?.id);
       ensureActive();
     } catch (error) {
       console.warn('Failed to fetch active provider for call setup:', error?.message || error);
@@ -1110,9 +1119,8 @@ async function callFlow(conversation, ctx) {
     let availableVoiceModels = [];
     if (String(activeProviderForVoice || '').toLowerCase() === 'speko') {
       try {
-        const response = await listSpekoTtsVoices(httpClient, scriptsApiBase, {
-          'x-admin-token': config.admin.apiToken,
-        });
+        const response = await listSpekoTtsVoices(httpClient, scriptsApiBase,
+          buildCallAdminHeaders(ctx.from?.id));
         ensureActive();
         availableVoiceModels = normalizeSpekoVoiceCatalog(response);
         if (!availableVoiceModels.length) {
@@ -1210,6 +1218,7 @@ async function callFlow(conversation, ctx) {
         ctx,
         scriptsApiBase,
         toolQuery,
+        buildCallAdminHeaders(ctx.from?.id),
       );
       ensureActive();
       if (toolData?.success === true && Array.isArray(toolData.tools)) {
@@ -1260,6 +1269,7 @@ async function callFlow(conversation, ctx) {
               ctx,
               scriptsApiBase,
               query,
+              buildCallAdminHeaders(ctx.from?.id),
             );
           },
           selectAgent: async ({ script }) => selectSpekoAgentForCall(
@@ -1317,7 +1327,11 @@ async function callFlow(conversation, ctx) {
           ctx,
           scriptsApiBase,
           Object.fromEntries(query.entries()),
-          { timeout: 12000, retry: { retries: 0 } },
+          {
+            timeout: 12000,
+            retry: { retries: 0 },
+            headers: buildCallAdminHeaders(ctx.from?.id),
+          },
         );
         ensureActive();
         const preflight = response?.data || {};
@@ -1458,7 +1472,7 @@ async function callFlow(conversation, ctx) {
 
     let providerBeforeSubmit;
     try {
-      providerBeforeSubmit = await getActiveCallProvider();
+      providerBeforeSubmit = await getActiveCallProvider(ctx.from?.id);
       ensureActive();
     } catch (error) {
       console.warn('Failed to revalidate provider before call submission:', error?.message || error);

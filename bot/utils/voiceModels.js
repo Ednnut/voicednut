@@ -10,7 +10,7 @@ const {
   parseCallbackData,
 } = require("./actions");
 
-const scriptsApiBase = config.scriptsApiUrl.replace(/\/+$/, "");
+const scriptsApiBase = config.apiUrl;
 
 const FALLBACK_VOICE_MODELS = Object.freeze([
   { id: "aura-2-andromeda-en", gender: "female", style: "balanced" },

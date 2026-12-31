@@ -23,6 +23,12 @@ For the phased enterprise hardening plan of digit-capture profiles (reprompts, r
 
 - `api/docs/digit-capture-enterprise-roadmap.md`
 
+## API contract and Bot startup handshake
+
+`GET /api/v1/meta` is the authenticated Bot startup compatibility endpoint. It returns the API contract version (`1.0.0`), build/API version, and a stable capability-name list with `Cache-Control: no-store`. The Bot checks `/health`, `/ready`, and this metadata endpoint before starting polling; an incompatible contract major or missing required capability prevents Bot startup.
+
+This is the first versioned namespace endpoint, not a completed migration of the API. Existing customer, operator, and Bot routes remain at their current unversioned paths and are still the active contracts. Move route families into `/api/v1` only with documented compatibility wrappers, DTO/error/pagination policy, and client migration evidence. Offset pagination and route-specific error envelopes remain in existing contracts pending that work.
+
 ## Plivo Mode
 
 Twilio Media Streams is still supported, and the selectable alternate provider is now Plivo. Flip the provider by setting `CALL_PROVIDER=plivo` and providing the following environment variables:

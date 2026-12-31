@@ -30,6 +30,7 @@ const { registerCallRoutes } = require("./routes/calls");
 const { registerPersonaRoutes } = require("./routes/personaRoutes");
 const { registerProviderWebhookInboxRoutes } = require("./routes/providerWebhookInboxRoutes");
 const { registerStatusRoutes } = require("./routes/statusRoutes");
+const { registerApiMetaRoute } = require("./routes/metaRoutes");
 const { registerWebhookRoutes } = require("./routes/webhookRoutes");
 const {
   createSpekoAgentToolAllowlistResolver,
@@ -36769,6 +36770,11 @@ registerStatusRoutes(app, {
   keypadProviderOverrides,
   functionEngine,
   callFunctionSystems,
+});
+
+registerApiMetaRoute(app, {
+  requireOutboundAuthorization,
+  apiVersion: appVersion,
 });
 
 async function handleSpekoCallReport(

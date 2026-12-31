@@ -1,9 +1,7 @@
 const crypto = require('crypto');
-const axios = require('axios');
 const { InlineKeyboard } = require('grammy');
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
-const { withRetry } = require('../utils/httpClient');
 const {
   getBusinessOptions,
   findBusinessOption,
@@ -44,7 +42,6 @@ const { buildCallbackData, matchesCallbackPrefix, parseCallbackData } = require(
 /** @typedef {import('../contracts/generated/spekoAgentEvaluationReports').components['schemas']['SpekoAgentEvaluationReportsResponse']} SpekoAgentEvaluationReportsResponse */
 /** @typedef {import('../contracts/generated/spekoAgentTools').components['schemas']['SpekoAgentToolsResponse']} SpekoAgentToolsResponse */
 /** @typedef {import('../contracts/generated/spekoKnowledgeBases').components['schemas']['SpekoKnowledgeBasesResponse']} SpekoKnowledgeBasesResponse */
-const { attachHmacAuth } = require('../utils/apiAuth');
 const { getAccessProfile } = require('../utils/capabilities');
 const { normalizeSpekoAgentCatalog } = require('../utils/callProviderCatalogs');
 const { buildCallScriptSimulationRequest } = require('../utils/scriptApiContracts');
@@ -67,21 +64,6 @@ const {
   resolveScriptProfileRouting: resolveScriptProfileRoutingShared,
 } = require('../../api/functions/FlowMetadata');
 
-const scriptsApi = axios.create({
-  baseURL: config.scriptsApiUrl.replace(/\/+$/, ''),
-  timeout: 15000,
-  headers: {
-    'Content-Type': 'application/json',
-    'x-admin-token': config.admin.apiToken
-  }
-});
-
-attachHmacAuth(scriptsApi, {
-  secret: config.apiAuth?.hmacSecret,
-  allowedOrigins: [new URL(config.scriptsApiUrl).origin],
-  defaultBaseUrl: config.scriptsApiUrl
-});
-
 function nonJsonResponseError(endpoint, response) {
   const contentType = response?.headers?.['content-type'] || 'unknown';
   const snippet =
@@ -101,20 +83,43 @@ function nonJsonResponseError(endpoint, response) {
 
 async function scriptsApiRequest(options) {
   const endpoint = `${(options.method || 'GET').toUpperCase()} ${options.url}`;
-  const requestOptions = { ...options };
-  delete requestOptions.telegramUserId;
-  if (options.telegramUserId !== undefined && options.telegramUserId !== null) {
-    requestOptions.headers = {
-      ...(options.headers || {}),
-      'x-admin-token': getAdminTokenForTelegramUser(
-        config.admin?.namedApiTokensByTelegramUserId,
-        options.telegramUserId,
-        config.admin.apiToken,
-      ),
-    };
+  const method = String(options.method || 'GET').toLowerCase();
+  const baseUrl = `${config.apiUrl.replace(/\/+$/, '')}/`;
+  const requestPath = String(options.url || '').replace(/^\/+/, '');
+  const requestUrl = new URL(requestPath, baseUrl).toString();
+  const data = options.data;
+  const headers = options.headers;
+  const params = options.params;
+  const timeout = options.timeout;
+  const retry = options.retry;
+  const telegramUserId = options.telegramUserId;
+  const includeRequestId = options.includeRequestId;
+  const requestSchema = options.requestSchema;
+  const responseSchema = options.responseSchema;
+  const transportOptions = { ...options };
+  ["method", "url", "data", "headers", "params", "timeout", "retry", "telegramUserId", "includeRequestId", "requestSchema", "responseSchema"]
+    .forEach((key) => delete transportOptions[key]);
+  const requestHeaders = {
+    'Content-Type': 'application/json',
+    ...(headers || {}),
+  };
+  if (telegramUserId !== undefined && telegramUserId !== null) {
+    requestHeaders['x-admin-token'] = getAdminTokenForTelegramUser(
+      config.admin?.namedApiTokensByTelegramUserId,
+      telegramUserId,
+      config.admin.apiToken,
+    );
   }
   try {
-    const response = await withRetry(() => scriptsApi.request(requestOptions), options.retry || {});
+    const response = await httpClient.request(method, null, requestUrl, data, {
+      ...transportOptions,
+      timeout: Number.isFinite(timeout) ? timeout : 15000,
+      headers: requestHeaders,
+      ...(params ? { params } : {}),
+      ...(retry !== undefined ? { retry } : {}),
+      ...(requestSchema ? { requestSchema } : {}),
+      ...(responseSchema ? { responseSchema } : {}),
+    });
     const contentType = response.headers?.['content-type'] || '';
     if (!contentType.includes('application/json')) {
       throw nonJsonResponseError(endpoint, response);
@@ -131,7 +136,7 @@ async function scriptsApiRequest(options) {
       };
       throw apiError;
     }
-    if (options.includeRequestId === true) {
+    if (includeRequestId === true) {
       const requestId = response.headers?.['x-request-id'] || response.headers?.['x-requestid'];
       return {
         ...response.data,
@@ -152,7 +157,7 @@ async function scriptsApiRequest(options) {
 }
 
 function formatScriptsApiError(error, action) {
-  const baseHelp = `Ensure the scripts service is reachable at ${config.scriptsApiUrl} or update SCRIPTS_API_URL.`;
+  const baseHelp = `Ensure the API service is reachable at ${config.apiUrl} or update API_URL.`;
 
   const apiCode = error.response?.data?.code || error.code;
   if (apiCode === 'SCRIPT_NAME_DUPLICATE') {
@@ -4947,5 +4952,6 @@ function registerScriptsCommand(bot) {
 
 module.exports = {
   scriptsFlow,
-  registerScriptsCommand
+  registerScriptsCommand,
+  __testables: { scriptsApiRequest },
 };

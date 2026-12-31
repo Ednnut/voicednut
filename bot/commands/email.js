@@ -30,6 +30,7 @@ const { askOptionWithButtons } = require('../utils/persona');
 const { getBulkEmailHistory, getBulkEmailStats, getBulkEmailJob } = require('../utils/emailBulkReadApi');
 const { getEmailMessageTimeline } = require('../utils/emailMessageReadApi');
 const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
+const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
 
 const BULK_EMAIL_HISTORY_PAGE_SIZE = 6;
 
@@ -1221,9 +1222,13 @@ async function renderBulkEmailMenu(ctx) {
   await renderMenu(ctx, `${title}\n${lines.join('\n')}`, keyboard, { parseMode: 'Markdown' });
 }
 
-async function fetchEmailProviderStatus() {
+async function fetchEmailProviderStatus(ctx) {
   const status = await getOperatorProviderStatus(httpClient, config.apiUrl, {
-    'x-admin-token': config.admin.apiToken,
+    'x-admin-token': getAdminTokenForTelegramUser(
+      config.admin.namedApiTokensByTelegramUserId,
+      ctx?.from?.id,
+      config.admin.apiToken,
+    ),
     'Content-Type': 'application/json'
   }, { channel: 'email' });
   return status || {};
@@ -1231,7 +1236,7 @@ async function fetchEmailProviderStatus() {
 
 async function sendBulkEmailPreflightCard(ctx) {
   try {
-    const status = await fetchEmailProviderStatus();
+    const status = await fetchEmailProviderStatus(ctx);
     const emailProvider = String(status.email_provider || status.provider || 'unknown').toLowerCase();
     const readinessMap = status.email_readiness || status.providers?.email?.readiness || {};
     const isReady = readinessMap[emailProvider] !== false;

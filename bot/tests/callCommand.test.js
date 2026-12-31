@@ -9,7 +9,6 @@ const pendingAttempts = new Map();
 const events = [];
 
 const config = {
-  scriptsApiUrl: 'https://api.test',
   apiUrl: 'https://api.test',
   defaultBusinessId: 'general',
   defaultPurpose: 'general',

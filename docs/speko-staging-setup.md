@@ -1,6 +1,6 @@
 # Speko staging setup checklist
 
-**Status:** NOT READY. The latest zero-network preflight on 2026-12-26T18:39:58.105Z found the required staging credentials/settings and origins absent from the current process; whether any are saved in GitHub secret settings is unverified. This guide contains names and placeholders only; never put real secret values in this document, Git, command output, or tickets.
+**Status:** NOT READY. The latest zero-network preflight on 2026-12-28T01:06:42.241Z found required staging credentials/settings and origins absent from the current process (1 pass, 9 fail, 4 skip); whether any are saved in GitHub secret settings is unverified. This guide contains names and placeholders only; never put real secret values in this document, Git, command output, or tickets.
 
 This checklist is for the existing operator-initiated Speko outbound path only. It does not enable customer calls, inbound calling, agent tools, or production access. A real PSTN call still requires separate explicit operator approval.
 
@@ -74,7 +74,7 @@ The non-secret staging configuration values and safety flags remain the same nam
 | `ADMIN_TELEGRAM_USERNAME=<authorized-staging-operator-username>` | Bot | Existing bot configuration’s operator username, without `@`. Verify the account identity independently; a username alone is not proof of authorization. |
 | `BOT_TOKEN=<staging-telegram-bot-token>` | Bot secret | Token for the staging bot, obtained from the authorized Telegram bot administrator. Do not reuse the production bot token. |
 | `API_URL=https://<voicednut-staging-api-origin>` | Bot | Must point the staging bot only at the matching staging API. |
-| `SCRIPTS_API_URL=https://<voicednut-staging-api-origin>` | Bot, optional | Optional scripts API origin; if omitted it falls back to `API_URL`. Keep it on staging if configured. |
+| `SCRIPTS_API_URL` / `TEMPLATES_API_URL` | Bot, deprecated | The Bot now uses canonical `API_URL` for all API requests. Legacy values are ignored; configure only the staging API origin in `API_URL`. |
 | `DB_SCHEMA_VERSION=2` and `DB_SCHEMA_STRICT=true` | API | Existing schema guard settings (these are the repository defaults/examples). Do not bypass schema guardrails. Apply schema changes only through the approved staging deployment/migration workflow. |
 
 ### Code validation versus readiness

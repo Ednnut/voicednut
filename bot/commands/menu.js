@@ -4,6 +4,7 @@ const { getAccessProfile } = require('../utils/capabilities');
 const { cancelActiveFlow, resetSession } = require('../utils/sessionState');
 const { escapeHtml, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
+const { getMenuRowsForAccess } = require('./manifest');
 
 function getMiniAppLaunchUrl() {
     const configured = String(config.miniApp?.url || '').trim();
@@ -35,40 +36,16 @@ async function handleMenu(ctx) {
         const isAuthorized = Boolean(access.isAuthorized);
         const isOwner = access.isAdmin;
 
-        const kb = new InlineKeyboard()
-            .text(isAuthorized ? '📞 Call' : '🔒 Call', buildCallbackData(ctx, 'CALL'))
-            .text(isAuthorized ? '💬 SMS' : '🔒 SMS', buildCallbackData(ctx, 'SMS'))
-            .row()
-            .text(isAuthorized ? '📧 Email' : '🔒 Email', buildCallbackData(ctx, 'EMAIL'))
-            .text(isAuthorized ? '📜 Call Log' : '🔒 Call Log', buildCallbackData(ctx, 'CALLLOG'));
-
-        if (isAuthorized) {
-            kb.row()
-                .text('📚 Guide', buildCallbackData(ctx, 'GUIDE'))
-                .text('ℹ️ Help', buildCallbackData(ctx, 'HELP'));
-            if (isOwner) {
-                kb.row()
-                    .text('🏥 Health', buildCallbackData(ctx, 'HEALTH'))
-                    .text('🔍 Status', buildCallbackData(ctx, 'STATUS'));
-            } else {
-                kb.row().text('🏥 Health', buildCallbackData(ctx, 'HEALTH'));
+        const kb = new InlineKeyboard();
+        const menuRows = getMenuRowsForAccess(access);
+        menuRows.forEach((row, index) => {
+            for (const action of row) {
+                kb.text(action.text, buildCallbackData(ctx, action.callback));
             }
-        } else {
-            kb.row()
-                .text('📚 Guide', buildCallbackData(ctx, 'GUIDE'))
-                .text('ℹ️ Help', buildCallbackData(ctx, 'HELP'));
-        }
+            if (index < menuRows.length - 1) kb.row();
+        });
 
         if (isOwner) {
-            kb.row()
-                .text('👥 Users', buildCallbackData(ctx, 'USERS'))
-                .text('🧰 Scripts', buildCallbackData(ctx, 'SCRIPTS'))
-                .row()
-                .text('📵 Caller Flags', buildCallbackData(ctx, 'CALLER_FLAGS'))
-                .text('☎️ Provider', buildCallbackData(ctx, 'PROVIDER_STATUS'))
-                .row()
-                .text('📤 SMS Sender', buildCallbackData(ctx, 'BULK_SMS'))
-                .text('📧 Mailer', buildCallbackData(ctx, 'BULK_EMAIL'));
             appendMiniAppLaunchButton(kb);
         } else if (!isAuthorized) {
             const adminUsername = (config.admin.username || '').replace(/^@/, '');

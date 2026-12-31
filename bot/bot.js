@@ -19,10 +19,14 @@ try {
   throw error;
 }
 const { conversations, createConversation } = conversationsPkg;
-const axios = require("axios");
 const httpClient = require("./utils/httpClient");
 const config = require("./config");
-const { attachHmacAuth } = require("./utils/apiAuth");
+const {
+  DIRECT_COMMANDS,
+  getCommandsForAccess,
+  registerCommandModules,
+} = require("./commands/manifest");
+const { validateApiStartupHandshake } = require("./utils/apiStartupHandshake");
 const {
   clearMenuMessages,
   getLatestMenuMessageId,
@@ -49,19 +53,6 @@ const {
   requireCapability,
 } = require("./utils/capabilities");
 
-const apiOrigins = new Set();
-try {
-  apiOrigins.add(new URL(config.apiUrl).origin);
-} catch (_) {}
-try {
-  apiOrigins.add(new URL(config.scriptsApiUrl).origin);
-} catch (_) {}
-
-attachHmacAuth(axios, {
-  secret: config.apiAuth?.hmacSecret,
-  allowedOrigins: apiOrigins,
-  defaultBaseUrl: config.apiUrl,
-});
 const {
   initialSessionState,
   ensureSession,
@@ -341,38 +332,20 @@ bot.catch((err) => {
   }
 });
 
-async function validateTemplatesApiConnectivity() {
-  const healthUrl = new URL("/health", config.scriptsApiUrl).toString();
+async function validateApiStartupConnectivity() {
   try {
-    const response = await httpClient.get(null, healthUrl, { timeout: 5000 });
-    const contentType = response.headers?.["content-type"] || "";
-    if (!contentType.includes("application/json")) {
-      throw new Error(
-        `healthcheck returned ${contentType || "unknown"} content`,
-      );
-    }
-    if (response.data?.status && response.data.status !== "healthy") {
-      throw new Error(`service reported status "${response.data.status}"`);
-    }
-    console.log(`✅ Templates API reachable (${healthUrl})`);
+    const result = await validateApiStartupHandshake(httpClient, config.apiUrl);
+    console.log(`✅ API handshake passed (contract ${result.contractVersion}, API ${result.apiVersion}, readiness ${result.readinessStatus})`);
+    return result;
   } catch (error) {
-    let reason;
-    if (error.response) {
-      const status = error.response.status;
-      const statusText = error.response.statusText || "";
-      reason = `HTTP ${status} ${statusText}`;
-    } else if (error.request) {
-      reason = "no response received";
-    } else {
-      reason = error.message;
-    }
-    throw new Error(`Unable to reach Templates API at ${healthUrl}: ${reason}`);
+    const code = String(error?.code || 'api_startup_handshake_failed').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 80);
+    throw new Error(`API startup compatibility handshake failed (${code})`);
   }
 }
 
 // Import dependencies
 const { expireInactiveUsers } = require("./db/db");
-const { callFlow, registerCallCommand } = require("./commands/call");
+const { callFlow } = require("./commands/call");
 const {
   smsFlow,
   bulkSmsFlow,
@@ -388,7 +361,6 @@ const {
   sendBulkSmsList,
   sendBulkSmsStats,
   sendBulkSmsPreflightCard,
-  registerSmsCommands,
 } = require("./commands/sms");
 const {
   emailFlow,
@@ -404,23 +376,20 @@ const {
   sendBulkEmailStats,
   sendBulkEmailPreflightCard,
   emailHistoryFlow,
-  registerEmailCommands,
   sendEmailStatusCard,
   sendEmailTimeline,
   sendBulkStatusCard,
 } = require("./commands/email");
-const { scriptsFlow, registerScriptsCommand } = require("./commands/scripts");
-const { personaFlow, registerPersonaCommand } = require("./commands/persona");
+const { scriptsFlow } = require("./commands/scripts");
+const { personaFlow } = require("./commands/persona");
 const {
   renderCalllogMenu,
   calllogRecentFlow,
   calllogSearchFlow,
   calllogDetailsFlow,
   calllogEventsFlow,
-  registerCalllogCommand,
 } = require("./commands/calllog");
 const {
-  registerProviderCommand,
   handleProviderSwitch,
   renderProviderMenu,
   renderProviderConfirm,
@@ -432,23 +401,20 @@ const {
   addUserFlow,
   promoteFlow,
   removeUserFlow,
-  registerUserListCommand,
   renderUsersMenu,
   sendUsersList,
 } = require("./commands/users");
 const {
-  registerCallerFlagsCommand,
   renderCallerFlagsMenu,
   sendCallerFlagsList,
   callerFlagAllowFlow,
   callerFlagBlockFlow,
   callerFlagSpamFlow,
 } = require("./commands/callerFlags");
-const { registerHelpCommand, handleHelp } = require("./commands/help");
-const { registerMenuCommand, handleMenu } = require("./commands/menu");
-const { registerGuideCommand, handleGuide } = require("./commands/guide");
+const { handleHelp } = require("./commands/help");
+const { handleMenu } = require("./commands/menu");
+const { handleGuide } = require("./commands/guide");
 const {
-  registerApiCommands,
   handleStatusCommand,
   handleHealthCommand,
 } = require("./commands/api");
@@ -488,23 +454,8 @@ bot.use(wrapConversation(callerFlagAllowFlow, "callerflag-allow-conversation"));
 bot.use(wrapConversation(callerFlagBlockFlow, "callerflag-block-conversation"));
 bot.use(wrapConversation(callerFlagSpamFlow, "callerflag-spam-conversation"));
 
-// Register command handlers
-registerCallCommand(bot);
-registerSmsCommands(bot);
-registerEmailCommands(bot);
-registerScriptsCommand(bot);
-registerUserListCommand(bot);
-registerPersonaCommand(bot);
-registerCalllogCommand(bot);
-registerCallerFlagsCommand(bot);
-
-// Register non-conversation commands
-registerHelpCommand(bot);
-registerMenuCommand(bot);
-registerGuideCommand(bot);
-registerApiCommands(bot);
-registerProviderCommand(bot);
-bot.command("admin", handleAdminMiniAppCommand);
+registerCommandModules(bot);
+bot.command(DIRECT_COMMANDS.admin, handleAdminMiniAppCommand);
 const API_BASE = config.apiUrl;
 const MENU_EXEMPT_CALLBACK_PREFIXES = ["alert:", "lc:", "tr:", "rca:", "retry:", "recap:"];
 
@@ -607,7 +558,7 @@ async function handleAdminMiniAppCommand(ctx) {
 }
 
 // Start command handler
-bot.command("start", async (ctx) => {
+bot.command(DIRECT_COMMANDS.start, async (ctx) => {
   try {
     expireInactiveUsers();
 
@@ -1274,55 +1225,11 @@ bot.on("callback_query:data", async (ctx) => {
   }
 });
 
-const TELEGRAM_COMMANDS = [
-  { command: "start", description: "Start or restart the bot" },
-  { command: "help", description: "Show available commands" },
-  { command: "menu", description: "Show quick action menu" },
-  { command: "guide", description: "Show detailed usage guide" },
-  { command: "health", description: "Check bot and API health" },
-  { command: "call", description: "Start outbound voice call" },
-  { command: "calllog", description: "Call history and search" },
-  { command: "sms", description: "Open SMS center" },
-  { command: "email", description: "Open Email center" },
-  { command: "smssender", description: "Bulk SMS center (admin only)" },
-  { command: "mailer", description: "Bulk email center (admin only)" },
-  { command: "scripts", description: "Manage call & SMS scripts (admin only)" },
-  { command: "persona", description: "Manage personas (admin only)" },
-  { command: "provider", description: "Manage call provider (admin only)" },
-  { command: "callerflags", description: "Manage caller flags (admin only)" },
-  { command: "users", description: "Manage users (admin only)" },
-  { command: "admin", description: "Open Mini App admin console" },
-  { command: "status", description: "System status (admin only)" },
-];
-
-const TELEGRAM_COMMANDS_GUEST = [
-  { command: "start", description: "Start or restart the bot" },
-  { command: "help", description: "Learn how the bot works" },
-  { command: "menu", description: "Browse the feature menu" },
-  { command: "guide", description: "View the user guide" },
-];
-
-const TELEGRAM_COMMANDS_USER = [
-  { command: "start", description: "Start or restart the bot" },
-  { command: "help", description: "Show available commands" },
-  { command: "menu", description: "Show quick action menu" },
-  { command: "guide", description: "Show detailed usage guide" },
-  { command: "health", description: "Check bot and API health" },
-  { command: "call", description: "Start outbound voice call" },
-  { command: "calllog", description: "Call history and search" },
-  { command: "sms", description: "Open SMS center" },
-  { command: "email", description: "Open Email center" },
-];
-
 async function syncChatCommands(ctx, access) {
   if (!ctx.chat || ctx.chat.type !== "private") {
     return;
   }
-  const commands = access?.isAuthorized
-    ? access.isAdmin
-      ? TELEGRAM_COMMANDS
-      : TELEGRAM_COMMANDS_USER
-    : TELEGRAM_COMMANDS_GUEST;
+  const commands = getCommandsForAccess(access);
   try {
     await bot.api.setMyCommands(commands, {
       scope: { type: "chat", chat_id: ctx.chat.id },
@@ -1351,7 +1258,7 @@ bot.on("message:text", async (ctx) => {
 
 async function bootstrap() {
   try {
-    await validateTemplatesApiConnectivity();
+    await validateApiStartupConnectivity();
   } catch (error) {
     console.error(`❌ ${error.message}`);
     process.exit(1);
@@ -1359,7 +1266,7 @@ async function bootstrap() {
 
   console.log("🚀 Starting Voice Call Bot...");
   try {
-    await bot.api.setMyCommands(TELEGRAM_COMMANDS);
+    await bot.api.setMyCommands(getCommandsForAccess({ isAuthorized: true, isAdmin: true }));
     console.log("✅ Telegram commands registered");
     await bot.start();
     console.log("✅ Voice Call Bot is running!");

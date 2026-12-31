@@ -1,5 +1,8 @@
 const axios = require('axios');
+const crypto = require('crypto');
 const config = require('../config');
+const { attachHmacAuth } = require('./apiAuth');
+const { getAdminTokenForTelegramUser } = require('./releaseApprovalApi');
 
 const DEFAULT_TIMEOUT_MS = 12000;
 const ADMIN_HEADER = 'x-admin-token';
@@ -9,16 +12,24 @@ try {
     ADMIN_ORIGINS.add(new URL(config.apiUrl).origin);
   }
 } catch (_) {}
-try {
-  if (config.scriptsApiUrl) {
-    ADMIN_ORIGINS.add(new URL(config.scriptsApiUrl).origin);
-  }
-} catch (_) {}
+
+/**
+ * @typedef {{ retries?: number, baseDelayMs?: number, maxDelayMs?: number, jitterRatio?: number, retryOn?: (error: any) => boolean }} ApiRetryOptions
+ * @typedef {{ safeParse: (value: unknown) => { success: true, data: unknown } | { success: false, error?: { issues?: Array<{ path?: unknown[] }> } } }} ApiRuntimeSchema
+ * @typedef {{ timeout?: number, headers?: Record<string, string>, params?: Record<string, unknown>, signal?: AbortSignal, admin?: boolean, retry?: ApiRetryOptions, requestSchema?: ApiRuntimeSchema, responseSchema?: ApiRuntimeSchema }} ApiRequestOptions
+ * @typedef {{ data: any, status?: number, headers?: Record<string, any> }} ApiResponse
+ */
+attachHmacAuth(axios, {
+  secret: config.apiAuth?.hmacSecret,
+  allowedOrigins: ADMIN_ORIGINS,
+  defaultBaseUrl: config.apiUrl,
+});
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** @param {() => Promise<any>} fn @param {ApiRetryOptions} [options] */
 async function withRetry(fn, options = {}) {
   const {
     retries = 2,
@@ -76,17 +87,28 @@ function shouldAttachAdmin(url) {
   }
 }
 
-function withAdminHeader(headers = {}, enableAdmin = true) {
+function withAdminHeader(headers = {}, enableAdmin = true, ctx = null) {
   const merged = { ...headers };
-  if (enableAdmin && config.admin?.apiToken && !merged[ADMIN_HEADER]) {
-    merged[ADMIN_HEADER] = config.admin.apiToken;
+  if (enableAdmin && !merged[ADMIN_HEADER]) {
+    const token = getAdminTokenForTelegramUser(
+      config.admin?.namedApiTokensByTelegramUserId,
+      ctx?.from?.id,
+      config.admin?.apiToken,
+    );
+    if (token) merged[ADMIN_HEADER] = token;
   }
   return merged;
 }
 
-function normalizeOptions(options = {}, url) {
+/** @param {ApiRequestOptions} [options] @param {string} [url] @param {{ from?: { id?: number | string } } | null} [ctx] */
+function normalizeOptions(options = {}, url, ctx = null) {
   const enableAdmin = options.admin !== false && shouldAttachAdmin(url);
-  const headers = withAdminHeader(options.headers || {}, enableAdmin);
+  const headers = withAdminHeader(options.headers || {}, enableAdmin, ctx);
+  if (enableAdmin && !headers['x-request-id']) {
+    headers['x-request-id'] = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : crypto.randomBytes(16).toString('hex');
+  }
   const timeout = Number.isFinite(options.timeout) ? options.timeout : DEFAULT_TIMEOUT_MS;
   return {
     ...options,
@@ -183,24 +205,54 @@ function getUserMessage(error, fallback = 'API request failed.') {
 }
 
 function getRetryOptions(method, retry) {
-  return retry === undefined && method === 'post' ? { retries: 0 } : retry;
+  if (retry !== undefined) return retry;
+  return ['get', 'head', 'options'].includes(String(method || '').toLowerCase())
+    ? undefined
+    : { retries: 0 };
 }
 
+/** @param {ApiRuntimeSchema | undefined | null} schema @param {unknown} value @param {'request' | 'response'} kind @returns {unknown} */
+function validateApiValue(schema, value, kind) {
+  if (schema === undefined || schema === null) return value;
+  if (!schema || typeof schema.safeParse !== 'function') {
+    const error = new TypeError(`${kind} schema must provide safeParse()`);
+    error.code = 'api_schema_invalid';
+    throw error;
+  }
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  const error = new Error(`API ${kind} validation failed`);
+  error.code = `api_${kind}_validation_failed`;
+  error.field_paths = Array.isArray(parsed.error?.issues)
+    ? parsed.error.issues.slice(0, 20).map((issue) => Array.isArray(issue.path)
+      ? issue.path.map((part) => String(part).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)).join('.')
+      : '').filter(Boolean)
+    : [];
+  throw error;
+}
+
+/** @param {'get' | 'post' | 'put' | 'patch' | 'delete'} method @param {{ from?: { id?: number | string } } | null} ctx @param {string} url @param {unknown} data @param {ApiRequestOptions} [options] @returns {Promise<ApiResponse>} */
 async function request(method, ctx, url, data, options = {}) {
-  const normalized = normalizeOptions(options, url);
-  const { retry, ...axiosOptions } = normalized;
+  method = String(method || 'get').toLowerCase();
+  const normalized = normalizeOptions(options, url, ctx);
+  const { retry, requestSchema, responseSchema, ...axiosOptions } = normalized;
   const retryOptions = getRetryOptions(method, retry);
+  const validatedData = validateApiValue(requestSchema, data, 'request');
   try {
+    let response;
     if (method === 'get') {
-      return await withRetry(() => axios.get(url, axiosOptions), retryOptions);
+      response = await withRetry(() => axios.get(url, axiosOptions), retryOptions);
+    } else if (method === 'delete') {
+      response = await withRetry(() => axios.delete(url, axiosOptions), retryOptions);
+    } else if (method === 'put') {
+      response = await withRetry(() => axios.put(url, validatedData, axiosOptions), retryOptions);
+    } else if (method === 'patch') {
+      response = await withRetry(() => axios.patch(url, validatedData, axiosOptions), retryOptions);
+    } else {
+      response = await withRetry(() => axios.post(url, validatedData, axiosOptions), retryOptions);
     }
-    if (method === 'delete') {
-      return await withRetry(() => axios.delete(url, axiosOptions), retryOptions);
-    }
-    if (method === 'put') {
-      return await withRetry(() => axios.put(url, data, axiosOptions), retryOptions);
-    }
-    return await withRetry(() => axios.post(url, data, axiosOptions), retryOptions);
+    if (responseSchema) response.data = validateApiValue(responseSchema, response.data, 'response');
+    return response;
   } catch (error) {
     logError(error, { method: method.toUpperCase(), url });
     const enriched = enrichError(error, { method: method.toUpperCase(), url });
@@ -211,18 +263,22 @@ async function request(method, ctx, url, data, options = {}) {
   }
 }
 
+/** @param {{ from?: { id?: number | string } } | null} ctx @param {string} url @param {ApiRequestOptions} [options] @returns {Promise<ApiResponse>} */
 async function get(ctx, url, options = {}) {
   return request('get', ctx, url, null, options);
 }
 
+/** @param {{ from?: { id?: number | string } } | null} ctx @param {string} url @param {unknown} data @param {ApiRequestOptions} [options] @returns {Promise<ApiResponse>} */
 async function post(ctx, url, data, options = {}) {
   return request('post', ctx, url, data, options);
 }
 
+/** @param {{ from?: { id?: number | string } } | null} ctx @param {string} url @param {unknown} data @param {ApiRequestOptions} [options] @returns {Promise<ApiResponse>} */
 async function put(ctx, url, data, options = {}) {
   return request('put', ctx, url, data, options);
 }
 
+/** @param {{ from?: { id?: number | string } } | null} ctx @param {string} url @param {ApiRequestOptions} [options] @returns {Promise<ApiResponse>} */
 async function del(ctx, url, options = {}) {
   return request('delete', ctx, url, null, options);
 }
@@ -237,5 +293,6 @@ module.exports = {
   get,
   post,
   put,
-  del
+  del,
+  request
 };

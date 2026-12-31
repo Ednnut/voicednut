@@ -3,6 +3,7 @@ const config = require('../config');
 const { getAccessProfile } = require('../utils/capabilities');
 const { escapeHtml, renderMenu } = require('../utils/ui');
 const { buildCallbackData } = require('../utils/actions');
+const { getHelpCommandGroups } = require('./manifest');
 
 function getMiniAppLaunchUrl() {
     const configured = String(config.miniApp?.url || '').trim();
@@ -33,25 +34,7 @@ async function handleHelp(ctx) {
 
         const formatLines = (items) => items.map((item) => `• ${escapeHtml(item)}`).join('\n');
 
-        const callList = [
-            '📞 /call — launch a fresh voice session (requires access)',
-            '📜 /calllog — browse recent calls, search, and events'
-        ];
-
-        const smsList = [
-            '💬 /sms — open the SMS center (send, schedule, status, threads, stats)'
-        ];
-
-        const emailList = [
-            '📧 /email — open the Email center (send, status, templates)'
-        ];
-
-        const infoList = [
-            '🩺 /health or /ping — check bot & API health',
-            '📚 /guide — view the master user guide (access required)',
-            '📋 /menu — reopen quick actions (access required)',
-            '❓ /help — show this message again'
-        ];
+        const helpCommands = getHelpCommandGroups(isOwner);
 
         const quickUsage = [
             'Use /call or the 📞 button to get started',
@@ -74,26 +57,15 @@ async function handleHelp(ctx) {
 
         const helpSections = [
             `<b>${escapeHtml('AI calling controls and command guide.')}</b>`,
-            `<b>Call Tools</b>\n${formatLines(callList)}`,
-            `<b>SMS Tools</b>\n${formatLines(smsList)}`,
-            `<b>Email Tools</b>\n${formatLines(emailList)}`,
-            `<b>Navigation & Info</b>\n${formatLines(infoList)}`,
+            `<b>Call Tools</b>\n${formatLines(helpCommands.call)}`,
+            `<b>SMS Tools</b>\n${formatLines(helpCommands.sms)}`,
+            `<b>Email Tools</b>\n${formatLines(helpCommands.email)}`,
+            `<b>Navigation & Info</b>\n${formatLines(helpCommands.info)}`,
             `<b>Quick Usage Flow</b>\n${formatLines(quickUsage)}`
         ];
 
         if (isOwner) {
-            const adminList = [
-                '👥 /users — manage authorized personnel',
-                '📵 /callerflags — manage inbound caller flags',
-                '📣 /smssender — bulk SMS center',
-                '📦 /mailer — bulk email center',
-                '🧪 /status — deep system status',
-                '🧭 /admin — open the Mini App admin console',
-                '🧰 /scripts — manage reusable prompts',
-                '🍃 /persona — sculpt adaptive agents',
-                '🔀 /provider — view or switch voice providers'
-            ];
-            helpSections.push(`<b>Admin Toolkit</b>\n${formatLines(adminList)}`);
+            helpSections.push(`<b>Admin Toolkit</b>\n${formatLines(helpCommands.admin)}`);
         }
 
         helpSections.push(

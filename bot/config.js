@@ -24,7 +24,18 @@ if (!adminApiToken || !apiHmacSecret) {
   process.exit(1);
 }
 
-const scriptsApiUrl = process.env.SCRIPTS_API_URL || process.env.TEMPLATES_API_URL || process.env.API_URL;
+const apiUrl = String(process.env.API_URL).replace(/\/+$/, '');
+for (const deprecatedUrl of [process.env.SCRIPTS_API_URL, process.env.TEMPLATES_API_URL].filter(Boolean)) {
+  try {
+    if (new URL(deprecatedUrl).origin !== new URL(apiUrl).origin) {
+      console.warn('SCRIPTS_API_URL/TEMPLATES_API_URL are deprecated; Bot requests use canonical API_URL');
+      break;
+    }
+  } catch (_) {
+    console.warn('SCRIPTS_API_URL/TEMPLATES_API_URL are deprecated; Bot requests use canonical API_URL');
+    break;
+  }
+}
 function parseTelegramNamedAdminTokens(rawValue) {
   const result = parseNamedAdminTokens(rawValue, {
     actorPattern: /^\d{1,20}$/,
@@ -56,9 +67,9 @@ function parsePositiveInt(value, fallback) {
 
 try {
   // eslint-disable-next-line no-new
-  new URL(scriptsApiUrl);
+  new URL(apiUrl);
 } catch (error) {
-  console.error(`❌ Invalid SCRIPTS_API_URL: ${scriptsApiUrl || 'undefined'} (${error.message})`);
+  console.error(`❌ Invalid API_URL: ${apiUrl || 'undefined'} (${error.message})`);
   process.exit(1);
 }
 
@@ -71,9 +82,8 @@ module.exports = {
     apiToken: adminApiToken,
     namedApiTokensByTelegramUserId: namedAdminTokensByTelegramUserId,
   },
-  apiUrl: process.env.API_URL,
+  apiUrl,
   botToken: process.env.BOT_TOKEN,
-  scriptsApiUrl,
   miniApp: {
     url: miniAppUrl
   },

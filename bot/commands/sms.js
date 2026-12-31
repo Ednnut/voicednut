@@ -2,6 +2,7 @@ const config = require('../config');
 const httpClient = require('../utils/httpClient');
 const { getSmsStatus, listRecentSmsMessages, getStoredSmsConversation, getActiveSmsConversation, getBulkSmsStatus, getSmsServiceStats, getSmsDatabaseStats } = require('../utils/smsReadApi');
 const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
+const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
 const { getSmsScript, listSmsScripts } = require('../utils/smsScriptsReadApi');
 const { InlineKeyboard } = require('grammy');
 const {
@@ -355,9 +356,13 @@ async function fetchBulkSmsStatus(ctx, { limit = 10, hours = 24 } = {}) {
     return getBulkSmsStatus(httpClient, config.apiUrl, { limit, hours });
 }
 
-async function fetchSmsProviderStatus() {
+async function fetchSmsProviderStatus(ctx) {
     const status = await getOperatorProviderStatus(httpClient, config.apiUrl, {
-        'x-admin-token': config.admin.apiToken,
+        'x-admin-token': getAdminTokenForTelegramUser(
+            config.admin.namedApiTokensByTelegramUserId,
+            ctx?.from?.id,
+            config.admin.apiToken,
+        ),
         'Content-Type': 'application/json'
     }, { channel: 'sms' });
     return status || {};
@@ -365,7 +370,7 @@ async function fetchSmsProviderStatus() {
 
 async function sendBulkSmsPreflightCard(ctx) {
     try {
-        const status = await fetchSmsProviderStatus();
+        const status = await fetchSmsProviderStatus(ctx);
         const smsProvider = String(status.sms_provider || status.provider || 'unknown').toLowerCase();
         const readinessMap = status.sms_readiness || status.providers?.sms?.readiness || {};
         const isReady = readinessMap[smsProvider] !== false;

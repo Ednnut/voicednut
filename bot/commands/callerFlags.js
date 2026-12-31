@@ -87,9 +87,13 @@ async function renderCallerFlagsMenu(ctx, note = '') {
   await renderMenu(ctx, message, buildCallerFlagsKeyboard(ctx), { parseMode: 'Markdown' });
 }
 
-async function fetchCallerFlags(params = {}) {
+async function fetchCallerFlags(ctx, params = {}) {
   const response = await fetchCallerFlagsResponse(httpClient, config.apiUrl, params, {
-    [ADMIN_HEADER_NAME]: config.admin.apiToken,
+    [ADMIN_HEADER_NAME]: getAdminTokenForTelegramUser(
+      config.admin?.namedApiTokensByTelegramUserId,
+      ctx?.from?.id,
+      config.admin?.apiToken,
+    ),
   });
   return Array.isArray(response?.flags) ? response.flags : [];
 }
@@ -118,7 +122,7 @@ function formatFlagsList(flags = [], status = null) {
 async function sendCallerFlagsList(ctx, { status = null, limit = DEFAULT_LIMIT } = {}) {
   const safeStatus = status ? normalizeStatusInput(status) : null;
   const safeLimit = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(100, Number(limit))) : DEFAULT_LIMIT;
-  const flags = await fetchCallerFlags({
+  const flags = await fetchCallerFlags(ctx, {
     ...(safeStatus ? { status: safeStatus } : {}),
     limit: safeLimit
   });

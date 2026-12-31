@@ -8,6 +8,7 @@ const { listCallbackTasks, listReviewCases } = require('../utils/operatorQueueAp
 const { listProviderWebhookInbox } = require('../utils/providerWebhookInboxApi');
 const { getPublicHealth } = require('../utils/healthReadApi');
 const { getRecentCalls } = require('../utils/callLogApi');
+const { getAdminTokenForTelegramUser } = require('../utils/releaseApprovalApi');
 const { buildCallbackData } = require('../utils/actions');
 const {
     getOperatorReadiness,
@@ -116,8 +117,13 @@ async function handleStatusCommand(ctx) {
             'Accept': 'application/json',
             'Content-Type': 'application/json'
         };
-        if (config.admin?.apiToken) {
-            healthHeaders['x-admin-token'] = config.admin.apiToken;
+        const adminToken = getAdminTokenForTelegramUser(
+            config.admin?.namedApiTokensByTelegramUserId,
+            ctx.from?.id,
+            config.admin?.apiToken,
+        );
+        if (adminToken) {
+            healthHeaders['x-admin-token'] = adminToken;
         }
         const health = await getOperatorReadiness(httpClient, config.apiUrl, healthHeaders);
         const responseTime = Date.now() - startTime;

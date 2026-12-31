@@ -14,10 +14,9 @@ const SECTIONS = [
     ],
   },
   {
-    comments: ['# API the bot should call (point to /api server)'],
+    comments: ['# Canonical API the bot should call'],
     fields: [
       { key: 'API_URL', prompt: 'API URL', defaultValue: 'http://localhost:3000' },
-      { key: 'TEMPLATES_API_URL', prompt: 'Templates API URL', defaultValue: 'http://localhost:3000' },
     ],
   },
   {
