@@ -1,0 +1,110 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Provider neutral outbound calls",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/v1/agents": {
+      "get": {
+        "operationId": "listCallAgents",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "in": "query", "name": "provider", "schema": { "type": "string", "enum": ["speko", "twilio", "plivo", "vonage"] } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+          { "in": "query", "name": "cursor", "schema": { "type": "string" } },
+          { "in": "header", "name": "If-None-Match", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Provider scoped agent catalog" }, "304": { "description": "Catalog has not changed" }, "503": { "description": "Catalog unavailable" } }
+      }
+    },
+    "/api/v1/call-scripts": {
+      "get": {
+        "operationId": "listCallScripts",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+          { "in": "query", "name": "cursor", "schema": { "type": "string" } },
+          { "in": "header", "name": "If-None-Match", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Paginated call script catalog" }, "304": { "description": "Catalog has not changed" }, "503": { "description": "Catalog unavailable" } }
+      }
+    },
+    "/api/v1/agents/{id}": {
+      "get": {
+        "operationId": "getCallAgent",
+        "security": [{ "adminToken": [] }],
+        "parameters": [
+          { "in": "path", "name": "id", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "provider", "schema": { "type": "string", "enum": ["speko", "twilio", "plivo", "vonage"] } }
+        ],
+        "responses": { "200": { "description": "Agent details" }, "404": { "description": "Agent not found" } }
+      }
+    },
+    "/api/v1/call-options": {
+      "get": {
+        "operationId": "getCallOptions",
+        "security": [{ "adminToken": [] }],
+        "parameters": [{ "in": "query", "name": "provider", "schema": { "type": "string", "enum": ["speko", "twilio", "plivo", "vonage"] } }],
+        "responses": { "200": { "description": "Provider readiness and call capability options" } }
+      }
+    },
+    "/api/v1/calls/preflight": {
+      "post": {
+        "operationId": "preflightOutboundCall",
+        "security": [{ "adminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallPreflightRequest" } } } },
+        "responses": { "200": { "description": "Preflight passed" }, "409": { "description": "Provider changed" }, "422": { "description": "Consent or preflight blocked" } }
+      }
+    },
+    "/api/v1/calls": {
+      "post": {
+        "operationId": "createOutboundCall",
+        "security": [{ "adminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CallDispatchRequest" } } } },
+        "responses": { "200": { "description": "Call accepted or idempotently replayed" }, "409": { "description": "Provider or selected agent version changed" }, "422": { "description": "Consent, preflight, caller ID, or scheduling blocked" } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "adminToken": { "type": "apiKey", "in": "header", "name": "x-admin-token" } },
+    "schemas": {
+      "CustomerDetails": {
+        "type": "object",
+        "required": ["phone", "consentConfirmed"],
+        "properties": {
+          "phone": { "type": "string", "pattern": "^\\+[1-9][0-9]{1,14}$" },
+          "name": { "type": "string", "maxLength": 200 },
+          "company": { "type": "string", "maxLength": 200 },
+          "objective": { "type": "string", "maxLength": 500 },
+          "language": { "type": "string", "maxLength": 64 },
+          "timezone": { "type": "string", "maxLength": 128 },
+          "consentConfirmed": { "type": "boolean" }
+        }
+      },
+      "CallPreflightRequest": {
+        "type": "object",
+        "required": ["customer", "provider"],
+        "properties": {
+          "customer": { "$ref": "#/components/schemas/CustomerDetails" },
+          "provider": { "type": "string", "enum": ["speko", "twilio", "plivo", "vonage"] },
+          "agentId": { "type": "string" },
+          "agentVersion": { "type": "integer", "minimum": 1 },
+          "scriptId": { "type": ["string", "integer"] },
+          "scriptVersion": { "type": "integer", "minimum": 1 },
+          "variables": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] } }
+        }
+      },
+      "CallDispatchRequest": {
+        "allOf": [
+          { "$ref": "#/components/schemas/CallPreflightRequest" },
+          { "type": "object", "required": ["idempotencyKey"], "properties": {
+            "callerId": { "type": "string" },
+            "schedule": { "type": "object" },
+            "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 160 }
+          } }
+        ]
+      }
+    }
+  }
+}

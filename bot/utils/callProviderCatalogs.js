@@ -1,10 +1,16 @@
 function normalizeSpekoAgentCatalog(data = {}) {
-  const agents = Array.isArray(data?.agents) ? data.agents : null;
+  const agents = Array.isArray(data?.agents)
+    ? data.agents
+    : Array.isArray(data?.items)
+      ? data.items
+      : null;
   if (!agents) throw new Error('Speko returned an invalid agent catalogue response.');
   const normalized = agents
     .map((agent) => ({
+      ...agent,
       id: String(agent?.id || '').trim(),
       label: String(agent?.name || agent?.id || '').trim(),
+      readiness: String(agent?.readiness || agent?.status || 'unknown').trim(),
     }))
     .filter((agent) => agent.id);
   return {

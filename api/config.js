@@ -851,6 +851,30 @@ const callCanarySloMaxTimeoutEvents = Number(
 const callCanarySloMaxStallEvents = Number(
   readEnv("CALL_CANARY_SLO_MAX_STALL_EVENTS") || "2",
 );
+const redisUrl = String(readEnv("REDIS_URL") || "").trim();
+const redisTlsEnabled = readBooleanEnv("REDIS_TLS_ENABLED", false);
+const redisKeyPrefix = String(readEnv("REDIS_KEY_PREFIX") || "voicednut").trim().slice(0, 64);
+const sentryDsn = String(readEnv("SENTRY_DSN") || "").trim();
+const otelEnabled = readBooleanEnv("OTEL_ENABLED", false);
+const otelEndpoint = String(readEnv("OTEL_EXPORTER_OTLP_ENDPOINT") || "").trim();
+const otelServiceName = String(readEnv("OTEL_SERVICE_NAME") || "voicednut-api").trim().slice(0, 128);
+
+if (redisUrl) {
+  try {
+    const parsedRedisUrl = new URL(redisUrl);
+    if (!["redis:", "rediss:"].includes(parsedRedisUrl.protocol)) throw new Error("unsupported protocol");
+  } catch (error) {
+    throw new Error("REDIS_URL must be a redis:// or rediss:// URL");
+  }
+}
+if (otelEndpoint) {
+  try {
+    const parsedOtelEndpoint = new URL(otelEndpoint);
+    if (!["http:", "https:"].includes(parsedOtelEndpoint.protocol)) throw new Error("unsupported protocol");
+  } catch (error) {
+    throw new Error("OTEL_EXPORTER_OTLP_ENDPOINT must be a valid HTTP(S) URL");
+  }
+}
 const postCallQaEnabled = readBooleanEnv("POST_CALL_QA_ENABLED", false);
 const postCallQaShadowMode = readBooleanEnv("POST_CALL_QA_SHADOW_MODE", true);
 const postCallQaKillSwitch = readBooleanEnv("POST_CALL_QA_KILL_SWITCH", false);
@@ -1656,6 +1680,17 @@ module.exports = {
   database: {
     schemaVersion: Number(readEnv("DB_SCHEMA_VERSION") || "2"),
     schemaStrict: String(readEnv("DB_SCHEMA_STRICT") || "true").toLowerCase() === "true",
+  },
+  redis: {
+    url: redisUrl || null,
+    tlsEnabled: redisTlsEnabled,
+    keyPrefix: redisKeyPrefix,
+  },
+  observability: {
+    sentryDsn: sentryDsn || null,
+    otelEnabled,
+    otelEndpoint: otelEndpoint || null,
+    otelServiceName,
   },
   admin: {
     apiToken: adminApiToken,

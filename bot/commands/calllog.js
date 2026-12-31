@@ -370,9 +370,23 @@ async function calllogDetailsFlow(conversation, ctx) {
                 lines.push(`Showing ${preview.length} of ${transcripts.length} transcript entries.`);
             }
         }
+        const repeatPhone = String(call.phone_number || '').trim();
+        let repeatKeyboard = buildCalllogResultKeyboard(ctx);
+        if (repeatPhone) {
+            ctx.session.callAgainPrefill = {
+                phoneNumber: repeatPhone,
+                victimName: '',
+                sourceCallSid: String(call.call_sid || callSid),
+                updatedAt: Date.now(),
+            };
+            repeatKeyboard = new InlineKeyboard()
+                .text('🔁 Call again', buildCallbackData(ctx, 'CALL_AGAIN'))
+                .row()
+                .text('⬅️ Back to Call Log', buildCallbackData(ctx, 'CALLLOG'));
+        }
         await ctx.reply(section('📄 Call Details', lines), {
             parse_mode: 'Markdown',
-            reply_markup: buildCalllogResultKeyboard(ctx)
+            reply_markup: repeatKeyboard
         });
     } catch (error) {
         await ctx.reply(httpClient.getUserMessage(error, 'Failed to fetch call details.'), {

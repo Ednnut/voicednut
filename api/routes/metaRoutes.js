@@ -7,6 +7,11 @@ const API_CAPABILITIES = Object.freeze([
   "provider_status",
   "outbound_call",
   "call_timeline",
+  "call_options",
+  "provider_catalog",
+  "operator_preferences",
+  "telemetry",
+  "slo_metrics",
 ]);
 
 function createApiMetaHandler(options = {}) {

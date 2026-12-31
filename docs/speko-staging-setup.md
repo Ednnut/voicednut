@@ -1,6 +1,6 @@
 # Speko staging setup checklist
 
-**Status:** NOT READY. The latest zero-network preflight on 2026-12-28T01:06:42.241Z found required staging credentials/settings and origins absent from the current process (1 pass, 9 fail, 4 skip); whether any are saved in GitHub secret settings is unverified. This guide contains names and placeholders only; never put real secret values in this document, Git, command output, or tickets.
+**Status:** NOT READY. The latest zero-network preflight on 2026-12-31T18:04:24Z found the staging workspace attestation, SPEKO API key and agent ID, explicit provider-approved API origin, staging API origin, and webhook secret missing from the current process (4 pass, 6 fail, 4 skip). The staging destination check was skipped because the workspace is not attested; account-level Codespaces secrets and remote staging resources remain unverified. This guide contains names and placeholders only; never put real secret values in this document, Git, command output, or tickets.
 
 This checklist is for the existing operator-initiated Speko outbound path only. It does not enable customer calls, inbound calling, agent tools, or production access. A real PSTN call still requires separate explicit operator approval.
 

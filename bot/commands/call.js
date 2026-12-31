@@ -1,9 +1,13 @@
 const { randomUUID } = require('crypto');
+const { getCallingHoursWarning } = require('../utils/callValidation');
 const config = require('../config');
 const httpClient = require('../utils/httpClient');
 const { getCallScriptForBot, listCallScriptsForBot } = require('../utils/callScriptReadApi');
+const { askScriptSelectionWithPagination } = require('./scripts');
 const { getOutboundCallAttempt } = require('../utils/callAttemptReadApi');
-const { getSpekoAgentCatalog } = require('../utils/spekoAgentCatalogApi');
+const { listCallAgents, getCallAgent } = require('../utils/callAgentApi');
+const { normalizeCallCatalogCache } = require('../utils/callCatalogCache');
+const { getCallOptions: fetchCallOptions } = require('../utils/callOptionsApi');
 const { listSpekoTtsVoices } = require('../utils/spekoTtsVoicesApi');
 const { getOperatorProviderStatus } = require('../utils/operatorProviderApi');
 const { getProviderPreflight } = require('../utils/providerPreflightApi');
@@ -231,7 +235,11 @@ function formatPlaceholderSummary(placeholderValues = {}) {
   if (entries.length === 0) {
     return 'None';
   }
-  return entries.map(([key, value]) => `${key}=${value}`).join(', ');
+  return entries.map(([key, value]) => {
+    const sensitive = /(?:phone|number|email|address|account|card|pin|password|token|secret)/i.test(key);
+    const rendered = sensitive ? `••••${String(value).slice(-4)}` : String(value).slice(0, 100);
+    return `${key}=${rendered}`;
+  }).join(', ');
 }
 
 function getExpectedFollowUpMode(profileFlow) {
@@ -264,22 +272,122 @@ async function getActiveCallProvider(telegramUserId) {
   return String(status?.provider || '').trim().toLowerCase() || null;
 }
 
+function getVerifiedCallProviderReadiness(status, provider) {
+  const readiness = status?.providers?.call?.readiness;
+  if (readiness && typeof readiness[provider] === 'boolean') return readiness[provider];
+  const direct = status?.[`${provider}_ready`];
+  return typeof direct === 'boolean' ? direct : null;
+}
+
+function formatProviderFact(value) {
+  if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 80);
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return 'Not reported';
+}
+
+function formatAgentReadiness(agent = {}) {
+  const readiness = String(agent.readiness || agent.status || 'unknown').trim().toLowerCase();
+  if (['ready', 'available', 'active'].includes(readiness)) return '🟢 Ready';
+  if (!readiness || readiness === 'unknown') return '⚪ Readiness unverified';
+  return `⚠️ ${readiness.slice(0, 48)}`;
+}
+
+function maskPhoneNumber(value) {
+  const normalized = String(value || '').trim();
+  const digits = normalized.replace(/\D/g, '');
+  if (digits.length < 4) return '••••';
+  return `••••${digits.slice(-4)}`;
+}
+
+function detectCallingCountry(number) {
+  const digits = String(number || '').replace(/\D/g, '');
+  if (digits.startsWith('1')) return 'North American Numbering Plan (+1; country is not uniquely identifiable)';
+  const callingCodes = [
+    ['44', 'United Kingdom'], ['61', 'Australia'], ['64', 'New Zealand'], ['91', 'India'],
+    ['81', 'Japan'], ['49', 'Germany'], ['33', 'France'], ['34', 'Spain'], ['39', 'Italy'],
+    ['55', 'Brazil'], ['52', 'Mexico'], ['27', 'South Africa'], ['65', 'Singapore'], ['971', 'United Arab Emirates'],
+  ];
+  const match = callingCodes.find(([code]) => digits.startsWith(code));
+  return match ? `${match[1]} (+${match[0]})` : `Calling code +${digits.slice(0, 3)} (country not identified)`;
+}
+
+async function collectOptionalCustomerField(ctx, label, currentValue, waitForMessage) {
+  await ctx.reply(`${label}${currentValue ? ` (current: ${currentValue})` : ''}. Type skip to leave blank${currentValue ? ', or keep to retain it' : ''}.`);
+  const response = String((await waitForMessage())?.message?.text || '').trim();
+  if (!response || response.toLowerCase() === 'skip') return '';
+  if (currentValue && response.toLowerCase() === 'keep') return currentValue;
+  return response.slice(0, 500);
+}
+
+function formatCallProviderCard(status, provider) {
+  const ready = getVerifiedCallProviderReadiness(status, provider);
+  const callState = status?.providers?.call || {};
+  return [
+    `Provider: ${toTitleCase(provider)} — ${ready === true ? 'Ready' : 'Warning'}`,
+    `Caller ID: ${formatProviderFact(status?.caller_id ?? callState.caller_id)}`,
+    `Quota: ${formatProviderFact(status?.quota ?? status?.quota_remaining ?? callState.quota)}`,
+    'Readiness is based on the API status response; caller ID and quota are shown only when reported.',
+  ].join('\n');
+}
+
+function validateCallVariable(name, value) {
+  const key = String(name || '').toLowerCase().replace(/[\s-]+/g, '_');
+  const text = String(value || '').trim();
+  if (!text) return { valid: false, hint: 'Enter a value; this script requires it.' };
+  if (text.length > 500) return { valid: false, hint: 'Keep the value under 500 characters.' };
+  if (/(?:email|e_mail)/.test(key) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) {
+    return { valid: false, hint: 'Enter a valid email address.' };
+  }
+  if (/(?:phone|mobile|telephone|e164)/.test(key) && !isValidPhoneNumber(text)) {
+    return { valid: false, hint: 'Enter a phone number in E.164 format, such as +16125151442.' };
+  }
+  if (/(?:amount|price|cost|balance|quantity|count|age|rate)/.test(key) && !/^-?\d+(?:\.\d{1,2})?$/.test(text)) {
+    return { valid: false, hint: 'Enter a numeric value.' };
+  }
+  if (/(?:date|dob|birth_date)/.test(key)) {
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(text) ? new Date(`${text}T00:00:00.000Z`) : null;
+    if (!date || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== text) {
+      return { valid: false, hint: 'Enter a real date as YYYY-MM-DD.' };
+    }
+  }
+  if (/(?:timezone|time_zone|tz)/.test(key)) {
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: text });
+    } catch (_error) {
+      return { valid: false, hint: 'Enter a valid IANA timezone such as America/Chicago.' };
+    }
+  }
+  return { valid: true, value: text };
+}
+
 async function collectPlaceholderValues(conversation, ctx, placeholders, ensureActive) {
   const values = {};
   for (const placeholder of placeholders) {
-    await ctx.reply(`✏️ Enter value for *${placeholder}* (type skip to leave unchanged):`, { parse_mode: 'Markdown' });
-    const update = await conversation.wait();
-    ensureActive();
-    const text = update?.message?.text?.trim();
-    if (text) {
-      await guardAgainstCommandInterrupt(ctx, text);
+    while (true) {
+      await ctx.reply(`✏️ Enter the required value for *${placeholder}* (${getCallVariableTypeHint(placeholder)}):`, { parse_mode: 'Markdown' });
+      const update = await conversation.wait();
+      ensureActive();
+      const text = update?.message?.text?.trim();
+      if (text) await guardAgainstCommandInterrupt(ctx, text);
+      const validation = validateCallVariable(placeholder, text);
+      if (!validation.valid) {
+        await ctx.reply(validation.hint);
+        continue;
+      }
+      values[placeholder] = validation.value;
+      break;
     }
-    if (!text || text.toLowerCase() === 'skip') {
-      continue;
-    }
-    values[placeholder] = text;
   }
   return values;
+}
+
+function getCallVariableTypeHint(name) {
+  const key = String(name || '').toLowerCase();
+  if (/(?:email|e_mail)/.test(key)) return 'email';
+  if (/(?:phone|mobile|telephone|e164)/.test(key)) return 'E.164 phone number';
+  if (/(?:amount|price|cost|balance|quantity|count|age|rate)/.test(key)) return 'number';
+  if (/(?:date|dob|birth_date)/.test(key)) return 'YYYY-MM-DD';
+  return 'text';
 }
 
 async function fetchCallScripts(telegramUserId) {
@@ -292,25 +400,60 @@ async function fetchCallScriptById(id, telegramUserId) {
   return data.script;
 }
 
-async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureActive) {
-  const response = await getSpekoAgentCatalog(httpClient, scriptsApiBase,
-    buildCallAdminHeaders(ctx.from?.id));
+async function selectProviderAgentForCall(conversation, ctx, script = {}, ensureActive, callOptions = null, provider = 'speko') {
+  let response = Array.isArray(callOptions?.agents?.items)
+    ? {
+      agents: callOptions.agents.items,
+      default_agent_id: callOptions.agents.default_agent_id || callOptions.recommended?.agent_id,
+      total: callOptions.agents.total,
+      next_cursor: callOptions.agents.next_cursor,
+      stale: callOptions.agents.stale,
+      catalog_stale: callOptions.catalog_stale === true,
+    }
+    : await listCallAgents(
+      httpClient,
+      scriptsApiBase,
+      provider,
+      buildCallAdminHeaders(ctx.from?.id),
+    );
+  let allAgents = Array.isArray(response?.agents) ? response.agents : Array.isArray(response?.items) ? response.items : [];
+  const catalogTotal = Number(response?.total ?? allAgents.length);
+  if (catalogTotal > allAgents.length || response?.next_cursor) {
+    try {
+      const fullCatalog = await listCallAgents(httpClient, scriptsApiBase, provider, buildCallAdminHeaders(ctx.from?.id), { limit: 100 });
+      ensureActive();
+      if (Array.isArray(fullCatalog?.items)) {
+        allAgents = fullCatalog.items;
+        response = { ...response, agents: allAgents, total: fullCatalog.total, next_cursor: fullCatalog.next_cursor };
+      }
+    } catch (error) {
+      if (!allAgents.length) throw error;
+      await ctx.reply('⚠️ The live agent catalog is unavailable. Showing the agents already loaded; dispatch will require a fresh preflight.');
+    }
+  }
+  if (response?.stale === true || response?.catalog_stale === true) {
+    await ctx.reply('⚠️ Showing a cached agent catalog. Fresh provider and version checks are required before dispatch.');
+  }
   ensureActive();
   const { agents, defaultAgentId } = normalizeSpekoAgentCatalog(response);
+  const catalogStale = response?.stale === true || response?.catalog_stale === true;
   if (!agents.length) {
-    throw new Error('Speko returned no available agents.');
+    throw new Error(`${toTitleCase(provider)} returned no available agents.`);
   }
   const listedAgentIds = new Set(agents.map((agent) => agent.id));
-  const selectableAgents = agents.slice(0, 20);
+  const selectableAgents = agents.slice(0, 12);
   const agentIdByOption = new Map();
   const agentOptions = selectableAgents.map((agent, index) => {
     const optionId = `agent-${index}`;
     agentIdByOption.set(optionId, agent.id);
-    return { id: optionId, label: `🧠 ${String(agent.label || agent.id).slice(0, 52)}` };
+    return {
+      id: optionId,
+      label: `${formatAgentReadiness(agent)} · 🧠 ${String(agent.label || agent.id).slice(0, 42)}`,
+    };
   });
-  const scriptAgentId = String(script.speko_agent_id || '').trim();
+  const scriptAgentId = String(script.speko_agent_id || script.agent_id || script.business_id || '').trim();
   if (scriptAgentId && !listedAgentIds.has(scriptAgentId)) {
-    await ctx.reply('⚠️ This script’s Speko agent is no longer in the workspace. Choose an available agent below.');
+    await ctx.reply(`⚠️ This script’s ${toTitleCase(provider)} agent is no longer in the workspace. Choose an available agent below.`);
   }
   if ((scriptAgentId && listedAgentIds.has(scriptAgentId)) || (!scriptAgentId && defaultAgentId)) {
     agentOptions.unshift({
@@ -323,13 +466,16 @@ async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureAct
   if (defaultAgentId) {
     agentOptions.push({ id: 'default', label: `Workspace default (${defaultAgentId.slice(0, 32)})` });
   }
+  if (agents.length > selectableAgents.length || response?.next_cursor) {
+    agentOptions.push({ id: 'browse', label: '🔎 Search and browse all agents' });
+  }
   agentOptions.push({ id: 'cancel', label: '❌ Cancel' });
   const agentSelection = await askOptionWithButtons(
     conversation,
     ctx,
-    '🧠 *Speko agent selection*\nChoose an available agent or this script’s agent template.',
+    `🧠 *${toTitleCase(provider)} agent selection*\nChoose an available agent or this script’s linked agent.`,
     agentOptions,
-    { prefix: 'call-speko-agent', columns: 1, ensureActive }
+    { prefix: 'call-provider-agent', columns: 1, ensureActive }
   );
   ensureActive();
   if (!agentSelection || agentSelection.id === 'cancel') {
@@ -337,22 +483,123 @@ async function selectSpekoAgentForCall(conversation, ctx, script = {}, ensureAct
   }
   if (agentSelection.id === 'script') {
     return {
-      speko_agent_id: scriptAgentId || defaultAgentId,
-      speko_agent_version: script.speko_agent_version || null,
+      ...(provider === 'speko'
+        ? { speko_agent_id: scriptAgentId || defaultAgentId, speko_agent_version: script.speko_agent_version || null }
+        : { agent_id: scriptAgentId || defaultAgentId, agent_version: script.agent_version || null }),
     };
   }
   if (agentSelection.id === 'default') {
-    return { speko_agent_id: defaultAgentId, speko_agent_version: null };
+    return provider === 'speko'
+      ? { speko_agent_id: defaultAgentId, speko_agent_version: null }
+      : { agent_id: defaultAgentId, agent_version: null };
   }
-  const selectedAgentId = agentIdByOption.get(agentSelection.id);
+  let selectedAgentId = agentIdByOption.get(agentSelection.id);
+  if (agentSelection.id === 'browse') {
+    const fullSelection = await askScriptSelectionWithPagination(conversation, ctx, {
+      prompt: `🧠 *${toTitleCase(provider)} agents*\nSearch by name, purpose, language, readiness, voice, tools, or knowledge.`,
+      items: allAgents,
+      prefix: 'call-provider-agent-picker',
+      pageSize: 8,
+      ensureActive,
+      searchLabel: 'name, purpose, language, readiness, voice, tools, or knowledge',
+      getItemId: (agent) => String(agent?.id || ''),
+      getItemLabel: (agent) => [
+        agent?.name || agent?.id,
+        agent?.purpose || agent?.description,
+        agent?.language,
+        agent?.readiness,
+        agent?.voice_model || agent?.model,
+        ...(Array.isArray(agent?.tools) ? agent.tools.map((tool) => tool?.name || tool) : []),
+        ...(Array.isArray(agent?.knowledge) ? agent.knowledge.map((item) => item?.name || item) : []),
+      ].filter(Boolean).map((value) => String(value).slice(0, 48)).join(' · ').slice(0, 160),
+    });
+    ensureActive();
+    selectedAgentId = fullSelection?.item ? String(fullSelection.item.id) : null;
+    if (!selectedAgentId) return selectProviderAgentForCall(conversation, ctx, script, ensureActive, callOptions, provider);
+  }
   if (!selectedAgentId) throw new Error('Speko agent selection expired. Restart call setup and choose an available agent.');
-  return { speko_agent_id: selectedAgentId, speko_agent_version: null };
+  let selectedVersion = null;
+  while (true) {
+    let detail = null;
+    try {
+      const response = await getCallAgent(
+        httpClient,
+        scriptsApiBase,
+        provider,
+        selectedAgentId,
+        buildCallAdminHeaders(ctx.from?.id),
+      );
+      ensureActive();
+      detail = response?.agent || null;
+      if (!detail) throw new Error('agent_detail_missing');
+    } catch (error) {
+      if (error instanceof OperationCancelledError) throw error;
+      const cachedDetail = allAgents.find((agent) => String(agent?.id || '') === selectedAgentId);
+      if (cachedDetail && catalogStale) {
+        detail = cachedDetail;
+        await ctx.reply('⚠️ Live agent details are unavailable. Showing cached details; dispatch will reject a stale version.');
+      } else {
+        await ctx.reply('⚠️ That agent is stale or unavailable. Choose another available agent.');
+        return selectProviderAgentForCall(conversation, ctx, script, ensureActive, callOptions, provider);
+      }
+    }
+
+    selectedVersion = Number.isSafeInteger(Number(detail.version_number ?? detail.version))
+      ? Number(detail.version_number ?? detail.version)
+      : null;
+    const greeting = String(detail.greeting || detail.first_message || detail.configuration?.instructions?.greeting || '').trim();
+    const details = [
+      `Agent: ${String(detail.name || detail.label || detail.id || selectedAgentId).slice(0, 100)}`,
+      `Version: ${selectedVersion || 'Workspace default'}`,
+      `Readiness: ${formatAgentReadiness(detail)}`,
+      `Provider compatibility: ${toTitleCase(provider)}; fresh preflight required`,
+      `Purpose: ${String(detail.purpose || detail.description || 'Not reported').slice(0, 180)}`,
+      `Greeting preview: ${greeting ? greeting.slice(0, 220) : 'Not reported'}`,
+      `Voice/model: ${String(detail.voice_model || detail.model || 'Not reported').slice(0, 100)}`,
+      `Tools: ${Array.isArray(detail.tools) ? detail.tools.map((tool) => String(tool?.name || tool).slice(0, 40)).join(', ') || 'None' : 'Not reported'}`,
+      `Knowledge: ${Array.isArray(detail.knowledge) ? detail.knowledge.map((item) => String(item?.name || item).slice(0, 40)).join(', ') || 'None' : 'Not reported'}`,
+      `Linked script: ${String(detail.script_name || 'None reported').slice(0, 80)}`,
+      `Evaluation: ${String(detail.evaluation_status || 'Not reported').slice(0, 80)}`,
+      `Estimated cost: ${formatProviderFact(detail.estimated_cost)}`,
+    ];
+    const action = await askOptionWithButtons(
+      conversation,
+      ctx,
+      `🧠 Agent details\n${details.join('\n')}`,
+      [
+        { id: 'use', label: '✅ Use this agent' },
+        { id: 'preview', label: '🔊 Preview greeting' },
+        { id: 'simulate', label: '🧪 Simulate' },
+        { id: 'another', label: '↩️ Choose another' },
+        { id: 'back', label: '⬅️ Back' },
+      ],
+      { prefix: 'call-provider-agent-detail', columns: 1, ensureActive },
+    );
+    ensureActive();
+    if (action?.id === 'use') {
+      return provider === 'speko'
+        ? { speko_agent_id: selectedAgentId, speko_agent_version: selectedVersion }
+        : { agent_id: selectedAgentId, agent_version: selectedVersion };
+    }
+    if (action?.id === 'preview') {
+      await ctx.reply(greeting ? `Greeting preview:\n${greeting.slice(0, 1000)}` : 'No greeting preview is available for this agent.');
+      continue;
+    }
+    if (action?.id === 'simulate') {
+      await ctx.reply('Agent simulation is not exposed by the current provider API. You can preview the greeting or choose this agent.');
+      continue;
+    }
+    if (action?.id === 'another') return selectProviderAgentForCall(conversation, ctx, {}, ensureActive, callOptions, provider);
+    throw new OperationCancelledError('Speko agent selection returned to configuration');
+  }
 }
 
-async function selectCallScript(conversation, ctx, ensureActive, providerSnapshot) {
+async function selectCallScript(conversation, ctx, ensureActive, providerSnapshot, customerDetails = {}, callOptions = null) {
   let scripts;
   try {
-    scripts = await fetchCallScripts(ctx.from?.id);
+    scripts = Array.isArray(callOptions?.scripts?.items)
+      ? callOptions.scripts.items
+      : await fetchCallScripts(ctx.from?.id);
     ensureActive();
   } catch (error) {
     await ctx.reply(httpClient.getUserMessage(error, 'Unable to load call scripts.'));
@@ -364,32 +611,22 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
     return { status: 'empty' };
   }
 
-  const options = scripts.map((script) => ({
-    id: script.id.toString(),
-    label: `${getCallScriptFlowBadge(script)} ${script.name}`
-  }));
-  options.push({ id: 'back', label: '⬅️ Back' });
-  options.push({ id: 'cancel', label: '❌ Cancel' });
-
-  const selection = await askOptionWithButtons(
+  const selection = await askScriptSelectionWithPagination(
     conversation,
     ctx,
-    '📚 *Call Scripts*\nChoose a script to use for this call.',
-    options,
-    { prefix: 'call-script', columns: 1 }
+    {
+      prompt: '📚 *Call scripts*\nChoose a script to use for this call.',
+      items: scripts,
+      prefix: 'call-script',
+      pageSize: 8,
+      ensureActive,
+      searchLabel: 'script name or purpose',
+      getItemId: (script) => String(script.id),
+      getItemLabel: (script) => `${getCallScriptFlowBadge(script)} ${script.name}`,
+    },
   );
   ensureActive();
-  if (!selection || !selection.id) {
-    await ctx.reply('❌ No script selected.');
-    return { status: 'back' };
-  }
-
-  if (selection.id === 'back') {
-    return { status: 'back' };
-  }
-  if (selection.id === 'cancel') {
-    return { status: 'cancel' };
-  }
+  if (!selection?.item) return { status: 'back' };
 
   const scriptId = Number(selection.id);
   if (Number.isNaN(scriptId)) {
@@ -447,9 +684,29 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
   extractScriptVariables(script.first_message || '').forEach((token) => placeholderSet.add(token));
 
   const placeholderValues = {};
-  if (placeholderSet.size > 0) {
-    await ctx.reply('🧩 This script contains placeholders. Provide values where applicable (type skip to leave as-is).');
-    Object.assign(placeholderValues, await collectPlaceholderValues(conversation, ctx, Array.from(placeholderSet), ensureActive));
+  const knownVariables = {
+    customer: customerDetails.customerName,
+    customer_name: customerDetails.customerName,
+    name: customerDetails.customerName,
+    recipient: customerDetails.customerName,
+    company: customerDetails.company,
+    objective: customerDetails.objective,
+    language: customerDetails.language,
+    timezone: customerDetails.timezone,
+    phone: customerDetails.phone,
+    phone_number: customerDetails.phone,
+  };
+  for (const placeholder of placeholderSet) {
+    const normalized = placeholder.toLowerCase().replace(/[\s-]+/g, '_');
+    if (knownVariables[normalized]) {
+      placeholderValues[placeholder] = knownVariables[normalized];
+    }
+  }
+  const missingPlaceholders = Array.from(placeholderSet).filter((placeholder) =>
+    !Object.prototype.hasOwnProperty.call(placeholderValues, placeholder));
+  if (missingPlaceholders.length > 0) {
+    await ctx.reply('🧩 This script contains placeholders. Customer name was filled where applicable; provide only the remaining values (type skip to leave as-is).');
+    Object.assign(placeholderValues, await collectPlaceholderValues(conversation, ctx, missingPlaceholders, ensureActive));
   }
 
   const filledPrompt = script.prompt ? replacePlaceholders(script.prompt, placeholderValues) : undefined;
@@ -464,7 +721,8 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
     speko_agent_id: script.speko_agent_id || null,
     speko_agent_version: script.speko_agent_version || null,
     script: script.name,
-    script_id: script.id
+    script_id: script.id,
+    script_version: script.version || null,
   };
   if (scriptProfileRouting.callProfile) {
     payloadUpdates.call_profile = scriptProfileRouting.callProfile;
@@ -488,26 +746,28 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
     payloadUpdates.purpose = scriptProfileRouting.purpose;
   }
 
-  if (providerSnapshot === 'speko') {
+  {
     try {
-      Object.assign(payloadUpdates, await selectSpekoAgentForCall(
+      Object.assign(payloadUpdates, await selectProviderAgentForCall(
         conversation,
         ctx,
         script,
         ensureActive,
+        callOptions,
+        providerSnapshot,
       ));
     } catch (error) {
       if (error instanceof OperationCancelledError) throw error;
-      console.warn('Failed to load Speko agents:', error?.message || error);
+      console.warn(`Failed to load ${providerSnapshot} agents:`, error?.message || error);
       if (/no available agents/i.test(String(error?.message || ''))) {
-        throw new Error('Speko has no selectable agents or verified default configured. Ask an administrator to configure an active agent before placing a call.');
+        throw new Error(`${toTitleCase(providerSnapshot)} has no selectable agents or verified default configured. Ask an administrator to configure an active agent before placing a call.`);
       }
-      throw new Error('Could not load Speko agents. Call setup was stopped; try again when the API is available.');
+      throw new Error(`Could not load ${toTitleCase(providerSnapshot)} agents. Call setup was stopped; try again when the API is available.`);
     }
   }
 
   const summary = [
-    `Script: ${script.name}`,
+    `Script: ${script.name} (v${script.version || 'current'})`,
     `Flow: ${getCallScriptFlowLabel(script)}`,
     `Objective tags: ${scriptObjectiveTags.length ? scriptObjectiveTags.join(', ') : 'none'}`
   ];
@@ -545,7 +805,7 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
   }
 
   if (Object.keys(placeholderValues).length > 0) {
-    summary.push(`Variables: ${Object.entries(placeholderValues).map(([k, v]) => `${k}=${v}`).join(', ')}`);
+    summary.push(`Variables: ${formatPlaceholderSummary(placeholderValues)}`);
   }
 
   if (!payloadUpdates.purpose) {
@@ -558,6 +818,7 @@ async function selectCallScript(conversation, ctx, ensureActive, providerSnapsho
     summary,
     meta: {
       scriptName: script.name,
+      scriptVersion: script.version || null,
       scriptDescription: script.description || 'No description provided',
       personaLabel: businessOption?.label || script.business_id || 'Custom',
       scriptVoiceModel: script.voice_model || null,
@@ -800,6 +1061,7 @@ async function callFlow(conversation, ctx) {
   };
 
   let providerSnapshot = null;
+  let callOptions = null;
   let outboundPayload = null;
   let outboundRequestStarted = false;
   let outboundCallConfirmed = false;
@@ -917,26 +1179,19 @@ async function callFlow(conversation, ctx) {
       await ctx.reply('✅ The previous call outcome was recorded as reconciled. Restart /call when ready; this flow will not create a call automatically.');
       return;
     }
-    try {
-      providerSnapshot = await getActiveCallProvider(ctx.from?.id);
-      ensureActive();
-    } catch (error) {
-      console.warn('Failed to fetch active provider for call setup:', error?.message || error);
-      throw new Error('Could not verify the active call provider. Call setup was stopped; try again when the API is available.');
-    }
-    if (!providerSnapshot) {
-      throw new Error('The API did not report an active call provider. Call setup was stopped until provider status is available.');
-    }
-    providerSnapshot = String(providerSnapshot).toLowerCase();
     flow.touch('authorized');
 
-    const businessOptions = await getBusinessOptions();
-    ensureActive();
-    flow.touch('business-options');
-
     const prefill = ctx.session.meta?.prefill || {};
-    let number = prefill.phoneNumber || null;
-    let victimName = prefill.victimName || null;
+    const savedDraft = ctx.session?.callDraft;
+    const draftIsCurrent = savedDraft &&
+      Date.now() - Number(savedDraft.updatedAt || 0) < 24 * 60 * 60 * 1000;
+    let number = prefill.phoneNumber || (draftIsCurrent ? savedDraft.number : null) || null;
+    let victimName = prefill.victimName || (draftIsCurrent ? savedDraft.customerName : null) || null;
+    let customerCompany = draftIsCurrent ? savedDraft.company || '' : '';
+    let customerObjective = draftIsCurrent ? savedDraft.objective || '' : '';
+    let customerLanguage = draftIsCurrent ? savedDraft.language || '' : '';
+    let customerTimezone = draftIsCurrent ? savedDraft.timezone || '' : '';
+    let consentConfirmed = draftIsCurrent && savedDraft.consentConfirmed === true;
 
     if (number) {
       await ctx.reply(`📞 Using follow-up number: ${number}`);
@@ -964,6 +1219,20 @@ async function callFlow(conversation, ctx) {
       flow.touch('number-captured');
     }
 
+    if (number && !isValidPhoneNumber(number)) {
+      await ctx.reply('❌ Invalid phone number format. Use E.164 format: +16125151442');
+      return;
+    }
+
+    if (number) {
+      ctx.session.callDraft = {
+        number,
+        customerName: victimName || '',
+        provider: providerSnapshot,
+        updatedAt: Date.now(),
+      };
+    }
+
     if (victimName) {
       await ctx.reply(`👤 Using victim name: ${victimName}`);
     } else {
@@ -981,18 +1250,177 @@ async function callFlow(conversation, ctx) {
         }
       }
     }
+    ctx.session.callDraft = {
+      number,
+      customerName: victimName || '',
+      company: customerCompany,
+      objective: customerObjective,
+      language: customerLanguage,
+      timezone: customerTimezone,
+      consentConfirmed,
+      provider: providerSnapshot,
+      updatedAt: Date.now(),
+    };
 
-    const configurationMode = await askOptionWithButtons(
-      conversation,
-      ctx,
-      '⚙️ How would you like to configure this call?',
-      [
-        { id: 'script', label: '📁 Use call script' },
-        { id: 'custom', label: '🛠️ Build custom persona' },
-        { id: 'cancel', label: '❌ Cancel' }
-      ],
-      { prefix: 'call-config', columns: 1 }
-    );
+    await ctx.reply(`🌍 Detected destination: ${detectCallingCountry(number)}`);
+    customerCompany = await collectOptionalCustomerField(ctx, 'Optional company', customerCompany, waitForMessage);
+    customerObjective = await collectOptionalCustomerField(ctx, 'Call objective', customerObjective, waitForMessage);
+    customerLanguage = await collectOptionalCustomerField(ctx, 'Preferred language', customerLanguage, waitForMessage);
+    customerTimezone = await collectOptionalCustomerField(ctx, 'Customer timezone', customerTimezone, waitForMessage);
+    if (!consentConfirmed) {
+      const consentChoice = await askOptionWithButtons(
+        conversation,
+        ctx,
+        'Confirm that the customer has consented to this call and is not known to be on a do-not-call list. A no answer blocks dispatch.',
+        [
+          { id: 'confirmed', label: '✅ Consent confirmed' },
+          { id: 'not-confirmed', label: '🚫 Not confirmed' },
+        ],
+        { prefix: 'call-consent', columns: 1, ensureActive },
+      );
+      ensureActive();
+      if (consentChoice?.id !== 'confirmed') {
+        await ctx.reply('Call setup stopped. Confirm consent and DNC eligibility before starting another call.');
+        return;
+      }
+      consentConfirmed = true;
+    }
+    ctx.session.callDraft = {
+      number, customerName: victimName || '', company: customerCompany,
+      objective: customerObjective, language: customerLanguage, timezone: customerTimezone,
+      consentConfirmed, provider: providerSnapshot, updatedAt: Date.now(),
+    };
+
+    while (!providerSnapshot) {
+      try {
+        callOptions = await fetchCallOptions(
+          httpClient,
+          scriptsApiBase,
+          buildCallAdminHeaders(ctx.from?.id),
+        );
+        ensureActive();
+        ctx.session.callCatalogCache = normalizeCallCatalogCache({
+          provider: callOptions.active_provider || callOptions.provider,
+          cachedAt: Date.now(),
+          callOptions,
+        });
+      } catch (error) {
+        if (error instanceof OperationCancelledError) throw error;
+        console.warn('Failed to fetch call setup options:', error?.message || error);
+        callOptions = null;
+        const cached = normalizeCallCatalogCache(ctx.session?.callCatalogCache);
+        if (cached) {
+          try {
+            const providerStatus = await getOperatorProviderStatus(
+              httpClient,
+              scriptsApiBase,
+              buildCallAdminHeaders(ctx.from?.id),
+              { channel: 'call' },
+            );
+            ensureActive();
+            const activeProvider = String(providerStatus?.provider || '').trim().toLowerCase();
+            if (activeProvider === cached.provider && getVerifiedCallProviderReadiness(providerStatus, activeProvider) === true) {
+              providerSnapshot = activeProvider;
+              callOptions = cached.callOptions;
+              ctx.session.callDraft.provider = activeProvider;
+              await ctx.reply('⚠️ Call catalog is unavailable. Browsing the last encrypted catalog snapshot; dispatch will require a fresh provider, agent, script, and preflight check.');
+              break;
+            }
+          } catch (statusError) {
+            if (statusError instanceof OperationCancelledError) throw statusError;
+            console.warn('Could not verify provider while using cached catalog:', statusError?.message || statusError);
+          }
+        }
+      }
+
+      const reportedProvider = String(callOptions?.active_provider || callOptions?.provider || '').trim().toLowerCase();
+      if (reportedProvider && callOptions?.readiness === 'ready') {
+        providerSnapshot = reportedProvider;
+        ctx.session.callDraft.provider = providerSnapshot;
+        const callerId = callOptions.caller_ids?.find((item) => item?.default)?.number ||
+          callOptions.caller_ids?.[0]?.number || null;
+        await ctx.reply(formatCallProviderCard({
+          providers: { call: { readiness: { [providerSnapshot]: true } } },
+          caller_id: callerId,
+          quota: callOptions.quota,
+        }, providerSnapshot));
+        break;
+      }
+
+      const description = reportedProvider
+        ? `⚠️ ${toTitleCase(reportedProvider)} readiness could not be verified or is not ready. No call was started.`
+        : '⚠️ The active call provider could not be verified. No call was started.';
+      const recovery = await askOptionWithButtons(
+        conversation,
+        ctx,
+        description,
+        [
+          { id: 'retry', label: '🔄 Retry' },
+          { id: 'change-provider', label: '⚙️ Change provider' },
+          { id: 'main-menu', label: '⬅️ Main menu' },
+        ],
+        { prefix: 'call-provider-recovery', columns: 1, ensureActive },
+      );
+      ensureActive();
+      if (recovery?.id === 'retry') continue;
+      if (recovery?.id === 'change-provider') {
+        await ctx.reply('Use /provider to review or change the active call provider. Then start /call again.');
+      } else {
+        await ctx.reply('Call setup closed. Use /menu when you are ready.');
+      }
+      return;
+    }
+    ctx.session.callDraft.updatedAt = Date.now();
+
+    let configurationMode;
+    while (!configurationMode || configurationMode.id === 'edit-details') {
+      configurationMode = await askOptionWithButtons(
+        conversation,
+        ctx,
+        '⚙️ Configure the call. Choose an agent or script, or update customer details.',
+        [
+          { id: 'agent', label: '🧠 Choose available agent' },
+          { id: 'script', label: '📁 Choose call script' },
+          { id: 'agent-script', label: '🧠📁 Agent + script' },
+          { id: 'recommended', label: '✨ Recommended' },
+          { id: 'recent-favorite', label: '🕘 Recent-Favorite' },
+          { id: 'custom', label: '🛠️ Build custom persona' },
+          { id: 'edit-details', label: '✏️ Edit details' },
+          { id: 'cancel', label: '❌ Cancel' },
+        ],
+        { prefix: 'call-config', columns: 1 }
+      );
+      ensureActive();
+      if (configurationMode?.id !== 'edit-details') break;
+
+      await ctx.reply(`Current number: ${number}\nEnter a replacement phone number in E.164 format, or type skip.`);
+      const phoneUpdate = (await waitForMessage())?.message?.text?.trim();
+      if (phoneUpdate && phoneUpdate.toLowerCase() !== 'skip') {
+        if (!isValidPhoneNumber(phoneUpdate)) {
+          await ctx.reply('❌ Invalid phone number format. Use E.164 format: +16125151442');
+          configurationMode = null;
+          continue;
+        }
+        number = phoneUpdate;
+      }
+      await ctx.reply(`Current customer name: ${victimName || 'Not provided'}\nEnter a replacement name, type skip to clear it, or keep to leave it unchanged.`);
+      const nameUpdate = (await waitForMessage())?.message?.text?.trim();
+      if (nameUpdate && nameUpdate.toLowerCase() !== 'keep') {
+        victimName = nameUpdate.toLowerCase() === 'skip' ? null : sanitizeRecipientName(nameUpdate);
+      }
+      ctx.session.callDraft = {
+        number,
+        customerName: victimName || '',
+        company: customerCompany,
+        objective: customerObjective,
+        language: customerLanguage,
+        timezone: customerTimezone,
+        consentConfirmed,
+        provider: providerSnapshot,
+        updatedAt: Date.now(),
+      };
+      configurationMode = null;
+    }
     ensureActive();
     if (!configurationMode || configurationMode.id === 'cancel') {
       await ctx.reply(cancelledMessage('Call setup', 'Use /call to start again.'), {
@@ -1006,8 +1434,25 @@ async function callFlow(conversation, ctx) {
     }
 
     let configuration = null;
-    if (configurationMode.id === 'script') {
-      const selection = await selectCallScript(conversation, ctx, ensureActive, providerSnapshot);
+    if (['script', 'agent-script', 'recommended', 'recent-favorite'].includes(configurationMode.id)) {
+      if (configurationMode.id === 'recent-favorite') {
+        await ctx.reply('No saved recent or favorite configuration is available. Showing the current script catalog.');
+      }
+      const selection = await selectCallScript(
+        conversation,
+        ctx,
+        ensureActive,
+        providerSnapshot,
+        {
+          customerName: victimName,
+          phone: number,
+          company: customerCompany,
+          objective: customerObjective,
+          language: customerLanguage,
+          timezone: customerTimezone,
+        },
+        callOptions,
+      );
       if (selection?.status === 'ok') {
         configuration = selection;
       } else if (selection?.status === 'cancel') {
@@ -1047,7 +1492,7 @@ async function callFlow(conversation, ctx) {
     flow.touch('mode-selected');
 
     if (!configuration) {
-      configuration = await buildCustomCallConfig(conversation, ctx, ensureActive, businessOptions);
+      configuration = await buildCustomCallConfig(conversation, ctx, ensureActive);
     }
 
     if (!configuration) {
@@ -1060,21 +1505,23 @@ async function callFlow(conversation, ctx) {
       });
       return;
     }
-    if (providerSnapshot === 'speko' && configurationMode.id === 'custom') {
+    if (['custom', 'agent'].includes(configurationMode.id)) {
       try {
         configuration.payloadUpdates = configuration.payloadUpdates || {};
-        Object.assign(configuration.payloadUpdates, await selectSpekoAgentForCall(
+        Object.assign(configuration.payloadUpdates, await selectProviderAgentForCall(
           conversation,
           ctx,
           {},
           ensureActive,
+          callOptions,
+          providerSnapshot,
         ));
       } catch (error) {
         if (error instanceof OperationCancelledError) throw error;
-        console.warn('Failed to load Speko agents for custom call:', error?.message || error);
+        console.warn(`Failed to load ${providerSnapshot} agents for custom call:`, error?.message || error);
         throw new Error(/no available agents/i.test(String(error?.message || ''))
-          ? 'Speko has no selectable agents or verified default configured. Ask an administrator to configure an active agent before placing a call.'
-          : 'Could not load Speko agents. Call setup was stopped; try again when the API is available.');
+          ? `${toTitleCase(providerSnapshot)} has no selectable agents or verified default configured. Ask an administrator to configure an active agent before placing a call.`
+          : `Could not load ${toTitleCase(providerSnapshot)} agents. Call setup was stopped; try again when the API is available.`);
       }
     }
     flow.touch('configuration-ready');
@@ -1272,11 +1719,13 @@ async function callFlow(conversation, ctx) {
               buildCallAdminHeaders(ctx.from?.id),
             );
           },
-          selectAgent: async ({ script }) => selectSpekoAgentForCall(
+          selectAgent: async ({ script }) => selectProviderAgentForCall(
             conversation,
             ctx,
             script,
             ensureActive,
+            callOptions,
+            providerSnapshot,
           ),
         });
         ensureActive();
@@ -1360,6 +1809,46 @@ async function callFlow(conversation, ctx) {
       }
     }
 
+    let launchPreflight = { checks: [], warnings: [], estimated_cost: null };
+    try {
+      const preflightResponse = await httpClient.post(ctx, `${config.apiUrl}/api/v1/calls/preflight`, {
+        customer: {
+          phone: number,
+          name: victimName || null,
+          company: customerCompany || null,
+          objective: customerObjective || payload.purpose || null,
+          language: customerLanguage || null,
+          timezone: customerTimezone || null,
+          consentConfirmed,
+        },
+        provider: providerSnapshot,
+        agentId: payload.speko_agent_id || payload.agent_id || payload.business_id || null,
+        agentVersion: payload.speko_agent_version || payload.agent_version || null,
+        scriptId: payload.script_id || null,
+        scriptVersion: payload.script_version || null,
+        callerId: callOptions?.caller_ids?.find((item) => item?.default)?.number || callOptions?.caller_ids?.[0]?.number || null,
+        variables: configuration?.meta?.placeholderValues || {},
+      }, {
+        headers: buildCallAdminHeaders(ctx.from?.id),
+        timeout: 15000,
+        retry: { retries: 0 },
+      });
+      ensureActive();
+      launchPreflight = preflightResponse?.data || launchPreflight;
+      if (launchPreflight.success !== true) throw Object.assign(new Error('Call preflight did not pass.'), { response: { data: launchPreflight } });
+    } catch (error) {
+      if (error instanceof OperationCancelledError) throw error;
+      ensureActive();
+      const report = error?.response?.data || {};
+      const checks = Array.isArray(report.checks) ? report.checks : [];
+      const failedChecks = checks.filter((check) => check?.ready === false || check?.status === 'fail');
+      const summary = failedChecks.map((check) =>
+        `• ${escapeMarkdown(String(check.key || 'preflight'))}: ${escapeMarkdown(String(check.reason || check.message || check.code || 'not ready').slice(0, 160))}`,
+      ).join('\n');
+      await ctx.reply(`⚠️ Call preflight failed. No call was submitted.${summary ? `\n${summary}` : ''}`);
+      return;
+    }
+
     const toneValue = payload.emotion || 'auto';
     const urgencyValue = payload.urgency || 'auto';
     const techValue = payload.technical_level || 'auto';
@@ -1370,21 +1859,39 @@ async function callFlow(conversation, ctx) {
     const expectedFollowUpMode = getExpectedFollowUpMode(attachedProfile || payload.purpose);
 
     const detailLines = [
-      buildLine('📋', 'To', number),
+      buildLine('📋', 'To', maskPhoneNumber(number)),
       victimName ? buildLine('👤', 'Recipient', escapeMarkdown(victimName)) : null,
-      buildLine('🧩', 'Script', escapeMarkdown(scriptName)),
+      buildLine('🌍', 'Destination', escapeMarkdown(detectCallingCountry(number))),
+      customerCompany ? buildLine('🏢', 'Company', escapeMarkdown(customerCompany)) : null,
+      customerObjective ? buildLine('🎯', 'Objective', escapeMarkdown(customerObjective)) : null,
+      customerLanguage ? buildLine('🗣️', 'Language', escapeMarkdown(customerLanguage)) : null,
+      customerTimezone ? buildLine('🕒', 'Timezone', escapeMarkdown(customerTimezone)) : null,
+      buildLine(
+        getCallingHoursWarning(customerTimezone).warning ? '⚠️' : '🕒',
+        'Calling hours',
+        escapeMarkdown(getCallingHoursWarning(customerTimezone).message),
+      ),
+      buildLine('✅', 'Consent', consentConfirmed ? 'Confirmed' : 'Not confirmed'),
+      buildLine('🧩', 'Script', `${escapeMarkdown(scriptName)}${payload.script_version ? ` v${escapeMarkdown(payload.script_version)}` : ''}`),
       scriptFlowLabel ? buildLine('🧭', 'Flow', escapeMarkdown(scriptFlowLabel)) : null,
       buildLine('🪪', 'Attached profile', escapeMarkdown(attachedProfile || 'None')),
       scriptObjectiveTags.length
         ? buildLine('🏷️', 'Objective tags', escapeMarkdown(scriptObjectiveTags.join(', ')))
         : null,
       buildLine('🎤', 'Voice', escapeMarkdown(payload.voice_model || 'Auto (best for flow)')),
-      payload.speko_agent_id
-        ? buildLine('🧠', 'Speko agent', escapeMarkdown(payload.speko_agent_id))
+      payload.speko_agent_id || payload.agent_id
+        ? buildLine('🧠', 'Agent', `${escapeMarkdown(payload.speko_agent_id || payload.agent_id)}${payload.speko_agent_version || payload.agent_version ? ` v${escapeMarkdown(payload.speko_agent_version || payload.agent_version)}` : ''}`)
         : null,
       payload.purpose ? buildLine('🎯', 'Purpose', escapeMarkdown(payload.purpose)) : null,
       buildLine('📡', 'Provider', escapeMarkdown(providerLabel)),
       buildLine('🧪', 'Preflight', escapeMarkdown(providerPreflightSummary)),
+      ...(Array.isArray(launchPreflight.checks) ? launchPreflight.checks.slice(0, 12).map((check) =>
+        buildLine(check?.ready === false || check?.status === 'fail' ? '⚠️' : '✅', String(check?.label || check?.key || 'Preflight'), escapeMarkdown(String(check?.reason || check?.status || (check?.ready === true ? 'Ready' : 'Checked')).slice(0, 160)))
+      ) : []),
+      ...(Array.isArray(launchPreflight.warnings) ? launchPreflight.warnings.slice(0, 8).map((warning) =>
+        buildLine('⚠️', 'Warning', escapeMarkdown(String(warning?.message || warning?.reason || warning).slice(0, 180)))
+      ) : []),
+      launchPreflight.estimated_cost != null ? buildLine('💰', 'Estimated cost', escapeMarkdown(formatProviderFact(launchPreflight.estimated_cost))) : null,
       buildLine('🧰', 'Shared tools', escapeMarkdown(sharedToolSummary)),
       modelCatalogSummary
         ? buildLine('🧪', 'Model compatibility', escapeMarkdown(modelCatalogSummary))
@@ -1517,8 +2024,30 @@ async function callFlow(conversation, ctx) {
         submit: (attempt) => {
           ensureActive();
           outboundRequestStarted = true;
-          return httpClient.post(ctx, `${config.apiUrl}/outbound-call`, payload, {
-            headers: buildOutboundCallHeaders(attempt.request_id),
+          const agentId = payload.speko_agent_id || payload.agent_id || payload.business_id || null;
+          const neutralPayload = {
+            ...payload,
+            customer: {
+              phone: number,
+              name: victimName || null,
+              company: customerCompany || null,
+              objective: customerObjective || payload.purpose || null,
+              language: customerLanguage || null,
+              timezone: customerTimezone || null,
+              consentConfirmed,
+            },
+            provider: providerSnapshot,
+            agentId,
+            agentVersion: payload.speko_agent_version || payload.agent_version || null,
+            scriptId: payload.script_id || null,
+            scriptVersion: payload.script_version || null,
+            callerId: callOptions?.caller_ids?.find((item) => item?.default)?.number ||
+              callOptions?.caller_ids?.[0]?.number || null,
+            userChatId: String(ctx.from?.id || ''),
+            idempotencyKey: payload.idempotency_key,
+          };
+          return httpClient.post(ctx, `${config.apiUrl}/api/v1/calls`, neutralPayload, {
+            headers: { ...buildCallAdminHeaders(ctx.from?.id), ...buildOutboundCallHeaders(attempt.request_id) },
             timeout: 30000,
             signal: controller.signal,
             retry: { retries: 0 }
@@ -1539,7 +2068,29 @@ async function callFlow(conversation, ctx) {
       outboundAttemptGuardPersisted = false;
       flow.touch('completed');
       const supportReference = outboundResponseRequestId || outboundSupportReference;
-      await ctx.reply(`✅ Call accepted by ${toTitleCase(providerSnapshot)}. I’ll send status updates as they arrive.\nCall reference: ${escapeMarkdown(data.call_sid)}${supportReference ? `\nSupport reference: ${escapeMarkdown(supportReference)}` : ''}`);
+      const consoleCapabilities = {
+        cancel: ['twilio', 'plivo', 'vonage', 'speko'].includes(providerSnapshot),
+        transcript: true,
+        sendInstruction: providerSnapshot === 'speko',
+        whisper: providerSnapshot === 'speko',
+        transfer: ['twilio', 'speko'].includes(providerSnapshot),
+        callback: true,
+        endCall: ['twilio', 'plivo', 'vonage', 'speko'].includes(providerSnapshot),
+      };
+      const callConsole = {
+        callId: String(data.call_sid),
+        state: 'queued',
+        lastSequence: 0,
+        startedAt: Date.now(),
+        customerName: victimName || 'Customer',
+        maskedNumber: maskPhoneNumber(number),
+        objective: String(payload.purpose || 'Not set'),
+        supportReference: supportReference || data.request_id || 'Pending',
+        provider: providerSnapshot,
+        capabilities: consoleCapabilities,
+        chatId: String(ctx.chat?.id || ctx.from?.id || ''),
+      };
+      ctx.session.callConsole = callConsole;
     } else {
       const requestId = httpClient.getRequestId({ response: { data } }) || outboundResponseRequestId || outboundSupportReference;
       await persistUncertainAttempt(requestId);
@@ -1667,5 +2218,7 @@ function registerCallCommand(bot) {
 
 module.exports = {
   callFlow,
-  registerCallCommand
+  registerCallCommand,
+  validateCallVariable,
+  getCallVariableTypeHint,
 };

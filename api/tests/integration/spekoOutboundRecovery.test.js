@@ -72,6 +72,10 @@ describe("Speko outbound call recovery", () => {
   let dbPath;
 
   beforeEach(async () => {
+    // Other API integration files exercise provider switches against the shared
+    // app singleton. Re-select and mirror SPEKO for every test in this suite.
+    providerState.setActiveCallProvider("speko");
+    __testables.syncRuntimeProviderMirrors();
     Object.assign(config.speko, priorSpekoConfig, {
       enabled: true,
       apiKey: "speko-test-key",

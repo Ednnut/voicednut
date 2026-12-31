@@ -19,7 +19,18 @@ describe("API v1 metadata route", () => {
       success: true,
       contract_version: API_CONTRACT_VERSION,
       api_version: "test-sha",
-      capabilities: ["health", "readiness", "provider_status", "outbound_call", "call_timeline"],
+      capabilities: [
+        "health",
+        "readiness",
+        "provider_status",
+        "outbound_call",
+        "call_timeline",
+        "call_options",
+        "provider_catalog",
+        "operator_preferences",
+        "telemetry",
+        "slo_metrics",
+      ],
     });
     assert.equal(headers["Cache-Control"], "no-store");
   });

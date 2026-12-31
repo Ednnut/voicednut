@@ -796,6 +796,37 @@ function createTelegramWebhookHandler(ctx = {}) {
         .getLatestCallState(callSid, "call_created")
         .catch(() => null);
 
+      if (action === "refresh") {
+        try {
+          const entry = await webhookService.ensureLiveConsole(callSid, chatId, {
+            victimName: callRecord.customer_name || callRecord.victim_name || "Customer",
+            phoneNumber: callRecord.phone_number || "Unknown",
+            toNumber: callRecord.to_number || callRecord.phone_number || "Unknown",
+            script: callRecord.script_name || callRecord.script || "—",
+            inbound: false,
+            createdAt: callRecord.created_at || null,
+            startedAt: callRecord.started_at || null,
+            endedAt: callRecord.ended_at || null,
+            existingMessageId: cb.message?.message_id,
+          });
+          const status = webhookService.normalizeStatus(
+            callRecord.status || callRecord.twilio_status || callRecord.provider_status || "queued",
+          );
+          if (entry && status) webhookService.updateLiveConsoleStatus(callSid, status, chatId, "operator_refresh");
+          webhookService.queueLiveConsoleUpdate(callSid, { force: true });
+          await logConsoleAction(callSid, "refresh", { status: status || "unknown" });
+          webhookService.answerCallbackQuery(cb.id, "Call status refreshed").catch((error) => {
+            console.warn("Failed to acknowledge live console refresh", { code: error?.code || null });
+          });
+        } catch (error) {
+          console.error("Live console refresh failed", { call_sid: callSid, code: error?.code || null });
+          webhookService.answerCallbackQuery(cb.id, "Status may be delayed. Try Refresh again.").catch((ackError) => {
+            console.warn("Failed to acknowledge live console refresh error", { code: ackError?.code || null });
+          });
+        }
+        return;
+      }
+
       if (prefix === "tr") {
         webhookService
           .answerCallbackQuery(cb.id, "Sending transcript...")

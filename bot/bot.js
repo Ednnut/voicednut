@@ -39,11 +39,13 @@ const {
   buildCallbackData,
   parseCallbackData,
   validateCallback,
+  isCallbackForCurrentOperation,
   isDuplicateAction,
   startActionMetric,
   finishActionMetric,
 } = require("./utils/actions");
 const { normalizeReply, logCommandError } = require("./utils/ui");
+const { claimUpdate } = require("./utils/updateIdempotency");
 const { formatSpekoMetricsMessage, formatSpekoUsageMessage } = require("./utils/spekoUsage");
 const { getAdminTokenForTelegramUser } = require("./utils/releaseApprovalApi");
 const {
@@ -649,6 +651,11 @@ bot.command(DIRECT_COMMANDS.start, async (ctx) => {
 
 // Enhanced callback query handler
 bot.on("callback_query:data", async (ctx) => {
+  const updateClaim = claimUpdate(ctx, "telegram_update", ctx.update?.update_id);
+  if (!updateClaim.accepted) {
+    await ctx.answerCallbackQuery({ text: "Already processed.", show_alert: false });
+    return;
+  }
   const rawAction = ctx.callbackQuery.data;
   const parsedRawAction = parseCallbackData(rawAction);
   const resolvedAction = parsedRawAction.action || rawAction;
@@ -657,6 +664,25 @@ bot.on("callback_query:data", async (ctx) => {
     finishActionMetric(metric, status, extra);
   };
   try {
+    if (resolvedAction === "CALL_AGAIN") {
+      const prefill = ctx.session?.callAgainPrefill;
+      if (!prefill?.phoneNumber) {
+        await ctx.answerCallbackQuery({ text: "Call details expired.", show_alert: false });
+        finishMetric("expired");
+        return;
+      }
+      ctx.session.meta = ctx.session.meta || {};
+      ctx.session.meta.prefill = {
+        phoneNumber: prefill.phoneNumber,
+        victimName: prefill.victimName || null,
+      };
+      await ctx.answerCallbackQuery();
+      await cancelActiveFlow(ctx, "callback:call_again");
+      await clearMenuMessages(ctx);
+      await ctx.conversation.enter("call-conversation");
+      finishMetric("ok", { route: "call_again" });
+      return;
+    }
     const isMenuExempt = MENU_EXEMPT_CALLBACK_PREFIXES.some((prefix) =>
       String(resolvedAction || "").startsWith(prefix),
     );
@@ -958,17 +984,17 @@ bot.on("callback_query:data", async (ctx) => {
         parsedCallback.prefix,
       );
       if (conversationTarget) {
-        const currentOpId = ctx.session?.currentOp?.id;
-        if (
-          !parsedCallback.opId ||
-          !currentOpId ||
-          parsedCallback.opId !== currentOpId
-        ) {
+        if (!isCallbackForCurrentOperation(
+          parsedCallback.opId,
+          parsedRawAction,
+          ctx.session?.currentOp,
+        )) {
           await cancelActiveFlow(ctx, `stale_callback:${action}`);
           resetSession(ctx);
           await sendEphemeral(ctx, "↩️ Reopening the menu so you can continue.");
           await ctx.conversation.enter(conversationTarget);
           finishMetric("stale");
+          return;
         }
         finishMetric("routed");
         return;

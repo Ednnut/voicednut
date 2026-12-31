@@ -26,6 +26,7 @@ const { EmailService } = require("./integrations/email/EmailService");
 const { createTwilioGatherHandler } = require("./gateway/twilioGatherHandler");
 const { createProviderWebhookInboxWorker } = require("./core/providerWebhookInboxWorker");
 const { TwilioVoiceAdapter } = require("./providers/telephony/TwilioVoiceAdapter");
+const { createVoiceAdapterRegistry } = require("./providers/voiceAdapterRegistry");
 const { registerCallRoutes } = require("./routes/calls");
 const { registerPersonaRoutes } = require("./routes/personaRoutes");
 const { registerProviderWebhookInboxRoutes } = require("./routes/providerWebhookInboxRoutes");
@@ -88,8 +89,10 @@ const {
 const { AssistantResponseTimingTracker } = require("./observability/assistantResponseTiming");
 const { createSpekoSupportReferenceLookupHandler } = require("./observability/spekoSupportReference");
 const { createActiveSmsConversationHandler } = require("./routes/smsConversationRoutes");
+const { createCallCatalogCache } = require("./utils/callCatalogCache");
 const Database = require("./db/db");
 const { webhookService } = require("./gateway/statusWebhookService");
+const { initializeTelemetry, shutdownTelemetry } = require("./observability/telemetry");
 const twilioSignature = require("./middleware/twilioSignature");
 const DynamicFunctionEngine = require("./functions/DynamicFunctionEngine");
 const { createDigitCollectionService } = require("./functions/Digit");
@@ -319,6 +322,28 @@ const HMAC_BYPASS_PATH_PREFIXES = [
 ];
 
 let db;
+let redisClient = null;
+try {
+  if (config.redis?.url) {
+    const IORedis = require("ioredis");
+    redisClient = new IORedis(config.redis.url, {
+      maxRetriesPerRequest: 1,
+      enableReadyCheck: true,
+      lazyConnect: true,
+      ...(config.redis.tlsEnabled ? { tls: {} } : {}),
+    });
+  }
+} catch (error) {
+  console.warn("redis_initialization_failed", {
+    code: error?.code || "redis_initialization_failed",
+  });
+  redisClient = null;
+}
+const callCatalogCache = createCallCatalogCache({
+  ttlMs: 30000,
+  redis: redisClient,
+  keyPrefix: config.redis?.keyPrefix,
+});
 let digitService;
 const functionEngine = new DynamicFunctionEngine();
 let smsService = new EnhancedSmsService({
@@ -6660,6 +6685,21 @@ function buildInboundHoldTwiml(hostname) {
 function shouldBypassHmac(req) {
   const path = req.path || "";
   if (!path) return false;
+  const provided = req.headers?.[ADMIN_HEADER_NAME];
+  if (provided) {
+    if (safeCompareSecret(provided, config.admin?.apiToken)) return true;
+    const namedTokens = config.admin?.userTokens && typeof config.admin.userTokens === "object"
+      ? Object.values(config.admin.userTokens)
+      : [];
+    if (namedTokens.some((token) => safeCompareSecret(provided, token))) return true;
+  }
+  if (
+    (path === "/outbound-call" || path.startsWith("/admin/") || path.startsWith("/api/v1/") || path.startsWith("/api/call-scripts")) &&
+    !req.headers?.[HMAC_HEADER_TIMESTAMP] &&
+    !req.headers?.[HMAC_HEADER_SIGNATURE]
+  ) {
+    return true;
+  }
   if (path === "/api/customer" || path.startsWith("/api/customer/")) return true;
   if (req.method === "OPTIONS") {
     return true;
@@ -9539,9 +9579,12 @@ app.use(express.urlencoded({ extended: true, verify: captureRawBody }));
 
 app.use((req, res, next) => {
   const incoming = normalizeRequestId(req.headers["x-request-id"]);
+  const correlationIncoming = normalizeRequestId(req.headers["x-correlation-id"]);
   const requestId = incoming || uuidv4();
   req.requestId = requestId;
+  req.correlationId = correlationIncoming || incoming || requestId;
   res.setHeader("x-request-id", requestId);
+  res.setHeader("x-correlation-id", req.correlationId);
   next();
 });
 
@@ -9582,8 +9625,16 @@ const bypassPathLimiter = rateLimit({
 });
 
 function shouldApplyBypassPathRateLimit(req) {
-  if (!shouldBypassHmac(req)) return false;
   const path = req.path || "";
+  if (
+    path.startsWith("/admin/") ||
+    path.startsWith("/api/v1/") ||
+    path.startsWith("/api/call-scripts") ||
+    path === "/outbound-call"
+  ) {
+    return false;
+  }
+  if (!shouldBypassHmac(req)) return false;
   if (req.method === "OPTIONS") return false;
   if (
     req.method === "GET" &&
@@ -9598,6 +9649,12 @@ function shouldApplyBypassPathRateLimit(req) {
 }
 
 app.use((req, res, next) => {
+  // /outbound-call has its own fail-closed admin authorization middleware.
+  // Let that route produce the consistent 403 response for missing credentials;
+  // an HMAC configuration must never turn route authorization into a pass-through.
+  if (req.method === "POST" && req.path === "/outbound-call") {
+    return next();
+  }
   if (shouldBypassHmac(req)) {
     return next();
   }
@@ -12713,6 +12770,7 @@ let plivoVoiceAdapter = null;
 let vonageVoiceAdapter = null;
 let twilioVoiceAdapter = null;
 let spekoVoiceAdapter = null;
+let voiceAdapterRegistry = null;
 const spekoAgentToolSyncLocks = new Set();
 const spekoAgentDraftUpdateLocks = new Set();
 let spekoCallControlService = null;
@@ -13458,10 +13516,6 @@ function hasAdminToken(req) {
 }
 
 function requireOutboundAuthorization(req, res, next) {
-  // If request HMAC is configured, global middleware already enforces it.
-  if (config.apiAuth?.hmacSecret) {
-    return next();
-  }
   if (hasAdminToken(req)) {
     return next();
   }
@@ -14505,6 +14559,29 @@ function getTwilioVoiceAdapter() {
   return twilioVoiceAdapter;
 }
 
+function getVoiceAdapterRegistry() {
+  if (!voiceAdapterRegistry) {
+    const spekoAdapter = getSpekoVoiceAdapter();
+    const spekoCompatibleAdapter = {
+      isConfigured: () => typeof spekoAdapter?.validateConfig === "function",
+      createOutboundCall: (options) => spekoAdapter.createOrRecoverCall(options),
+      hangupCall: (sessionId) => spekoAdapter.endCall(sessionId),
+      startRecording: async () => {
+        const error = new Error("Speko recording is managed by the SPEKO session");
+        error.code = "provider_recording_unsupported";
+        throw error;
+      },
+    };
+    voiceAdapterRegistry = createVoiceAdapterRegistry({
+      twilio: getTwilioVoiceAdapter(),
+      plivo: getPlivoVoiceAdapter(),
+      vonage: getVonageVoiceAdapter(),
+      speko: spekoCompatibleAdapter,
+    });
+  }
+  return voiceAdapterRegistry;
+}
+
 async function endCallForProvider(callSid) {
   const callConfig =
     callConfigurations.get(callSid) ||
@@ -14512,7 +14589,7 @@ async function endCallForProvider(callSid) {
   const provider = callConfig?.provider || currentProvider;
 
   if (provider === "twilio") {
-    await getTwilioVoiceAdapter().hangupCall(callSid);
+    await getVoiceAdapterRegistry().route("twilio", "hangupCall", callSid);
     return;
   }
 
@@ -14524,7 +14601,7 @@ async function endCallForProvider(callSid) {
       );
     }
     const vonageAdapter = getVonageVoiceAdapter();
-    await vonageAdapter.hangupCall(callUuid);
+    await getVoiceAdapterRegistry().route("vonage", "hangupCall", callUuid);
     return;
   }
 
@@ -14536,7 +14613,7 @@ async function endCallForProvider(callSid) {
       );
     }
     const plivoAdapter = getPlivoVoiceAdapter();
-    await plivoAdapter.hangupCall(callUuid);
+    await getVoiceAdapterRegistry().route("plivo", "hangupCall", callUuid);
     return;
   }
 
@@ -14545,7 +14622,7 @@ async function endCallForProvider(callSid) {
     if (!sessionId) {
       throw new Error("Speko session ID is not available for hangup");
     }
-    await getSpekoVoiceAdapter().endCall(sessionId);
+    await getVoiceAdapterRegistry().route("speko", "hangupCall", sessionId);
     return;
   }
 
@@ -15218,6 +15295,12 @@ async function startServer(options = {}) {
   const { listen = true } = options;
   try {
     console.log("🚀 Initializing Adaptive AI Call System...");
+    initializeTelemetry({
+      sentryDsn: config.observability?.sentryDsn,
+      otelEnabled: config.observability?.otelEnabled,
+      otelEndpoint: config.observability?.otelEndpoint,
+      otelServiceName: config.observability?.otelServiceName,
+    });
     warnIfMachineDetectionDisabled("startup");
     assertWebhookAuthConfiguration(config);
     validateProfilePacksAtStartup();
@@ -26913,6 +26996,14 @@ app.post("/admin/provider", requireAdminScope("admin:provider:manage"), async (r
     setActiveEmailProvider(normalized);
     setStoredEmailProvider(normalized);
   }
+  if (channel === PROVIDER_CHANNELS.CALL) {
+    callCatalogCache.invalidateAll().catch((error) => {
+      console.warn("call_catalog_cache_invalidation_failed", {
+        code: error?.code || "call_catalog_cache_invalidation_failed",
+        provider: normalized,
+      });
+    });
+  }
   syncRuntimeProviderMirrors();
 
   const settingKey =
@@ -27581,7 +27672,12 @@ app.post("/admin/email/dlq/:id/replay", requireAdminScope("admin:email:dlq-repla
 });
 
 // Runtime personas are distinct from customer agents and provider-side agents.
-registerPersonaRoutes(app, { db, builtinPersonas, requireOutboundAuthorization, requireAdminScope });
+registerPersonaRoutes(app, {
+  getDb: () => db,
+  builtinPersonas,
+  requireOutboundAuthorization,
+  requireAdminScope,
+});
 registerProviderWebhookInboxRoutes(app, { db, requireAdminToken, requireAdminScope });
 
 const callScriptMutationIdempotency = new Map();
@@ -29781,6 +29877,7 @@ app.post("/api/call-scripts/:id/submit-review", requireAdminScope("admin:call-sc
     const updated = normalizeScriptTemplateRecord(
       await db.getCallTemplateById(scriptId),
     );
+    await callCatalogCache.invalidateAll();
     return res.json({
       success: true,
       script: { ...updated, lifecycle: buildCallScriptLifecycleCard(updated) },
@@ -30986,6 +31083,7 @@ async function placeOutboundCall(
     script,
     script_id,
     script_version,
+    variables: suppliedVariables,
     call_profile,
     purpose,
     conversation_profile,
@@ -31015,6 +31113,23 @@ async function placeOutboundCall(
   } = payload || {};
   const payloadObject =
     payload && typeof payload === "object" ? payload : {};
+  if (suppliedVariables !== undefined && !isPlainObject(suppliedVariables)) {
+    const error = new Error("Call variables must be a JSON object");
+    error.code = "call_variables_invalid";
+    error.status = 400;
+    throw error;
+  }
+  const callVariables = {};
+  for (const [rawKey, value] of Object.entries(suppliedVariables || {})) {
+    const key = String(rawKey || "").trim();
+    if (!/^[A-Za-z0-9_]{1,80}$/.test(key) || !["string", "number", "boolean"].includes(typeof value)) {
+      const error = new Error("Call variable keys or values are invalid");
+      error.code = "call_variables_invalid";
+      error.status = 400;
+      throw error;
+    }
+    callVariables[key] = String(value);
+  }
   const trustedCustomerOwnership = customerOwnership && typeof customerOwnership === "object"
     ? {
         organization_id: String(customerOwnership.organization_id || "").trim(),
@@ -31207,7 +31322,7 @@ async function placeOutboundCall(
     resolvedScriptAgentConfiguration?.instructions.system_prompt ||
     resolvedScriptTemplate?.prompt ||
     "";
-  const resolvedPrompt = String(
+  const promptTemplate = String(
     resolvedScriptSnapshotVersionLoaded
       ? scriptSnapshotPrompt || rawPrompt
       : rawPrompt || scriptSnapshotPrompt,
@@ -31216,11 +31331,21 @@ async function placeOutboundCall(
     resolvedScriptAgentConfiguration?.instructions.greeting ||
     resolvedScriptTemplate?.first_message ||
     "";
-  const resolvedFirstMessage = String(
+  const firstMessageTemplate = String(
     resolvedScriptSnapshotVersionLoaded
       ? scriptSnapshotGreeting || rawFirstMessage
       : rawFirstMessage || scriptSnapshotGreeting,
   ).trim();
+  const resolvedPrompt = renderCallTemplateWithVariables(promptTemplate, callVariables);
+  const resolvedFirstMessage = renderCallTemplateWithVariables(firstMessageTemplate, callVariables);
+  const missingVariables = extractCallTemplateVariables(`${resolvedPrompt}\n${resolvedFirstMessage}`)
+    .filter((key) => !Object.prototype.hasOwnProperty.call(callVariables, key));
+  if (missingVariables.length) {
+    const error = new Error(`Missing required call variables: ${missingVariables.join(", ")}`);
+    error.code = "call_variables_missing";
+    error.status = 400;
+    throw error;
+  }
   if (!resolvedPrompt || !resolvedFirstMessage) {
     throw new Error(
       "Missing required fields: number, prompt, and first_message are required",
@@ -31390,10 +31515,19 @@ async function placeOutboundCall(
     getProviderHealthScore,
   });
   let attemptProviders = providerPlan.attempt_order;
+  const operationProvider = preferredProvider === "speko"
+    ? "speko"
+    : providerPlan.selected_provider || preferredProvider || currentProvider;
+  if (preferredProvider === "speko") {
+    // SPEKO is an explicitly selected hosted-agent path, not a carrier candidate
+    // for health-score failover. Pin the operation provider before destination
+    // policy and idempotency reservation so same-key recovery stays provider-bound.
+    attemptProviders = ["speko"];
+  }
   recordProviderFlowMetric("provider_selection_plan", {
     channel: "call",
     flow: keypadRequired ? "digit_capture" : "outbound_voice",
-    provider: providerPlan.selected_provider || preferredProvider || null,
+    provider: operationProvider || null,
     preferred_provider: preferredProvider || null,
     attempt_order: attemptProviders,
     healthy_providers: providerPlan.healthy_providers,
@@ -31405,14 +31539,14 @@ async function placeOutboundCall(
     throw new Error("No eligible outbound call providers are currently available");
   }
   assertOutboundCallDestination({
-    provider: providerPlan.selected_provider || preferredProvider || currentProvider,
+    provider: operationProvider,
     workspaceEnvironment: config.speko?.workspaceEnvironment,
     nodeEnvironment: process.env.NODE_ENV,
     destination: number,
     stagingTestNumber: config.speko?.stagingTestNumber,
   });
   if (
-    providerPlan.selected_provider === "speko" &&
+    operationProvider === "speko" &&
     !normalizedOutboundIdempotencyKey
   ) {
     const error = new Error(
@@ -31422,15 +31556,12 @@ async function placeOutboundCall(
     error.status = 400;
     throw error;
   }
-  if (preferredProvider === "speko") {
-    attemptProviders = ["speko"];
-  }
   const outboundIdempotencyContext = await reserveOutboundCallIdempotency(
     {
       ...payloadObject,
       idempotency_key: normalizedOutboundIdempotencyKey,
     },
-    providerPlan.selected_provider || preferredProvider || currentProvider,
+    operationProvider,
     trustedCustomerOwnership,
   );
   if (
@@ -31870,8 +32001,7 @@ async function placeOutboundCall(
       outboundIdempotencyContext,
       "failed",
       {
-        provider:
-          providerPlan.selected_provider || preferredProvider || currentProvider,
+        provider: operationProvider,
         errorMessage:
           lastError?.message || "outbound_call_provider_attempts_exhausted",
       },
@@ -36713,6 +36843,180 @@ registerCallRoutes(app, {
   scheduleCallJob,
   buildErrorDetails,
   getCurrentProvider: () => currentProvider,
+  getActiveProvider: () => getActiveCallProvider(),
+  listCallAgents: async (provider) => {
+    if (provider === "speko") {
+      const result = await getSpekoVoiceAdapter().listAgents();
+      const agents = Array.isArray(result) ? result : result?.agents;
+      if (!Array.isArray(agents)) throw new Error("speko_agents_invalid_response");
+      const configuredDefault = String(config.speko?.agentId || "").trim();
+      const defaultAgentId = configuredDefault && agents.some((agent) => String(agent?.id || "") === configuredDefault)
+        ? configuredDefault
+        : null;
+      return { default_agent_id: defaultAgentId, agents: agents.map((agent) => ({
+        id: String(agent?.id || ""),
+        name: String(agent?.name || agent?.id || "Unknown agent"),
+        version: agent?.version_number ?? agent?.version ?? null,
+        status: agent?.status || "unknown",
+        provider: "speko",
+      })).filter((agent) => agent.id) };
+    }
+    if (!["twilio", "plivo", "vonage"].includes(provider)) {
+      return { agents: [] };
+    }
+    const custom = typeof db?.listCustomPersonas === "function"
+      ? await db.listCustomPersonas()
+      : [];
+    return {
+      agents: [...builtinPersonas, ...(Array.isArray(custom) ? custom : [])].map((agent) => ({
+        id: String(agent?.id || agent?.slug || ""),
+        name: String(agent?.label || agent?.name || agent?.id || agent?.slug || "Voice agent"),
+        version: Number(agent?.version) || 1,
+        status: "available",
+        provider,
+        purpose: agent?.description || agent?.default_purpose || "general",
+      })).filter((agent) => agent.id),
+    };
+  },
+  listCallScripts: async () => ({
+    scripts: (await db.getCallTemplates()).map((item) => normalizeScriptTemplateRecord(item)),
+  }),
+  getCallAgent: async (provider, agentId) => {
+    const catalog = await (async () => {
+      if (provider === "speko") {
+        const agent = await getSpekoVoiceAdapter().getAgent(agentId);
+        return agent ? { agents: [agent] } : { agents: [] };
+      }
+      const available = await db.listCustomPersonas?.() || [];
+      return { agents: [...builtinPersonas, ...available] };
+    })();
+    const requestedId = String(agentId || "");
+    const agent = catalog.agents.find((item) => String(item?.id || item?.slug || "") === requestedId);
+    if (!agent) return null;
+    return {
+      ...agent,
+      id: String(agent.id || agent.slug),
+      name: String(agent.name || agent.label || agent.id || agent.slug),
+      version: Number(agent.version_number ?? agent.version) || 1,
+      provider,
+    };
+  },
+  getCallOptions: async (provider) => {
+    const cached = await callCatalogCache.get(provider);
+    if (cached) return cached;
+    const state = getProviderStateSnapshot().callState;
+    const readiness = state?.readiness || {};
+    let recent = [];
+    let favorites = [];
+    try {
+      if (typeof db?.getRecentCalls === "function") {
+        const calls = await db.getRecentCalls({ limit: 5, offset: 0 });
+        recent = calls.slice(0, 5).map((call) => ({
+          call_sid: String(call?.call_sid || ""),
+          customer_name: String(call?.customer_name || call?.victim_name || "").trim() || null,
+          phone: String(call?.phone_number || "").trim() || null,
+          provider: String(call?.provider || provider || "").trim().toLowerCase(),
+          status: String(call?.status || "").trim() || null,
+        })).filter((item) => item.call_sid);
+      }
+      if (typeof db?.getCallTemplates === "function") {
+        const scripts = await db.getCallTemplates();
+        favorites = scripts
+          .filter((script) => ["live", "approved"].includes(String(script?.lifecycle_state || "").toLowerCase()))
+          .slice(0, 5)
+          .map((script) => ({
+            id: Number(script?.id),
+            name: String(script?.name || `Script ${script?.id || ""}`).trim(),
+            version: Number(script?.version) || 1,
+          }))
+          .filter((item) => Number.isSafeInteger(item.id) && item.id > 0);
+      }
+    } catch (error) {
+      console.warn("call_options_recent_catalog_failed", {
+        code: error?.code || "call_options_recent_catalog_failed",
+      });
+    }
+    const result = {
+      supported_providers: state?.supported_providers || [],
+      readiness: readiness[provider] === true ? "ready" : readiness[provider] === false ? "warning" : "unknown",
+      caller_id: provider === "twilio"
+        ? config.twilio?.fromNumber || null
+        : provider === "plivo"
+          ? config.plivo?.voice?.fromNumber || null
+          : provider === "vonage"
+            ? config.vonage?.voice?.fromNumber || config.vonage?.fromNumber || null
+            : null,
+      capabilities: {
+        digit_capture: providerSupportsCapability(PROVIDER_CHANNELS.CALL, provider, "digit_capture", {
+          vonageDtmfWebhookEnabled: config.vonage?.dtmfWebhookEnabled === true,
+        }),
+        payment_capture: providerSupportsCapability(PROVIDER_CHANNELS.CALL, provider, "payment_capture"),
+      },
+      recent,
+      favorites,
+    };
+    await callCatalogCache.set(provider, result);
+    return result;
+  },
+  getCallerId: async (provider) => {
+    if (provider === "twilio") return String(config.twilio?.fromNumber || "").trim() || null;
+    if (provider === "plivo") return String(config.plivo?.voice?.fromNumber || "").trim() || null;
+    if (provider === "vonage") return String(config.vonage?.voice?.fromNumber || config.vonage?.fromNumber || "").trim() || null;
+    return null;
+  },
+  getOperatorPreferences: async (actorId) => typeof db?.getOperatorPreferences === "function"
+    ? db.getOperatorPreferences(actorId)
+    : null,
+  setOperatorPreferences: async (actorId, preferences) => typeof db?.setOperatorPreferences === "function"
+    ? db.setOperatorPreferences(actorId, preferences)
+    : preferences,
+  preflightCall: async ({ provider, number, requestId }) => {
+    const report = await evaluateProviderPreflightReport({
+      provider,
+      channel: "call",
+      mode: "outbound",
+      allowNetwork: false,
+      requireReachability: false,
+      requestId,
+    });
+    const checks = (report?.checks || []).map((check) => ({
+      key: check.id || check.key || "provider",
+      ready: check.status === "pass" || check.status === "warn",
+      status: check.status || "unknown",
+      ...(check.reason ? { reason: check.reason } : {}),
+    }));
+    const destination = String(number || "");
+    try {
+      assertOutboundCallDestination({
+        provider,
+        workspaceEnvironment: config.speko?.workspaceEnvironment,
+        nodeEnvironment: process.env.NODE_ENV,
+        destination,
+        stagingTestNumber: config.speko?.stagingTestNumber,
+      });
+      checks.push({ key: "destination_eligibility", ready: true, status: "pass" });
+    } catch (error) {
+      checks.push({ key: "destination_eligibility", ready: false, status: "fail", reason: error?.code || "destination_not_eligible" });
+    }
+    let destinationFlag = null;
+    if (destination && typeof db?.getCallerFlag === "function") {
+      destinationFlag = await db.getCallerFlag(destination);
+    }
+    const callerFlagBlocked = ["blocked", "spam"].includes(String(destinationFlag?.status || "").toLowerCase());
+    if (callerFlagBlocked) {
+      checks.push({ key: "do_not_call", ready: false, status: "fail", reason: "Destination is marked blocked or spam." });
+    } else {
+      checks.push({ key: "do_not_call", ready: true, status: "pass" });
+    }
+    checks.push({ key: "calling_hours", ready: true, status: "warn", reason: "Calling-hours policy is not configured in this API." });
+    checks.push({ key: "quota", ready: true, status: "warn", reason: "Provider quota or balance is not exposed by the current status API." });
+    checks.push({ key: "estimated_cost", ready: true, status: "warn", reason: "A reliable estimate is not available for this provider configuration." });
+    return {
+      success: report?.ok === true && !callerFlagBlocked && checks.every((check) => check.ready),
+      checks,
+      warnings: checks.filter((check) => check.status === "warn").map((check) => check.key),
+    };
+  },
   getDb: () => db,
   getSpekoRecording: (sessionId) =>
     getSpekoVoiceAdapter().getRecording(sessionId),
@@ -36766,6 +37070,11 @@ registerStatusRoutes(app, {
   isProviderDegraded,
   getProviderHealthScore,
   getCallCanaryState,
+  getCallCatalogCacheStatus: () => callCatalogCache.getStatus(),
+  getTelemetryStatus: () => ({
+    sentryConfigured: Boolean(config.observability?.sentryDsn),
+    otelEnabled: Boolean(config.observability?.otelEnabled),
+  }),
   pruneExpiredKeypadProviderOverrides,
   keypadProviderOverrides,
   functionEngine,
@@ -38016,6 +38325,10 @@ async function gracefulShutdown(options = {}) {
     if (db?.close) {
       await db.close();
     }
+    if (redisClient?.quit) {
+      await redisClient.quit().catch(() => redisClient?.disconnect?.());
+    }
+    await shutdownTelemetry();
     console.log(successMessage);
   } catch (shutdownError) {
     console.error(errorPrefix, shutdownError);

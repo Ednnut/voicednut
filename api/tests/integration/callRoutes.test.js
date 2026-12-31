@@ -198,6 +198,7 @@ describe("outbound idempotency terminal failure response", () => {
         prompt: "Answer the caller's question.",
         first_message: "Hello there.",
         customer_name: "Test Caller",
+        variables: { customer: "Ari" },
         idempotency_key: "body-attempt-key-123",
         preferred_provider: "speko",
       },
@@ -250,6 +251,7 @@ describe("outbound idempotency terminal failure response", () => {
         speko_options: undefined,
         speko_agent_id: undefined,
         speko_agent_version: undefined,
+        variables: { customer: "Ari" },
       },
       host: "api.example.test",
       requestId: "request-call-123",
@@ -790,6 +792,45 @@ describe("call details Speko report metadata", () => {
 });
 
 describe("canonical call timeline", () => {
+  it("fails registration when outbound authorization is not injected", () => {
+    const app = {
+      get() {},
+      post() {},
+      patch() {},
+    };
+    assert.throws(
+      () => registerCallRoutes(app, {}),
+      /requires requireOutboundAuthorization middleware/,
+    );
+  });
+
+  it("places outbound authorization first on every registered call route", () => {
+    const routes = new Map();
+    const authorization = (_req, _res, next) => next();
+    const app = new Proxy({}, {
+      get(_target, method) {
+        return (path, ...handlers) => routes.set(`${method.toUpperCase()} ${path}`, handlers);
+      },
+    });
+    registerCallRoutes(app, {
+      requireOutboundAuthorization: authorization,
+      requireAdminScope: () => (_req, _res, next) => next(),
+    });
+
+    assert.ok(routes.has("POST /outbound-call"));
+    for (const [route, handlers] of routes) {
+      if (route.startsWith("GET /admin/")) continue;
+      assert.equal(handlers[0], authorization, `${route} must require outbound authorization`);
+    }
+    let outboundHandlerReached = false;
+    const outbound = routes.get("POST /outbound-call");
+    const denied = response();
+    const denyUnauthenticated = (_req, res) => res.status(403).json({ error: "admin_token_required" });
+    denyUnauthenticated({}, denied, () => { outboundHandlerReached = true; });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(outboundHandlerReached, false);
+  });
+
   it("mounts the timeline endpoint behind outbound authorization", async () => {
     const routes = new Map();
     const authorizedPaths = [];

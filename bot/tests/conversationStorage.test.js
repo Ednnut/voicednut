@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const sqlite3 = require('sqlite3').verbose();
 const { createEncryptedConversationStorageAdapter } = require('../utils/conversationStorage');
+const { normalizeCallCatalogCache } = require('../utils/callCatalogCache');
 
 function run(database, sql, params = []) {
   return new Promise((resolve, reject) => database.run(sql, params, (error) => (error ? reject(error) : resolve())));
@@ -20,13 +21,55 @@ async function main() {
 
   try {
     const checkpoint = { waiting: [{ type: 'wait', update: { message: { text: 'sensitive-message-value' } } }] };
+    const callCatalogCache = {
+      provider: 'twilio', cachedAt: timestamp,
+      callOptions: {
+        provider: 'twilio', readiness: 'ready', caller_ids: [], quota: null, capabilities: {},
+        agents: { items: [{ id: 'agent-1', name: 'Support', version: 2, purpose: 'Appointments' }], total: 1, next_cursor: null, default_agent_id: 'agent-1', stale: false },
+        scripts: { items: [{ id: 8, name: 'Reminder', version: 3, prompt: 'must-not-cache-prompt' }], total: 1, next_cursor: null },
+        recommended: { agent_id: 'agent-1', script_id: 8 }, recent: [], favorites: [],
+        operator_preferences: { layout: 'compact', transcript_turns: 3, notification_level: 'normal', language: 'en' },
+      },
+    };
     await storage.write('chat-1', {
       conversation: checkpoint,
+      callDraft: {
+        number: '+12015550123',
+        customerName: 'Ari Example',
+        company: '', objective: '', language: '', timezone: '', consentConfirmed: false,
+        provider: 'twilio',
+        updatedAt: timestamp,
+      },
+      callConsole: {
+        callId: 'call-fixture', state: 'ringing', lastSequence: 2, startedAt: timestamp,
+        customerName: 'Ari Example', maskedNumber: '••••0123', objective: 'Confirm appointment',
+        supportReference: 'support-fixture', provider: 'twilio', chatId: 'chat-1', messageId: 321,
+        capabilities: { cancel: true, transcript: false },
+      },
+      callCatalogCache,
       meta: { prefill: 'must-not-persist' },
       currentOp: { token: 'must-not-persist-either' },
     });
     const restartedStorage = createEncryptedConversationStorageAdapter(database, options);
-    assert.deepEqual(await restartedStorage.read('chat-1'), { conversation: checkpoint }, 'conversation checkpoint survives adapter restart');
+    assert.deepEqual(await restartedStorage.read('chat-1'), {
+      conversation: checkpoint,
+      callDraft: {
+        number: '+12015550123',
+        customerName: 'Ari Example',
+        company: '', objective: '', language: '', timezone: '', consentConfirmed: false,
+        provider: 'twilio',
+        updatedAt: timestamp,
+      },
+      callConsole: {
+        callId: 'call-fixture', state: 'ringing', lastSequence: 2, startedAt: timestamp,
+        customerName: 'Ari Example', maskedNumber: '••••0123', objective: 'Confirm appointment',
+        supportReference: 'support-fixture', provider: 'twilio', chatId: 'chat-1', messageId: 321,
+        capabilities: { cancel: true, transcript: false },
+      },
+      callCatalogCache: normalizeCallCatalogCache(callCatalogCache, timestamp),
+    }, 'conversation checkpoint and customer setup draft survive adapter restart');
+    assert.equal((await restartedStorage.read('chat-1')).callCatalogCache.callOptions.scripts.items[0].prompt, undefined,
+      'catalog snapshots omit script prompt content');
     assert.equal(await restartedStorage.read('chat-2'), undefined, 'chat sessions remain isolated');
 
     const stored = await get(database, 'SELECT session_key, ciphertext, iv, auth_tag FROM bot_conversation_sessions LIMIT 1');
@@ -44,6 +87,15 @@ async function main() {
     await restartedStorage.write('chat-1', { conversation: checkpoint });
     await restartedStorage.write('chat-1', { conversation: null });
     assert.equal(await restartedStorage.read('chat-1'), undefined, 'ending a conversation removes its checkpoint');
+
+    await restartedStorage.write('chat-1', {
+      conversation: null,
+      callDraft: { number: '+12015550123', customerName: 'Ari Example', company: '', objective: '', language: '', timezone: '', consentConfirmed: false, provider: 'twilio', updatedAt: timestamp },
+    });
+    assert.deepEqual(await restartedStorage.read('chat-1'), {
+      conversation: null,
+      callDraft: { number: '+12015550123', customerName: 'Ari Example', company: '', objective: '', language: '', timezone: '', consentConfirmed: false, provider: 'twilio', updatedAt: timestamp },
+    }, 'draft remains available when the conversation checkpoint is cleared');
 
     await assert.rejects(
       restartedStorage.write('chat-1', { conversation: { oversized: 'x'.repeat(512 * 1024) } }),

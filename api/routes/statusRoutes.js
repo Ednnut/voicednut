@@ -109,6 +109,8 @@ function createSystemStatusHandler(ctx = {}) {
     callConfigurations,
     getProviderCompatibilityReport,
     getCallCanaryState,
+    getCallCatalogCacheStatus,
+    getTelemetryStatus,
   } = ctx;
 
   return async function handleSystemStatus(req, res) {
@@ -132,6 +134,14 @@ function createSystemStatusHandler(ctx = {}) {
         call_canary:
           typeof getCallCanaryState === "function"
             ? getCallCanaryState()
+            : null,
+        call_catalog_cache:
+          typeof getCallCatalogCacheStatus === "function"
+            ? getCallCatalogCacheStatus()
+            : null,
+        telemetry:
+          typeof getTelemetryStatus === "function"
+            ? getTelemetryStatus()
             : null,
       });
     } catch (error) {
@@ -182,6 +192,11 @@ function createApiMetaHandler(ctx = {}) {
         "provider_status",
         "outbound_call",
         "call_timeline",
+        "call_options",
+        "provider_catalog",
+        "operator_preferences",
+        "telemetry",
+        "slo_metrics",
       ],
     });
   };
@@ -221,6 +236,45 @@ function buildDegradedHealthPayload(error, options = {}) {
           : "Database connection failed",
       },
     },
+  };
+}
+
+function createSloHandler(ctx = {}) {
+  return async function handleSlo(req, res) {
+    const db = typeof ctx.getDb === "function" ? ctx.getDb() : ctx.db;
+    if (!db) return res.status(503).json({ success: false, error: "slo_metrics_unavailable" });
+    const hoursRaw = Number(req.query?.hours);
+    const hours = Number.isFinite(hoursRaw) ? Math.max(1, Math.min(720, Math.floor(hoursRaw))) : 24;
+    try {
+      const [callQuality, webhookAck, callJobs, notifications] = await Promise.all([
+        typeof db.getCallQualityMetricsSummary === "function"
+          ? db.getCallQualityMetricsSummary(hours).catch(() => null)
+          : null,
+        typeof db.getWebhookAckMetricsSummary === "function"
+          ? db.getWebhookAckMetricsSummary(hours).catch(() => null)
+          : null,
+        typeof db.getCallJobStatusSummary === "function"
+          ? db.getCallJobStatusSummary().catch(() => null)
+          : null,
+        typeof db.getWebhookNotificationStatusSummary === "function"
+          ? db.getWebhookNotificationStatusSummary().catch(() => null)
+          : null,
+      ]);
+      return res.json({
+        success: true,
+        timestamp: new Date().toISOString(),
+        hours,
+        metrics: {
+          call_quality: callQuality,
+          webhook_ack: webhookAck,
+          call_jobs: callJobs,
+          notification_outbox: notifications,
+        },
+      });
+    } catch (error) {
+      console.error("SLO metrics lookup failed:", { code: error?.code || "slo_metrics_lookup_failed" });
+      return res.status(500).json({ success: false, error: "slo_metrics_lookup_failed" });
+    }
   };
 }
 
@@ -583,6 +637,7 @@ function registerStatusRoutes(app, ctx = {}) {
   const handleProviderCompatibility = createProviderCompatibilityHandler(ctx);
   const handleHealth = createHealthHandler(ctx);
   const handleGptObservability = createGptObservabilityHandler(ctx);
+  const handleSlo = createSloHandler(ctx);
   const handleApiMeta = createApiMetaHandler(ctx);
 
   app.get("/api/calls/:callSid/status", requireOutboundAuthorization, handleGetCallStatus);
@@ -592,6 +647,7 @@ function registerStatusRoutes(app, ctx = {}) {
   app.get("/status", handleSystemStatus);
   app.get("/health", handleHealth);
   app.get("/api/v1/meta", requireOutboundAuthorization, handleApiMeta);
+  app.get("/api/v1/observability/slo", requireOutboundAuthorization, handleSlo);
 }
 
 module.exports = {
@@ -599,5 +655,6 @@ module.exports = {
   __testables: {
     createHealthHandler,
     createApiMetaHandler,
+    createSloHandler,
   },
 };

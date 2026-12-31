@@ -1,6 +1,7 @@
 require("../utils/bootstrapLogger");
 const axios = require('axios');
 const config = require('../config');
+const { renderLiveCallConsole } = require('./liveCallConsoleRenderer');
 
 function classifyTelegramDeliveryError(error) {
   const status = Number(error?.response?.status) || 0;
@@ -1473,10 +1474,20 @@ class EnhancedWebhookService {
       if (success) {
         if (shouldMarkSent) {
           let updated;
+          const liveEntry = this.liveConsoleByCallSid.get(call_sid);
+          const telegramMessageId = Number(liveEntry?.messageId);
           try {
-            updated = await this.db.updateEnhancedWebhookNotification(id, 'sent', null, null, {
+            updated = await this.db.updateEnhancedWebhookNotification(
+              id,
+              'sent',
+              null,
+              Number.isSafeInteger(telegramMessageId) && telegramMessageId > 0
+                ? telegramMessageId
+                : null,
+              {
               lockToken,
-            });
+              },
+            );
           } catch (error) {
             console.error('Notification sent but delivery state could not be persisted', {
               notification_id: id,
@@ -1793,6 +1804,10 @@ class EnhancedWebhookService {
     if (!details) {
       details = await this.db.getCall(callSid).catch(() => null);
     }
+    let liveConsoleIdentity = null;
+    if (this.db?.getLiveConsoleIdentity) {
+      liveConsoleIdentity = await this.db.getLiveConsoleIdentity(callSid).catch(() => null);
+    }
     let state = null;
     try {
       state = await this.db.getLatestCallState(callSid, 'call_created');
@@ -1822,7 +1837,12 @@ class EnhancedWebhookService {
       routeLabel: routeLabel || null,
       inbound,
       callerFlag: callerFlag?.status || null,
-      callerNote: callerFlag?.note || null
+      callerNote: callerFlag?.note || null,
+      createdAt: details?.created_at || state?.created_at || null,
+      startedAt: details?.started_at || null,
+      endedAt: details?.ended_at || null,
+      existingMessageId: liveConsoleIdentity?.messageId || null,
+      existingChatId: liveConsoleIdentity?.chatId || null,
     };
   }
 
@@ -1840,10 +1860,10 @@ class EnhancedWebhookService {
       chatId,
       callSid,
       messageId: null,
-      createdAt: new Date(),
+      createdAt: callMeta?.createdAt ? new Date(callMeta.createdAt) : new Date(),
       lastEditAt: null,
-      pickedUpAt: null,
-      endedAt: null,
+      pickedUpAt: callMeta?.startedAt ? new Date(callMeta.startedAt) : null,
+      endedAt: callMeta?.endedAt ? new Date(callMeta.endedAt) : null,
       status: initialStatus,
       statusKey: meta.inbound ? 'ringing' : 'initiated',
       statusSource: 'provider',
@@ -1878,14 +1898,22 @@ class EnhancedWebhookService {
       this.setInboundGate(callSid, 'pending', { chatId });
     }
 
+    const existingMessageId = Number(callMeta?.existingMessageId);
     const text = this.buildLiveConsoleMessage(entry);
     const escapedText = this.escapeMarkdownV2PreservingSpoilers(text);
     const initialMarkup = this.consoleButtons(callSid, entry);
-    const response = await this.sendTelegramMessage(chatId, escapedText, false, {
-      replyMarkup: initialMarkup,
-      parseMode: 'MarkdownV2'
-    });
-    entry.messageId = response?.result?.message_id;
+    if (Number.isSafeInteger(existingMessageId) && existingMessageId > 0) {
+      entry.messageId = existingMessageId;
+      await this.editTelegramMessage(chatId, existingMessageId, escapedText, false, initialMarkup, {
+        parseMode: 'MarkdownV2'
+      });
+    } else {
+      const response = await this.sendTelegramMessage(chatId, escapedText, false, {
+        replyMarkup: initialMarkup,
+        parseMode: 'MarkdownV2'
+      });
+      entry.messageId = response?.result?.message_id;
+    }
     entry.lastEditAt = new Date();
     entry.lastMessageText = text;
     entry.lastMarkup = JSON.stringify(initialMarkup || {});
@@ -2195,7 +2223,7 @@ class EnhancedWebhookService {
       const isTerminal = this.isTerminalStatus(entry?.statusKey);
       if (gateStatus !== 'answered' && !isTerminal) {
         return {
-          inline_keyboard: []
+          inline_keyboard: [[{ text: '🔄 Refresh', callback_data: `lc:refresh:${callSid}` }]]
         };
       }
       if (!entry.actionsExpanded) {
@@ -2203,7 +2231,8 @@ class EnhancedWebhookService {
           inline_keyboard: [
             [
               { text: '⚙️ Actions', callback_data: `lc:actions:${callSid}` },
-              { text: compactLabel, callback_data: `lc:compact:${callSid}` }
+              { text: compactLabel, callback_data: `lc:compact:${callSid}` },
+              { text: '🔄 Refresh', callback_data: `lc:refresh:${callSid}` }
             ]
           ]
         };
@@ -2227,7 +2256,8 @@ class EnhancedWebhookService {
           ],
           [
             { text: '🔽 Hide actions', callback_data: `lc:actions:${callSid}` },
-            { text: compactLabel, callback_data: `lc:compact:${callSid}` }
+            { text: compactLabel, callback_data: `lc:compact:${callSid}` },
+            { text: '🔄 Refresh', callback_data: `lc:refresh:${callSid}` }
           ]
         ]
       };
@@ -2245,7 +2275,8 @@ class EnhancedWebhookService {
         ],
         [
           { text: compactLabel, callback_data: `lc:compact:${callSid}` }
-        ]
+        ],
+        [{ text: '🔄 Refresh', callback_data: `lc:refresh:${callSid}` }]
       ]
     };
   }
@@ -2451,7 +2482,9 @@ class EnhancedWebhookService {
     const elapsed = now - lastEdit;
 
     if (force || elapsed >= this.liveConsoleDebounceMs) {
-      this.editLiveConsoleMessage(callSid).catch(() => {});
+      this.editLiveConsoleMessage(callSid).catch((error) => {
+        console.warn('Live console refresh scheduling failed', { call_sid: callSid, code: error?.code || null });
+      });
       return;
     }
 
@@ -2459,7 +2492,9 @@ class EnhancedWebhookService {
     const delay = Math.max(this.liveConsoleDebounceMs - elapsed, 0);
     const timer = setTimeout(() => {
       this.liveConsoleEditTimers.delete(callSid);
-      this.editLiveConsoleMessage(callSid).catch(() => {});
+      this.editLiveConsoleMessage(callSid).catch((error) => {
+        console.warn('Live console deferred refresh failed', { call_sid: callSid, code: error?.code || null });
+      });
     }, delay);
     this.liveConsoleEditTimers.set(callSid, timer);
   }
@@ -2472,6 +2507,7 @@ class EnhancedWebhookService {
     const escapedText = this.escapeMarkdownV2PreservingSpoilers(text);
     const markup = this.consoleButtons(callSid, entry);
     const markupKey = JSON.stringify(markup || {});
+    const wasDelayed = entry.statusDelayed === true;
     if (text === entry.lastMessageText && markupKey === entry.lastMarkup) {
       return;
     }
@@ -2481,15 +2517,36 @@ class EnhancedWebhookService {
       });
       entry.lastMessageText = text;
       entry.lastMarkup = markupKey;
+      entry.statusDelayed = false;
+      if (wasDelayed) {
+        const recoveredText = this.buildLiveConsoleMessage(entry);
+        if (recoveredText !== text) {
+          await this.editTelegramMessage(
+            entry.chatId,
+            entry.messageId,
+            this.escapeMarkdownV2PreservingSpoilers(recoveredText),
+            false,
+            markup,
+            { parseMode: 'MarkdownV2' },
+          );
+          entry.lastMessageText = recoveredText;
+        }
+      }
     } catch (error) {
       const telegramError = error?.response?.data?.description || error.message;
+      entry.statusDelayed = true;
       if (telegramError && telegramError.includes('message is not modified')) {
         entry.lastMessageText = text;
         entry.lastMarkup = markupKey;
+        entry.statusDelayed = false;
         return;
       }
-      console.error(`❌ Live console edit failed (callSid=${callSid}, messageId=${entry.messageId}): ${telegramError}`);
-      // No noisy notifications; rely on next successful update
+      console.error('Live console edit failed', {
+        call_sid: callSid,
+        message_id: entry.messageId,
+        code: error?.code || null,
+        status: Number(error?.response?.status) || null,
+      });
     }
   }
 
@@ -2546,6 +2603,7 @@ class EnhancedWebhookService {
     const activityTs = entry.callSid ? this.callActivityAt.get(entry.callSid) : null;
     const updatedAt = activityTs ? new Date(activityTs) : entry.lastEditAt;
     const updatedLine = updatedAt ? `🕒 Updated ${updatedAt.toLocaleTimeString()}` : null;
+    const delayedLine = entry.statusDelayed ? '⚠️ Status may be delayed · use Refresh to check again' : null;
     const headerLine = entry.inbound
       ? `${signalLine} | 📥 Incoming • ${stripStatusEmoji(entry.status)}`
       : `🎧 Live Call • ${entry.status}`;
@@ -2563,95 +2621,43 @@ class EnhancedWebhookService {
         ? `📲 From: ${entry.victimName} • ${maskedFrom}`
         : `📲 From: ${maskedFrom}`)
       : `👤 ${entry.victimName} | 📞 ${entry.phoneNumber}`;
-
-    if (entry.compact) {
-      if (entry.inbound) {
-        const waitingElapsed = this.formatElapsed(entry.createdAt, entry.pickedUpAt || entry.endedAt);
-        const durationElapsed = entry.pickedUpAt ? this.formatElapsed(entry.pickedUpAt, entry.endedAt) : null;
-        const timingLine = entry.pickedUpAt
-          ? `⏱ Duration ${durationElapsed}`
-          : `⏱ Waiting ${waitingElapsed}`;
-        const recentLines = timeline.length && !(timeline.length === 1 && timeline[0].includes('—'))
-          ? ['Recent', recentBlock]
-          : [];
-        return [
-          headerLine,
-          gateLine,
-          updatedLine,
-          fromLine,
-          `📍 Phase: ${phaseDisplay}`,
-          timingLine,
-          healthLine,
-          flagLine,
-          ...recentLines
-        ].filter(Boolean).join('\n');
-      }
-      return [
-        signalLine,
-        headerLine,
-        updatedLine,
-        fromLine,
-        entry.script && entry.script !== '—' ? `🧩 ${entry.script}` : null,
-        `⏱ ${elapsed} | Phase: ${phaseDisplay}`,
-        `${latencyLine} | ${healthLine}`,
-        'Highlights',
-        recentBlock,
-        'Preview',
-        `🧑 ${previewUser}`,
-        `🤖 ${previewAgent}`
-      ].filter(Boolean).join('\n');
-    }
-
-    if (entry.inbound) {
-      const routeLine = entry.routeLabel
-        ? `🧭 Route: ${entry.routeLabel}`
-        : (entry.script && entry.script !== '—' ? `🧩 Script: ${entry.script}` : null);
-      const scriptLine = entry.routeLabel && entry.script && entry.script !== '—' && entry.script !== entry.routeLabel
-        ? `🧩 Script: ${entry.script}`
-        : null;
-      const toLine = entry.toNumber && entry.toNumber !== 'Unknown' ? `📍 To: ${entry.toNumber}` : null;
-      const timingLine = this.formatInboundTimingLine(entry, phaseDisplay);
-      return [
-        headerLine,
-        gateLine,
-        updatedLine,
-        fromLine,
-        toLine,
-        routeLine,
-        scriptLine,
-        timingLine,
-        latencyLine,
-        healthLine,
-        flagLine,
-        sentimentLine,
-        '',
-        'Highlights',
-        recentBlock,
-        '',
-        'Preview',
-        `🧑 ${previewUser}`,
-        `🤖 ${previewAgent}`
-      ].filter(Boolean).join('\n');
-    }
-
-    return [
-      signalLine,
-      headerLine,
+    const routeLine = entry.routeLabel
+      ? `🧭 Route: ${entry.routeLabel}`
+      : (entry.script && entry.script !== '—' ? `🧩 Script: ${entry.script}` : null);
+    const scriptLine = entry.routeLabel && entry.script && entry.script !== '—' && entry.script !== entry.routeLabel
+      ? `🧩 Script: ${entry.script}`
+      : null;
+    const inboundCompact = entry.compact && entry.inbound;
+    const waitingElapsed = this.formatElapsed(entry.createdAt, entry.pickedUpAt || entry.endedAt);
+    const durationElapsed = entry.pickedUpAt ? this.formatElapsed(entry.pickedUpAt, entry.endedAt) : null;
+    const timingLine = inboundCompact
+      ? (entry.pickedUpAt ? `⏱ Duration ${durationElapsed}` : `⏱ Waiting ${waitingElapsed}`)
+      : (entry.inbound
+        ? this.formatInboundTimingLine(entry, phaseDisplay)
+        : `⏱ ${elapsed} | Phase: ${phaseDisplay}`);
+    const recentLines = inboundCompact && timeline.length && !(timeline.length === 1 && timeline[0].includes('—'))
+      ? ['Recent', recentBlock]
+      : [];
+    return renderLiveCallConsole(entry, {
+      headerLine: entry.inbound ? `${signalLine} | 📥 Incoming • ${stripStatusEmoji(entry.status)}` : `${signalLine}\n${headerLine}`,
+      gateLine,
       updatedLine,
+      delayedLine,
       fromLine,
-      entry.script && entry.script !== '—' ? `🧩 ${entry.script}` : null,
-      `⏱ ${elapsed} | Phase: ${phaseDisplay}`,
+      toLine: entry.inbound && entry.toNumber && entry.toNumber !== 'Unknown' ? `📍 To: ${entry.toNumber}` : null,
+      routeLine,
+      scriptLine: entry.script && entry.script !== '—' ? `🧩 ${entry.script}` : null,
+      timingLine,
       latencyLine,
       healthLine,
+      flagLine,
       sentimentLine,
-      '',
-      'Highlights',
       recentBlock,
-      '',
-      'Preview',
-      `🧑 ${previewUser}`,
-      `🤖 ${previewAgent}`
-    ].filter(Boolean).join('\n');
+      recentLines,
+      previewUserLine: `🧑 ${previewUser}`,
+      previewAgentLine: `🤖 ${previewAgent}`,
+      signalHealthLine: `${latencyLine} | ${healthLine}`,
+    });
   }
 
   buildProgressTrackerInline(statusLabel) {

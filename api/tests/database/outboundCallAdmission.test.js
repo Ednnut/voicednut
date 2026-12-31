@@ -33,6 +33,32 @@ describe("outbound call admission", () => {
     };
   }
 
+  it("creates composite indexes for customer-agent search and call timelines", async () => {
+    for (const index of [
+      "idx_customer_agents_organization_name",
+      "idx_call_transcripts_call_sid_timestamp",
+      "idx_legacy_transcripts_call_sid_timestamp",
+      "idx_call_states_call_sid_sequence",
+    ]) {
+      assert.equal(await db.indexExists(index), true, `${index} should be available after initialization`);
+    }
+  });
+
+  it("persists operator preferences across database reads", async () => {
+    await db.setOperatorPreferences("operator-1", {
+      layout: "expanded",
+      transcript_turns: 5,
+      notification_level: "urgent",
+      language: "fr",
+    });
+    assert.deepEqual(await db.getOperatorPreferences("operator-1"), {
+      layout: "expanded",
+      transcript_turns: 5,
+      notification_level: "urgent",
+      language: "fr",
+    });
+  });
+
   async function insertCustomerUsage({ organizationId, keyHash, callSid, status = "reserved" }) {
     await db.createCall({
       call_sid: callSid,

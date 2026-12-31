@@ -100,7 +100,7 @@ jobs:
           node-version: 20
 
       - name: Run bot regression tests
-        run: npm test
+        run: npm run validate:slice2 && npm test
 
   deploy:
     name: Deploy via SSH to EC2

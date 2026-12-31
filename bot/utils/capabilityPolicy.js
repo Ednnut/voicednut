@@ -68,6 +68,7 @@ const ACTION_CAPABILITIES = [
   { match: (action) => action === 'SPEKO_METRICS', cap: 'status_admin' },
   { match: (action) => action.startsWith('DLQ_RECONCILE:'), cap: 'dlq_manage' },
   { match: (action) => action === 'CALL', cap: 'call' },
+  { match: (action) => action.startsWith('CALL_AGAIN:'), cap: 'call' },
   { match: (action) => action === 'CALLLOG', cap: 'view_calllog_menu' },
   { match: (action) => ['CALLLOG_RECENT', 'CALLLOG_SEARCH', 'CALLLOG_DETAILS', 'CALLLOG_EVENTS'].includes(action), cap: 'calllog_view' },
   { match: (action) => action === 'SMS', cap: 'view_sms_menu' },

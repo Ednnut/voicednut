@@ -1,11 +1,16 @@
 const axios = require('axios');
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
 const config = require('../config');
 const { attachHmacAuth } = require('./apiAuth');
 const { getAdminTokenForTelegramUser } = require('./releaseApprovalApi');
 
 const DEFAULT_TIMEOUT_MS = 12000;
 const ADMIN_HEADER = 'x-admin-token';
+const CIRCUIT_FAILURE_THRESHOLD = 5;
+const CIRCUIT_RESET_TIMEOUT_MS = 15000;
+const circuitBreakers = new Map();
 const ADMIN_ORIGINS = new Set();
 try {
   if (config.apiUrl) {
@@ -24,6 +29,21 @@ attachHmacAuth(axios, {
   allowedOrigins: ADMIN_ORIGINS,
   defaultBaseUrl: config.apiUrl,
 });
+
+if (!axios.defaults.httpAgent) {
+  axios.defaults.httpAgent = new http.Agent({
+    keepAlive: true,
+    maxSockets: 64,
+    maxFreeSockets: 16,
+  });
+}
+if (!axios.defaults.httpsAgent) {
+  axios.defaults.httpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 64,
+    maxFreeSockets: 16,
+  });
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -104,11 +124,12 @@ function withAdminHeader(headers = {}, enableAdmin = true, ctx = null) {
 function normalizeOptions(options = {}, url, ctx = null) {
   const enableAdmin = options.admin !== false && shouldAttachAdmin(url);
   const headers = withAdminHeader(options.headers || {}, enableAdmin, ctx);
-  if (enableAdmin && !headers['x-request-id']) {
+  if (!headers['x-request-id']) {
     headers['x-request-id'] = typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : crypto.randomBytes(16).toString('hex');
   }
+  if (!headers['x-correlation-id']) headers['x-correlation-id'] = headers['x-request-id'];
   const timeout = Number.isFinite(options.timeout) ? options.timeout : DEFAULT_TIMEOUT_MS;
   return {
     ...options,
@@ -128,13 +149,19 @@ function extractRequestId(error) {
 }
 
 function getRequestId(error) {
-  const value = extractRequestId(error);
+  const value = extractRequestId(error) ||
+    error?.apiContext?.requestId ||
+    error?.config?.headers?.['x-request-id'] ||
+    error?.config?.headers?.['X-Request-Id'];
   if (!value) return null;
   const requestId = String(value).trim().replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 80);
   return requestId || null;
 }
 
 function mapErrorToUserMessage(error) {
+  if (error?.code === 'api_circuit_open') {
+    return 'The API is temporarily unavailable. Wait briefly before trying again.';
+  }
   const apiCode = String(error?.response?.data?.code || error?.response?.data?.error || '');
   if (['outbound_call_outcome_unknown', 'speko_outcome_unknown', 'outbound_persistence_failed'].includes(apiCode)) {
     return 'The call may have been placed, but confirmation is uncertain. Do not retry or create another call until an administrator reconciles the outcome.';
@@ -177,7 +204,7 @@ function enrichError(error, context = {}) {
   if (!error || typeof error !== 'object') {
     return error;
   }
-  const requestId = getRequestId(error);
+  const requestId = getRequestId(error) || context.requestId || null;
   const status = error?.response?.status;
   const method = context.method || error?.config?.method?.toUpperCase() || 'GET';
   const url = sanitizeUrl(context.url || error?.config?.url || '');
@@ -205,10 +232,57 @@ function getUserMessage(error, fallback = 'API request failed.') {
 }
 
 function getRetryOptions(method, retry) {
-  if (retry !== undefined) return retry;
-  return ['get', 'head', 'options'].includes(String(method || '').toLowerCase())
-    ? undefined
-    : { retries: 0 };
+  if (['get', 'head', 'options'].includes(String(method || '').toLowerCase())) {
+    return retry;
+  }
+  return { retries: 0 };
+}
+
+function isTransientFailure(error) {
+  const status = error?.response?.status;
+  return Boolean(
+    (status >= 500 && status < 600) ||
+    ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNABORTED'].includes(error?.code),
+  );
+}
+
+function makeCircuitOpenError() {
+  const error = new Error('API circuit breaker is open');
+  error.code = 'api_circuit_open';
+  return error;
+}
+
+async function withCircuitBreaker(url, operation) {
+  let origin;
+  try {
+    origin = new URL(url).origin;
+  } catch (_) {
+    return operation();
+  }
+  const now = Date.now();
+  const state = circuitBreakers.get(origin);
+  if (state?.openUntil > now) throw makeCircuitOpenError();
+  if (state?.openUntil && state.probeInFlight) throw makeCircuitOpenError();
+  if (state?.openUntil) state.probeInFlight = true;
+
+  try {
+    const result = await operation();
+    circuitBreakers.delete(origin);
+    return result;
+  } catch (error) {
+    if (isTransientFailure(error)) {
+      const next = state || { failures: 0, openUntil: 0, probeInFlight: false };
+      next.failures += 1;
+      next.probeInFlight = false;
+      if (next.failures >= CIRCUIT_FAILURE_THRESHOLD) {
+        next.openUntil = Date.now() + CIRCUIT_RESET_TIMEOUT_MS;
+      }
+      circuitBreakers.set(origin, next);
+    } else if (state?.openUntil) {
+      circuitBreakers.delete(origin);
+    }
+    throw error;
+  }
 }
 
 /** @param {ApiRuntimeSchema | undefined | null} schema @param {unknown} value @param {'request' | 'response'} kind @returns {unknown} */
@@ -241,21 +315,26 @@ async function request(method, ctx, url, data, options = {}) {
   try {
     let response;
     if (method === 'get') {
-      response = await withRetry(() => axios.get(url, axiosOptions), retryOptions);
+      response = await withCircuitBreaker(url, () => withRetry(() => axios.get(url, axiosOptions), retryOptions));
     } else if (method === 'delete') {
-      response = await withRetry(() => axios.delete(url, axiosOptions), retryOptions);
+      response = await withCircuitBreaker(url, () => withRetry(() => axios.delete(url, axiosOptions), retryOptions));
     } else if (method === 'put') {
-      response = await withRetry(() => axios.put(url, validatedData, axiosOptions), retryOptions);
+      response = await withCircuitBreaker(url, () => withRetry(() => axios.put(url, validatedData, axiosOptions), retryOptions));
     } else if (method === 'patch') {
-      response = await withRetry(() => axios.patch(url, validatedData, axiosOptions), retryOptions);
+      response = await withCircuitBreaker(url, () => withRetry(() => axios.patch(url, validatedData, axiosOptions), retryOptions));
     } else {
-      response = await withRetry(() => axios.post(url, validatedData, axiosOptions), retryOptions);
+      response = await withCircuitBreaker(url, () => withRetry(() => axios.post(url, validatedData, axiosOptions), retryOptions));
     }
     if (responseSchema) response.data = validateApiValue(responseSchema, response.data, 'response');
     return response;
   } catch (error) {
-    logError(error, { method: method.toUpperCase(), url });
-    const enriched = enrichError(error, { method: method.toUpperCase(), url });
+    const requestContext = {
+      method: method.toUpperCase(),
+      url,
+      requestId: normalized.headers['x-request-id'],
+    };
+    logError(error, requestContext);
+    const enriched = enrichError(error, requestContext);
     if (enriched?.userMessage && typeof enriched.message === 'string' && /request failed/i.test(enriched.message)) {
       enriched.message = enriched.userMessage;
     }
@@ -288,6 +367,8 @@ module.exports = {
   getUserMessage,
   getRequestId,
   getRetryOptions,
+  withCircuitBreaker,
+  resetCircuitBreakers: () => circuitBreakers.clear(),
   mapErrorToUserMessage,
   sanitizeUrl,
   get,

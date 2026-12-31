@@ -21,12 +21,14 @@ export interface ApiRequestOptions extends Omit<AxiosRequestConfig, 'data'> {
   responseSchema?: ApiRuntimeSchema;
 }
 
-export declare function get(ctx: unknown, url: string, options?: ApiRequestOptions): Promise<AxiosResponse<any>>;
-export declare function post(ctx: unknown, url: string, data: unknown, options?: ApiRequestOptions): Promise<AxiosResponse<any>>;
-export declare function put(ctx: unknown, url: string, data: unknown, options?: ApiRequestOptions): Promise<AxiosResponse<any>>;
-export declare function del(ctx: unknown, url: string, options?: ApiRequestOptions): Promise<AxiosResponse<any>>;
-export declare function request(method: 'get' | 'post' | 'put' | 'patch' | 'delete', ctx: unknown, url: string, data: unknown, options?: ApiRequestOptions): Promise<AxiosResponse<any>>;
+export declare function get<TResponse = unknown>(ctx: unknown, url: string, options?: ApiRequestOptions & { responseSchema?: ApiRuntimeSchema<TResponse> }): Promise<AxiosResponse<TResponse>>;
+export declare function post<TRequest = unknown, TResponse = unknown>(ctx: unknown, url: string, data: TRequest, options?: ApiRequestOptions & { requestSchema?: ApiRuntimeSchema<TRequest>; responseSchema?: ApiRuntimeSchema<TResponse> }): Promise<AxiosResponse<TResponse>>;
+export declare function put<TRequest = unknown, TResponse = unknown>(ctx: unknown, url: string, data: TRequest, options?: ApiRequestOptions & { requestSchema?: ApiRuntimeSchema<TRequest>; responseSchema?: ApiRuntimeSchema<TResponse> }): Promise<AxiosResponse<TResponse>>;
+export declare function del<TResponse = unknown>(ctx: unknown, url: string, options?: ApiRequestOptions & { responseSchema?: ApiRuntimeSchema<TResponse> }): Promise<AxiosResponse<TResponse>>;
+export declare function request<TRequest = unknown, TResponse = unknown>(method: 'get' | 'post' | 'put' | 'patch' | 'delete', ctx: unknown, url: string, data: TRequest, options?: ApiRequestOptions & { requestSchema?: ApiRuntimeSchema<TRequest>; responseSchema?: ApiRuntimeSchema<TResponse> }): Promise<AxiosResponse<TResponse>>;
 export declare function withRetry<T>(fn: () => Promise<T>, options?: ApiRetryOptions): Promise<T>;
+export declare function withCircuitBreaker<T>(url: string, operation: () => Promise<T>): Promise<T>;
+export declare function resetCircuitBreakers(): void;
 export declare function getRequestId(error: unknown): string | null;
 export declare function getUserMessage(error: unknown, fallback?: string): string;
 export declare function getRetryOptions(method: string, retry?: ApiRetryOptions): ApiRetryOptions | undefined;

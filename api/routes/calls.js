@@ -1,5 +1,6 @@
 const { runPostCallQaEvaluation } = require("../evaluation/postCallQaService");
 const { scopeOutboundCallIdempotencyKey } = require("../utils/outboundCallIdempotency");
+const { registerCallOptionsRoutes } = require("./callOptionsRoutes");
 
 const MAX_CALL_TIMELINE_OFFSET = 1000000;
 
@@ -123,6 +124,7 @@ function createOutboundCallHandler(ctx = {}) {
         !optionalFiniteNumberIsValid("payment_amount", 0, 10000000) ||
         !optionalPlainObjectIsValid("attached_profile", 8192) ||
         !optionalTextOrObjectIsValid("conversation_profile", 64, 8192) ||
+        !optionalPlainObjectIsValid("variables", 16384) ||
         !optionalPlainObjectIsValid("payment_policy", 8192) ||
         !optionalPlainObjectIsValid("speko_options", 16384) ||
         (body.script_id !== undefined && body.script_id !== null &&
@@ -245,6 +247,7 @@ function createOutboundCallHandler(ctx = {}) {
         speko_options: req.body?.speko_options,
         speko_agent_id: req.body?.speko_agent_id,
         speko_agent_version: req.body?.speko_agent_version,
+        variables: req.body?.variables,
       };
 
       const host = resolveHost(req) || config.server?.hostname;
@@ -2605,10 +2608,10 @@ function createUpdateReviewCaseStatusHandler(ctx = {}) {
 }
 
 function registerCallRoutes(app, ctx = {}) {
-  const requireOutboundAuthorization =
-    typeof ctx.requireOutboundAuthorization === "function"
-      ? ctx.requireOutboundAuthorization
-      : (_req, _res, next) => next();
+  if (typeof ctx.requireOutboundAuthorization !== "function") {
+    throw new TypeError("registerCallRoutes requires requireOutboundAuthorization middleware");
+  }
+  const requireOutboundAuthorization = ctx.requireOutboundAuthorization;
   const handleOutboundCall = createOutboundCallHandler(ctx);
   const handleGetCallDetails = createGetCallDetailsHandler(ctx);
   const handleGetCallTimeline = createGetCallTimelineHandler(ctx);
@@ -2711,6 +2714,30 @@ function registerCallRoutes(app, ctx = {}) {
     requireOutboundAuthorization,
     handleEvaluateCallQa,
   );
+
+  if (
+    typeof ctx.getActiveProvider === "function" &&
+    typeof ctx.listCallAgents === "function" &&
+    typeof ctx.listCallScripts === "function" &&
+    typeof ctx.getCallAgent === "function" &&
+    typeof ctx.getCallOptions === "function" &&
+    typeof ctx.getCallerId === "function" &&
+    typeof ctx.preflightCall === "function"
+  ) {
+    registerCallOptionsRoutes(app, {
+      requireOutboundAuthorization,
+      getActiveProvider: ctx.getActiveProvider,
+      listAgents: ctx.listCallAgents,
+      listScripts: ctx.listCallScripts,
+      getAgent: ctx.getCallAgent,
+      getCallOptions: ctx.getCallOptions,
+      getCallerId: ctx.getCallerId,
+      getOperatorPreferences: ctx.getOperatorPreferences,
+      setOperatorPreferences: ctx.setOperatorPreferences,
+      preflightCall: ctx.preflightCall,
+      dispatchOutboundCall: handleOutboundCall,
+    });
+  }
 }
 
 module.exports = {

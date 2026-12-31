@@ -13,6 +13,7 @@ const MENU_ACTIONS = new Set([
   'CALLLOG_SEARCH',
   'CALLLOG_DETAILS',
   'CALLLOG_EVENTS',
+  'CALL_AGAIN',
   'SMS',
   'SMS_SEND',
   'SMS_SCHEDULE',
@@ -161,6 +162,20 @@ function matchesCallbackPrefix(rawAction, prefix) {
   return action === prefix || action.startsWith(`${prefix}:`);
 }
 
+function isCallbackForCurrentOperation(callbackOpId, parsedCallback, currentOperation) {
+  if (!currentOperation) return false;
+  if (callbackOpId) {
+    return Boolean(currentOperation.id && callbackOpId === currentOperation.id);
+  }
+  return Boolean(
+    parsedCallback?.signed &&
+    parsedCallback.valid &&
+    parsedCallback.token &&
+    currentOperation.token &&
+    parsedCallback.token === currentOperation.token
+  );
+}
+
 function cleanupHistory(history, ttlMs) {
   const now = Date.now();
   Object.entries(history).forEach(([key, timestamp]) => {
@@ -244,6 +259,7 @@ module.exports = {
   parseCallbackData,
   validateCallback,
   matchesCallbackPrefix,
+  isCallbackForCurrentOperation,
   isDuplicateAction,
   startActionMetric,
   finishActionMetric

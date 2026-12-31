@@ -46,6 +46,41 @@ describe('runtime persona routes and persistence', () => {
     }
   });
 
+  it('resolves the database when a request arrives after API startup', async () => {
+    let activeDb;
+    let listHandler;
+    const fakeApp = {
+      get(_path, _authorization, handler) { listHandler = handler; },
+      post() {},
+      put() {},
+      delete() {},
+    };
+    registerPersonaRoutes(fakeApp, {
+      getDb: () => activeDb,
+      builtinPersonas: [{ id: 'general', label: 'General', purposes: [] }],
+      requireOutboundAuthorization: (_req, _res, next) => next(),
+      requireAdminScope: () => (_req, _res, next) => next(),
+    });
+
+    activeDb = {
+      async listCustomPersonas() {
+        return [{ slug: 'support_helper', label: 'Support helper' }];
+      },
+    };
+    let responseBody;
+    let responseStatus = 200;
+    const response = {
+      status(status) { responseStatus = status; return this; },
+      json(body) { responseBody = body; return this; },
+    };
+    await listHandler({}, response);
+
+    assert.equal(responseStatus, 200);
+    assert.deepEqual(responseBody.custom, [
+      { slug: 'support_helper', label: 'Support helper' },
+    ]);
+  });
+
   it('persists custom persona rows and only updates requested fields', async () => {
     const created = await db.createCustomPersona({
       slug: 'support_helper', label: 'Support helper', description: null,

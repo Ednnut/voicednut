@@ -60,11 +60,11 @@ describe("mounted /outbound-call authentication chain", function () {
     };
   }
 
-  it("rejects missing HMAC credentials before the outbound handler", async function () {
+  it("returns 403 for missing outbound credentials even when HMAC is configured", async function () {
     const response = await request(app).post("/outbound-call").send({});
 
-    assert.equal(response.status, 401);
-    assert.equal(response.body.error, "Unauthorized");
+    assert.equal(response.status, 403);
+    assert.equal(response.body.code, "admin_token_required");
     assert.equal(providerExecutions, 0);
   });
 
@@ -75,15 +75,26 @@ describe("mounted /outbound-call authentication chain", function () {
       .set("x-api-signature", "0".repeat(64))
       .send({});
 
-    assert.equal(response.status, 401);
-    assert.equal(response.body.error, "Unauthorized");
+    assert.equal(response.status, 403);
+    assert.equal(response.body.code, "admin_token_required");
     assert.equal(providerExecutions, 0);
   });
 
-  it("accepts a valid HMAC through the mounted chain and reaches route validation", async function () {
+  it("does not treat HMAC authentication as operator authorization", async function () {
     const response = await request(app)
       .post("/outbound-call")
       .set(signedHeaders({}))
+      .send({});
+
+    assert.equal(response.status, 403);
+    assert.equal(response.body.code, "admin_token_required");
+    assert.equal(providerExecutions, 0);
+  });
+
+  it("accepts the explicit admin token when HMAC is configured", async function () {
+    const response = await request(app)
+      .post("/outbound-call")
+      .set("x-admin-token", TEST_ADMIN_TOKEN)
       .send({});
 
     assert.equal(response.status, 400);
@@ -91,13 +102,12 @@ describe("mounted /outbound-call authentication chain", function () {
     assert.equal(providerExecutions, 0);
   });
 
-  it("keeps admin-token fallback disabled when HMAC is configured", async function () {
-    const response = await request(app)
-      .post("/outbound-call")
-      .set("x-admin-token", TEST_ADMIN_TOKEN)
-      .send({});
+  it("returns 403 for an unauthenticated outbound request when HMAC is disabled", async function () {
+    config.apiAuth.hmacSecret = "";
+    const response = await request(app).post("/outbound-call").send({});
 
-    assert.equal(response.status, 401);
+    assert.equal(response.status, 403);
+    assert.equal(response.body.code, "admin_token_required");
     assert.equal(providerExecutions, 0);
   });
 

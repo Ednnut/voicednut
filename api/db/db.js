@@ -705,6 +705,14 @@ class EnhancedDatabase {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(template_id) REFERENCES call_templates(id) ON DELETE CASCADE
             )`,
+            `CREATE TABLE IF NOT EXISTS operator_preferences (
+                actor_key TEXT PRIMARY KEY,
+                layout TEXT NOT NULL DEFAULT 'compact',
+                transcript_turns INTEGER NOT NULL DEFAULT 3,
+                notification_level TEXT NOT NULL DEFAULT 'normal',
+                language TEXT NOT NULL DEFAULT 'en',
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )`,
 
             // Enhanced webhook notifications table with delivery metrics
             `CREATE TABLE IF NOT EXISTS webhook_notifications (
@@ -1475,6 +1483,7 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_customer_knowledge_documents_base ON customer_knowledge_documents(organization_id, knowledge_base_id, updated_at DESC)',
             'CREATE INDEX IF NOT EXISTS idx_customer_knowledge_document_versions_doc ON customer_knowledge_document_versions(organization_id, document_id, version_number DESC)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agents_organization ON customer_agents(organization_id, status, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_customer_agents_organization_name ON customer_agents(organization_id, status, name COLLATE NOCASE)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agent_versions_org_agent ON customer_agent_versions(organization_id, agent_id, version_number DESC)',
             'CREATE INDEX IF NOT EXISTS idx_customer_agent_publications_org_agent ON customer_agent_publications(organization_id, agent_id, published_at DESC)',
             'CREATE INDEX IF NOT EXISTS idx_organization_memberships_user ON organization_memberships(user_id, status)',
@@ -1484,15 +1493,18 @@ class EnhancedDatabase {
             // Transcript indexes for both table names
             'CREATE INDEX IF NOT EXISTS idx_transcripts_call_sid ON call_transcripts(call_sid)',
             'CREATE INDEX IF NOT EXISTS idx_transcripts_timestamp ON call_transcripts(timestamp)',
+            'CREATE INDEX IF NOT EXISTS idx_call_transcripts_call_sid_timestamp ON call_transcripts(call_sid, timestamp DESC)',
             'CREATE INDEX IF NOT EXISTS idx_transcripts_speaker ON call_transcripts(speaker)',
             'CREATE INDEX IF NOT EXISTS idx_transcripts_personality ON call_transcripts(personality_used)',
             'CREATE INDEX IF NOT EXISTS idx_legacy_transcripts_call_sid ON transcripts(call_sid)',
             'CREATE INDEX IF NOT EXISTS idx_legacy_transcripts_timestamp ON transcripts(timestamp)',
+            'CREATE INDEX IF NOT EXISTS idx_legacy_transcripts_call_sid_timestamp ON transcripts(call_sid, timestamp DESC)',
             'CREATE INDEX IF NOT EXISTS idx_legacy_transcripts_speaker ON transcripts(speaker)',
             
             // State indexes
             'CREATE INDEX IF NOT EXISTS idx_states_call_sid ON call_states(call_sid)',
             'CREATE INDEX IF NOT EXISTS idx_states_timestamp ON call_states(timestamp)',
+            'CREATE INDEX IF NOT EXISTS idx_call_states_call_sid_sequence ON call_states(call_sid, sequence_number DESC, id DESC)',
             'CREATE INDEX IF NOT EXISTS idx_states_state ON call_states(state)',
             'CREATE INDEX IF NOT EXISTS idx_call_outcomes_primary_flow ON call_outcomes(primary_flow)',
             'CREATE INDEX IF NOT EXISTS idx_call_outcomes_disposition ON call_outcomes(disposition)',
@@ -1506,6 +1518,7 @@ class EnhancedDatabase {
             'CREATE INDEX IF NOT EXISTS idx_call_template_versions_template_version ON call_template_versions(template_id, version)',
             'CREATE INDEX IF NOT EXISTS idx_call_template_test_runs_template_version ON call_template_test_runs(template_id, template_version, created_at)',
             'CREATE INDEX IF NOT EXISTS idx_call_template_governance_events_template_created ON call_template_governance_events(template_id, created_at)',
+            'CREATE INDEX IF NOT EXISTS idx_operator_preferences_updated ON operator_preferences(updated_at)',
             
             // Notification indexes
             'CREATE INDEX IF NOT EXISTS idx_notifications_status ON webhook_notifications(status)',
@@ -6636,6 +6649,60 @@ class EnhancedDatabase {
         });
     }
 
+    async getOperatorPreferences(actorKey) {
+        const key = String(actorKey || "shared").trim().slice(0, 128) || "shared";
+        return new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT actor_key, layout, transcript_turns, notification_level, language, updated_at
+                 FROM operator_preferences WHERE actor_key = ? LIMIT 1`,
+                [key],
+                (error, row) => {
+                    if (error) return reject(error);
+                    resolve(row ? {
+                        layout: row.layout,
+                        transcript_turns: Number(row.transcript_turns) || 0,
+                        notification_level: row.notification_level,
+                        language: row.language,
+                    } : null);
+                },
+            );
+        });
+    }
+
+    async setOperatorPreferences(actorKey, preferences = {}) {
+        const key = String(actorKey || "shared").trim().slice(0, 128) || "shared";
+        const layout = preferences.layout === "expanded" ? "expanded" : "compact";
+        const transcriptTurns = Number.isInteger(preferences.transcript_turns)
+            ? Math.max(0, Math.min(5, preferences.transcript_turns))
+            : 3;
+        const notificationLevel = ["quiet", "normal", "urgent"].includes(preferences.notification_level)
+            ? preferences.notification_level
+            : "normal";
+        const language = typeof preferences.language === "string" && preferences.language.trim()
+            ? preferences.language.trim().slice(0, 32)
+            : "en";
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT INTO operator_preferences
+                 (actor_key, layout, transcript_turns, notification_level, language, updated_at)
+                 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 ON CONFLICT(actor_key) DO UPDATE SET
+                   layout = excluded.layout,
+                   transcript_turns = excluded.transcript_turns,
+                   notification_level = excluded.notification_level,
+                   language = excluded.language,
+                   updated_at = CURRENT_TIMESTAMP`,
+                [key, layout, transcriptTurns, notificationLevel, language],
+                (error) => error ? reject(error) : resolve({
+                    layout,
+                    transcript_turns: transcriptTurns,
+                    notification_level: notificationLevel,
+                    language,
+                }),
+            );
+        });
+    }
+
     async tableExists(tableName) {
         return new Promise((resolve, reject) => {
             this.db.get(
@@ -6768,7 +6835,7 @@ class EnhancedDatabase {
             this.db.run(
                 `UPDATE webhook_notifications
                  SET status = ?, error_message = ?, sent_at = ?,
-                     telegram_message_id = ?,
+                     telegram_message_id = COALESCE(?, telegram_message_id),
                      delivery_time_ms = CASE
                          WHEN ? = 'sent' THEN MAX(0, CAST((julianday(?) - julianday(created_at)) * 86400000 AS INTEGER))
                          ELSE delivery_time_ms
@@ -6794,6 +6861,31 @@ class EnhancedDatabase {
                 function(err) {
                     if (err) reject(err);
                     else resolve(this.changes || 0);
+                },
+            );
+        });
+    }
+
+    async getLiveConsoleIdentity(callSid) {
+        const normalizedCallSid = String(callSid || '').trim();
+        if (!normalizedCallSid) return null;
+        return new Promise((resolve, reject) => {
+            this.db.get(
+                `SELECT telegram_chat_id, telegram_message_id
+                 FROM webhook_notifications
+                 WHERE call_sid = ? AND telegram_message_id IS NOT NULL
+                 ORDER BY COALESCE(sent_at, created_at) DESC, id DESC
+                 LIMIT 1`,
+                [normalizedCallSid],
+                (error, row) => {
+                    if (error) return reject(error);
+                    const chatId = String(row?.telegram_chat_id || '').trim();
+                    const messageId = Number(row?.telegram_message_id);
+                    resolve(
+                        chatId && Number.isSafeInteger(messageId) && messageId > 0
+                            ? { chatId, messageId }
+                            : null
+                    );
                 },
             );
         });

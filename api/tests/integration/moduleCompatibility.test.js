@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 
 const compatibilityPairs = [
+  ["../../adapters/TwilioVoiceAdapter", "../../providers/telephony/TwilioVoiceAdapter"],
   ["../../adapters/PlivoVoiceAdapter", "../../providers/telephony/PlivoVoiceAdapter"],
   ["../../adapters/VonageVoiceAdapter", "../../providers/telephony/VonageVoiceAdapter"],
   ["../../adapters/providerExclusivePolicy", "../../providers/providerExclusivePolicy"],

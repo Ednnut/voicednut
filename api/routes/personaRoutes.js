@@ -78,10 +78,19 @@ function normalizePersonaUpdates(body = {}) {
 }
 
 function registerPersonaRoutes(app, dependencies) {
-  const { db, builtinPersonas, requireOutboundAuthorization, requireAdminScope } = dependencies;
+  const {
+    db,
+    builtinPersonas,
+    requireOutboundAuthorization,
+    requireAdminScope,
+  } = dependencies;
+  const getDb = typeof dependencies.getDb === 'function'
+    ? dependencies.getDb
+    : () => db;
 
   app.get('/api/personas', requireOutboundAuthorization, async (_req, res) => {
     try {
+      const db = getDb();
       const custom = await db.listCustomPersonas();
       return res.json({ success: true, builtin: builtinPersonas, custom });
     } catch (error) {
@@ -94,6 +103,7 @@ function registerPersonaRoutes(app, dependencies) {
     const normalized = normalizeCreatePersona(req.body);
     if (normalized.error) return res.status(400).json({ success: false, error: normalized.error });
     try {
+      const db = getDb();
       const actorId = req.adminIdentity?.actorId || null;
       const persona = await db.createCustomPersona(normalized.persona, actorId);
       return res.json({ success: true, persona });
@@ -110,6 +120,7 @@ function registerPersonaRoutes(app, dependencies) {
     const normalized = normalizePersonaUpdates(req.body);
     if (normalized.error) return res.status(400).json({ success: false, error: normalized.error });
     try {
+      const db = getDb();
       const persona = await db.updateCustomPersona(slug, normalized.updates, req.adminIdentity?.actorId || null);
       if (!persona) return res.status(404).json({ success: false, error: 'Persona not found' });
       return res.json({ success: true, persona });
@@ -123,6 +134,7 @@ function registerPersonaRoutes(app, dependencies) {
     const slug = String(req.params?.slug || '').trim().toLowerCase();
     if (!VALID_SLUG.test(slug)) return res.status(400).json({ success: false, error: 'Invalid persona slug' });
     try {
+      const db = getDb();
       const deleted = await db.deleteCustomPersona(slug);
       if (!deleted) return res.status(404).json({ success: false, error: 'Persona not found' });
       return res.json({ success: true, slug });
